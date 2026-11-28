@@ -46,18 +46,25 @@ def parser():
     epilog=details + "\nExample: agent-changelog list",
     formatter_class=argparse.RawDescriptionHelpFormatter)
   p.add_argument("--dir", help="changelog repository root")
-  p.add_argument("--agent", help="explicit actor ID for mutations")
+  p.add_argument("--agent", default=argparse.SUPPRESS,
+                 help="explicit actor ID for mutations")
   p.add_argument("--wait", type=float, default=400,
                  help="seconds to wait for ordered records locks")
   p.add_argument("--unlocked", action="store_true",
                  help="read without lock if unavailable; mark UNVERIFIED")
   sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
+  def add_agent(command):
+    command.add_argument("--agent", default=argparse.SUPPRESS,
+                         help="explicit actor ID; also accepted before command")
+
   def add(name, description, example):
-    return sub.add_parser(name, description=textwrap.fill(
-                            description + " " + EXIT_TEXT),
-                          epilog=textwrap.fill("Example: " + example),
-                          formatter_class=argparse.RawDescriptionHelpFormatter)
+    command = sub.add_parser(
+      name, description=textwrap.fill(description + " " + EXIT_TEXT),
+      epilog=textwrap.fill("Example: " + example),
+      formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_agent(command)
+    return command
 
   init = add("init", "Create or adopt dedicated git records repository; "
              "writes initial commit.",
@@ -97,6 +104,7 @@ def parser():
                                 "and commit. " +
                                 EXIT_TEXT, epilog="Example: agent-changelog "
                                 "--agent helper mistake new --slug example")
+  add_agent(mnew)
   for name in ("slug", "scope", "summary", "impact", "cause",
                "detection", "cleanup-options", "prevention"):
     mnew.add_argument("--" + name, required=True)
@@ -111,6 +119,7 @@ def parser():
                                    EXIT_TEXT, epilog="Example: agent-changelog "
                                    "--agent helper mistake update "
                                    "mistakes/example.md --status mitigated")
+  add_agent(mupdate)
   mupdate.add_argument("entry")
   mupdate.add_argument("--status", choices=["open", "mitigated", "resolved"])
   for name in ("cleanup-done", "cause", "prevention"):
@@ -261,7 +270,7 @@ def main():
     return watch_record(root, tasks, args)
   read = args.command in ("list", "show", "lint") or (
     args.command == "migrate" and not args.write)
-  agent = "reader" if read else require_agent(args.agent)
+  agent = "reader" if read else require_agent(getattr(args, "agent", None))
   writes = [] if read else [root]
   if args.command in ("update", "mistake") and getattr(args, "transfer", None):
     writes.append(tasks)

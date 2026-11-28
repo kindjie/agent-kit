@@ -58,7 +58,10 @@ explicitly.
   Use `--wall-unknown` / `--tokens-unknown` for unavailable metrics, or
   `--model-unknown REASON` when the model is unknown. Plain `new` still creates
   an unclaimed task. Existing tasks use `claim T-NNNN`, which also accepts
-  inline estimates. Claims expire; claim again to extend.
+  inline estimates. When a known long wait (a render, CI, or a delegate)
+  will outlast the default 2-hour claim, use `--hours N` (up to 24) to
+  cover it and specify `--hours N` again when renewing, since renewal keeps
+  the later of the current expiry and now plus N hours.
   When estimate policy is enabled, select `--model MODEL` or explain
   `--model-unknown REASON`; same-owner renewals reuse the selection and helpers even after expiry,
   provided nobody else has taken ownership.

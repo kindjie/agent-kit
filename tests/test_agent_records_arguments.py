@@ -26,6 +26,56 @@ class ArgumentsTest(RecordsFixture):
     return self.run_cmd("agent-task", "--agent", "agent-a", "new",
                         "--title", "Example").strip()
 
+  def assert_changelog_commit(self, subject):
+    actual = subprocess.check_output(
+      ["git", "log", "-1", "--format=%s"], cwd=self.changes, env=self.env,
+      text=True, timeout=8)
+    self.assertEqual(actual.strip(), subject)
+
+  def test_changelog_agent_after_entry_commands(self):
+    self.init()
+    entry = self.run_cmd(
+      "agent-changelog", "new", "--scope", "example", "--slug", "state",
+      "--kind", "scratch", "--location", "scratch", "--why", "example",
+      "--cleanup-when", "later", "--cleanup-how", "remove",
+      "--agent", "agent-new").strip()
+    self.assert_changelog_commit(f"Create {entry} by agent-new")
+    self.run_cmd("agent-changelog", "update", entry, "--notes", "updated",
+                 "--agent", "agent-update")
+    self.assert_changelog_commit(f"Update {entry} by agent-update")
+    self.run_cmd("agent-changelog", "--agent", "agent-root", "close", entry,
+                 "--what", "removed", "--agent", "agent-close")
+    self.assert_changelog_commit(f"Close {entry} by agent-close")
+
+  def test_changelog_agent_at_each_mistake_level(self):
+    self.init()
+    mistake = self.run_cmd(
+      "agent-changelog", "mistake", "new", "--slug", "example",
+      "--severity", "low", "--scope", "example", "--summary", "issue",
+      "--impact", "none", "--cause", "unknown", "--detection", "review",
+      "--cleanup-options", "inspect", "--prevention", "check",
+      "--agent", "agent-new").strip()
+    self.assert_changelog_commit(f"Create {mistake} by agent-new")
+    self.run_cmd("agent-changelog", "--agent", "agent-root", "mistake",
+                 "update", mistake, "--cause", "identified")
+    self.assert_changelog_commit(f"Update {mistake} by agent-root")
+    self.run_cmd("agent-changelog", "mistake", "--agent", "agent-middle",
+                 "update", mistake, "--prevention", "verify")
+    self.assert_changelog_commit(f"Update {mistake} by agent-middle")
+    self.run_cmd("agent-changelog", "--agent", "agent-root", "mistake",
+                 "--agent", "agent-middle", "update", mistake,
+                 "--status", "mitigated", "--agent", "agent-leaf")
+    self.assert_changelog_commit(f"Update {mistake} by agent-leaf")
+    self.run_cmd("agent-changelog", "mistake", "update", mistake,
+                 "--status", "resolved",
+                 env=dict(self.env, AGENT_ID="agent-env"))
+    self.assert_changelog_commit(f"Update {mistake} by agent-env")
+
+  def test_changelog_list_accepts_agent(self):
+    self.init()
+    self.assertEqual(self.run_cmd("agent-changelog", "list", "--agent", "a"),
+                     self.run_cmd("agent-changelog", "list"))
+
   def test_common_variants_are_accepted(self):
     self.init()
     task = self.task()
@@ -67,8 +117,6 @@ class ArgumentsTest(RecordsFixture):
     message = self.error("agent-task", "show", "T-0001", "--unlocked")
     self.assertIn("Put --unlocked before the subcommand: agent-task "
                   "--unlocked ... show ...", message)
-    message = self.error("agent-changelog", "list", "--agent", "a")
-    self.assertIn("Put --agent before the subcommand", message)
     # A hint is offered only when the subcommand has the replacement.
     message = self.error("agent-task", "log", "T-0001", "x", "--format", "j")
     self.assertNotIn("Use --json", message)
