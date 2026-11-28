@@ -259,6 +259,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
 Dashboard tests cover default three-pane and optional personal layouts,
 summary opt-in, checkout and symlink paths with spaces, stale server PATH,
 narrow separate windows, unconfigured records and scoped failure cleanup.
+Each pane must start with its view rather than respawn a placeholder: on
+macOS a respawn opens a pty while the placeholder's closes, and fails with
+ENXIO when the pty slot table is full. Agents starts after its dashboard
+option is set.
 Integration cases use an isolated real tmux server, never provider calls.
 Demo checks cover labelled app separators and spacing, fixture coherence,
 isolation and

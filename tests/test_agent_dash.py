@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -66,17 +67,42 @@ elif args[0] in ('new-window', 'new-session', 'split-window'):
   def commands(self, calls):
     commands = []
     for args in calls:
-      if args[0] != 'respawn-pane':
+      if (args[0] not in ('new-window', 'new-session', 'split-window')
+          or '/usr/bin/env' not in args):
         continue
-      command = args[4:]
-      if command[0] == '/usr/bin/env':
-        while command[1] == '-u':
-          command = [command[0], *command[3:]]
-        while '=' in command[1]:
-          command = [command[0], *command[2:]]
-        command = command[1:]
+      command = args[args.index('/usr/bin/env'):]
+      while command[1] == '-u':
+        command = [command[0], *command[3:]]
+      while '=' in command[1]:
+        command = [command[0], *command[2:]]
+      command = command[1:]
+      if command[:2] == ['/bin/sh', '-c'] and 'wait-for' in command[2]:
+        command = command[6:]  # The view after its readiness wait.
       commands.append(command)
     return commands
+
+  def test_each_pane_starts_its_view_without_respawn(self):
+    # Respawning a placeholder closes its pty while the next one is
+    # allocated; at a full macOS pty slot vector that fork fails (ENXIO).
+    base = dict(self.env)
+    for env in ({}, {'TMUX': ''}, {'DASH_WIDTH': '30', 'DASH_HEIGHT': '8'}):
+      with self.subTest(env=env):
+        self.env = dict(base, **env)
+        self.log.unlink(missing_ok=True)
+        _, calls = self.run_dash('--personal')
+        self.assertFalse(any(a[0] == 'respawn-pane' for a in calls))
+        created = [a for a in calls
+                   if a[0] in ('new-window', 'new-session', 'split-window')]
+        self.assertEqual(len(created), 4)
+        self.assertTrue(all('/usr/bin/env' in a for a in created), created)
+        self.assertEqual(len(self.commands(calls)), 4)
+        # Agents starts only after its dashboard option is set.
+        agents = next(a for a in created if '--agents' in a)
+        wait = agents[agents.index('/bin/sh'):]
+        self.assertEqual(wait[3:5], ['agent-dash', str(self.bin / 'tmux')])
+        option = calls.index(['set-option', '-p', '-t', '%1',
+                              '@agent_attention_dashboard', '1'])
+        self.assertLess(option, calls.index(['wait-for', '-S', wait[5]]))
 
   def test_core_default_needs_no_personal_tool_or_summaries(self):
     (self.bin / 'taskglance').unlink()
@@ -264,6 +290,15 @@ else:
         panes = tmux('list-panes', '-t', 'sentinel:new dashboard', '-F',
                      '#{pane_title}|#{pane_dead}').stdout.splitlines()
         self.assertEqual(set(panes), {'Agents|0', 'Agent Tasks|0', 'Timeline|0'})
+        # The Agents view starts once its dashboard option is set.
+        deadline = time.monotonic() + 5
+        while True:
+          screen = tmux('capture-pane', '-p', '-t',
+                        'sentinel:new dashboard.0').stdout
+          if '--agents --live --no-summaries' in screen:
+            break
+          self.assertLess(time.monotonic(), deadline, screen)
+          time.sleep(0.05)
         self.assertEqual(tmux('list-windows', '-t', 'sentinel', '-F',
                               '#{window_name}').stdout.splitlines(),
                          ['sentinel', 'new dashboard'])

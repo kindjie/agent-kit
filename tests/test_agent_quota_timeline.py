@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -585,7 +586,10 @@ class LiveTest(unittest.TestCase):
 
   def test_quota_is_queried_only_when_stale_and_not_cached(self):
     built = []
-    with tempfile.TemporaryDirectory() as tmp:
+    # A real Antigravity source on the host (environment or statusline
+    # cache) would force a refresh for the source change; keep it off.
+    with tempfile.TemporaryDirectory() as tmp, \
+         patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "off"}):
       path = Path(tmp) / "report.json"
       path.write_text("{}")
       old = path.stat().st_mtime
