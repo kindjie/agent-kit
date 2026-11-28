@@ -98,6 +98,12 @@ trap 'exit 143' TERM
 # Each pane starts its view when created. Respawning a placeholder closes
 # one pty while tmux opens the next, and macOS then fails the fork with
 # ENXIO whenever its pty slot table is full; see test_agent_dash.
+# Every view waits on one channel, signalled once the layout, titles and
+# options are final: the Agents view reads its dashboard option at
+# startup, views size their first frame, and a view that exits at once
+# cannot remove a pane still being targeted. Cleanup kills waiting panes.
+# A random suffix keeps a stale signal from releasing a later dashboard.
+ready=agent-dash-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
 # Refresh the pane environment, not the server/session environment. Old
 # tmux servers may have obsolete PATH and records/transcript locations.
 # Usage: spawn TMUX-ARGUMENT-COUNT TMUX-ARGUMENT... COMMAND...
@@ -105,13 +111,17 @@ spawn() {
   count=$1
   shift
   # Rotate the tmux arguments behind the command, prefix the command with
-  # env, then rotate the tmux arguments back to the front.
+  # env and the readiness wait, then rotate the tmux arguments back.
   i=0
   while [ "$i" -lt "$count" ]; do
     set -- "$@" "$1"
     shift
     i=$((i + 1))
   done
+  # Expansion belongs to the new pane shell.
+  # shellcheck disable=SC2016
+  set -- /bin/sh -c '"$1" wait-for "$2"; shift 2; exec "$@"' \
+    agent-dash "$mux" "$ready" "$@"
   environment_keys='PATH HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
 XDG_CACHE_HOME AGENT_TASKS_DIR AGENT_CHANGELOG_DIR CODEX_HOME CLAUDE_CONFIG_DIR
 CODEX_MODELS_FILE AGENT_QUOTA_CACHE_FILE CLAUDE_STATE_FILE CLAUDE_BIN CODEX_BIN'
@@ -132,26 +142,25 @@ CODEX_MODELS_FILE AGENT_QUOTA_CACHE_FILE CLAUDE_STATE_FILE CLAUDE_BIN CODEX_BIN'
     shift
     i=$((i - 1))
   done
-  "$mux" "$@"
+  "$mux" "$@" || {
+    printf 'agent-dash: could not start the %s view\n' "$title" >&2
+    exit 1
+  }
 }
-# The Agents view reads its dashboard pane option once at startup, so it
-# waits until that option is set. Cleanup kills a pane still waiting.
-ready=agent-dash-$$
 # Usage: spawn_view VIEW TMUX-ARGUMENT...
 spawn_view() {
   view=$1
   shift
   case $view in
     agents)
-      # Expansion belongs to the new pane shell.
-      # shellcheck disable=SC2016
-      spawn "$#" "$@" /bin/sh -c '"$1" wait-for "$2"; shift 2; exec "$@"' \
-        agent-dash "$mux" "$ready" \
-        "$quota" --agents --live ${summaries:+"$summaries"} ;;
+      title=Agents
+      spawn "$#" "$@" "$quota" --agents --live ${summaries:+"$summaries"} ;;
     timeline)
       # Summary controls belong to agent observations; timeline accepts none.
+      title=Timeline
       spawn "$#" "$@" "$quota" --timeline --live ;;
     work)
+      title='Agent Tasks'
       if [ "$records" -eq 1 ]; then
         spawn "$#" "$@" "$work" list --live
       else
@@ -164,8 +173,19 @@ then set AGENT_TASKS_DIR to your dedicated records repository.
 Run agent-task list in your shell for diagnostics. No setup was changed.'
       fi ;;
     personal)
+      title='My Tasks'
       spawn "$#" "$@" "$tasks" watch -i --all ;;
   esac
+}
+# Usage: step TITLE TMUX-ARGUMENT...; a failure names the view concerned.
+step() {
+  step_title=$1
+  shift
+  "$mux" "$@" || {
+    printf 'agent-dash: could not set up the %s view (tmux %s)\n' \
+      "$step_title" "$1" >&2
+    exit 1
+  }
 }
 if [ -n "${TMUX:-}" ]; then
   top=$(spawn_view agents new-window -P -F '#{pane_id}' -n "$name")
@@ -185,19 +205,19 @@ fi
 # A pane ID is also a valid tmux window target if the next lookup fails.
 created_windows=$top
 # Record the new window before attempting any layout changes.
-window=$("$mux" display-message -p -t "$top" '#{window_id}')
+window=$(step Agents display-message -p -t "$top" '#{window_id}')
 created_windows=$window
-target_session=$("$mux" display-message -p -t "$top" '#{session_id}')
-width=$("$mux" display-message -p -t "$top" '#{window_width}')
-height=$("$mux" display-message -p -t "$top" '#{window_height}')
+target_session=$(step Agents display-message -p -t "$top" '#{session_id}')
+width=$(step Agents display-message -p -t "$top" '#{window_width}')
+height=$(step Agents display-message -p -t "$top" '#{window_height}')
 
 # Usage: new_view_window VIEW WINDOW-SUFFIX TITLE
 new_view_window() {
   pane=$(spawn_view "$1" new-window -d -P -F '#{pane_id}' \
     -t "$target_session:" -n "$name-$2")
   created_windows="$created_windows $pane"
-  window=$("$mux" display-message -p -t "$pane" '#{window_id}')
-  "$mux" select-pane -t "$pane" -T "$3"
+  window=$(step "$3" display-message -p -t "$pane" '#{window_id}')
+  step "$3" select-pane -t "$pane" -T "$3"
 }
 work_pane=
 timeline_pane=
@@ -233,25 +253,25 @@ else
     [ $((width - left - 1)) -lt 40 ] && left=$((width - 41))
     tasks_pane=$(spawn_view personal split-window -h -P -F '#{pane_id}' \
       -t "$timeline_pane" -l $((width - left - 1)))
-    "$mux" select-pane -t "$tasks_pane" -T 'My Tasks'
+    step 'My Tasks' select-pane -t "$tasks_pane" -T 'My Tasks'
   fi
   if [ -z "$work_pane" ]; then
     work_height=$(clamp $(((height - bottom - 2) / 2)) 14 \
       $((height - bottom - 12)))
     work_pane=$(spawn_view work split-window -v -P -F '#{pane_id}' \
       -t "$top" -l "$work_height")
-    "$mux" select-pane -t "$work_pane" -T 'Agent Tasks'
+    step 'Agent Tasks' select-pane -t "$work_pane" -T 'Agent Tasks'
   fi
-  "$mux" select-pane -t "$timeline_pane" -T Timeline
+  step Timeline select-pane -t "$timeline_pane" -T Timeline
 fi
-"$mux" set-option -p -t "$top" @agent_attention_dashboard 1
-"$mux" select-pane -t "$top" -T Agents
-"$mux" wait-for -S "$ready"
+step Agents set-option -p -t "$top" @agent_attention_dashboard 1
+step Agents select-pane -t "$top" -T Agents
 if [ "$width" -ge 82 ] && [ "$height" -ge 38 ]; then
-  "$mux" select-pane -t "$work_pane"
+  step 'Agent Tasks' select-pane -t "$work_pane"
 else
-  "$mux" select-pane -t "$top"
+  step Agents select-pane -t "$top"
 fi
+"$mux" wait-for -S "$ready"
 complete=1
 if [ -n "$attach" ]; then
   "$mux" attach-session -t "=$attach"
