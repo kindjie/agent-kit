@@ -97,21 +97,26 @@ elif args[0] in ('new-window', 'new-session', 'split-window'):
         self.assertEqual(len(created), 4)
         self.assertTrue(all('/usr/bin/env' in a for a in created), created)
         self.assertEqual(len(self.commands(calls)), 4)
-        # Every view waits on one fresh channel, signalled after the last
-        # layout, title and option change.
-        channels = set()
+        # Each view waits on its own fresh channel; each channel is
+        # signalled once, after the last layout, title and option change.
+        channels = []
         for args in created:
           wait = args[args.index('/bin/sh'):]
           self.assertEqual(wait[3:5], ['agent-dash', str(self.bin / 'tmux')])
-          channels.add(wait[5])
-        self.assertEqual(len(channels), 1)
-        channel = channels.pop()
-        self.assertRegex(channel, r'^agent-dash-[0-9]+-[0-9a-f]{8}$')
-        signal = calls.index(['wait-for', '-S', channel])
+          channels.append(wait[5])
+        stem = channels[0].rsplit('-', 1)[0]
+        self.assertRegex(stem, r'^agent-dash-[0-9]+-[0-9a-f]{8}$')
+        self.assertEqual(sorted(channels), [
+          stem + '-' + view
+          for view in ('agents', 'personal', 'timeline', 'work')])
+        signals = [i for i, a in enumerate(calls) if a[:2] == ['wait-for', '-S']]
+        self.assertEqual(sorted(calls[i][2] for i in signals), sorted(channels))
         self.assertIn(['set-option', '-p', '-t', '%1',
-                       '@agent_attention_dashboard', '1'], calls[:signal])
-        self.assertEqual([a[0] for a in calls[signal + 1:]],
-                         ['attach-session'] if env.get('TMUX') == '' else [])
+                       '@agent_attention_dashboard', '1'],
+                      calls[:signals[0]])
+        self.assertEqual([a[0] for a in calls[signals[0]:]],
+                         ['wait-for'] * 4 +
+                         (['attach-session'] if env.get('TMUX') == '' else []))
 
   def test_core_default_needs_no_personal_tool_or_summaries(self):
     (self.bin / 'taskglance').unlink()
@@ -237,7 +242,10 @@ esac
 
   def test_failed_split_cleans_only_created_window(self):
     self.env['DASH_FAIL'] = 'split-window'
-    _, calls = self.run_dash(success=False)
+    result, calls = self.run_dash(success=False)
+    self.assertIn('agent-dash: could not start the Timeline view',
+                  result.stderr)
+    self.assertFalse(any(a[:2] == ['wait-for', '-S'] for a in calls))
     self.assertIn(['kill-window', '-t', '@1'], calls)
     self.assertFalse(any(a[0] in ('kill-server', 'kill-session') for a in calls))
 
@@ -272,6 +280,15 @@ class RealDashboardTest(unittest.TestCase):
                            'if [ "${DASH_FAIL:-}" = "$1" ]; then exit 1; fi\n'
                            'if [ "${DASH_NO_ATTACH:-}" = 1 ] && '
                            '[ "$1" = attach-session ]; then exit 0; fi\n'
+                           # Hold the Timeline's readiness wait until the
+                           # launcher has signalled and exited.
+                           'if [ "$1" = wait-for ] && [ "$2" != -S ] && '
+                           '[ -e "${0%/*}/hold timeline" ] && '
+                           'ps -o args= -p "$PPID" | '
+                           'grep -q -- "--timeline --live"; then\n'
+                           '  while [ ! -e "${0%/*}/launched" ]; do '
+                           'sleep 0.05; done\n'
+                           'fi\n'
                            'exec ' +
                            "'" + real + "' -S '" + str(socket) + "' \"$@\"\n")
         wrapper.chmod(0o755)
@@ -352,6 +369,16 @@ else:
         (tools / 'timeline exits').unlink()
         assert_started('-t', 'sentinel:quick', sized=False)
         tmux('kill-window', '-t', 'sentinel:quick')
+        # A view that starts waiting only after the signals still starts.
+        (tools / 'hold timeline').touch()
+        late = subprocess.run([str(tools / 'agent-dash'), 'late'], env=env,
+                              capture_output=True, text=True, timeout=8)
+        self.assertEqual(late.returncode, 0, late.stderr)
+        (tools / 'launched').touch()
+        assert_started('-t', 'sentinel:late')
+        (tools / 'hold timeline').unlink()
+        (tools / 'launched').unlink()
+        tmux('kill-window', '-t', 'sentinel:late')
         self.assertEqual(tmux('list-windows', '-t', 'sentinel', '-F',
                               '#{window_name}').stdout.splitlines(),
                          ['sentinel', 'new dashboard'])
