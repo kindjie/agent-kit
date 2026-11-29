@@ -2,10 +2,12 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -66,23 +68,66 @@ elif args[0] in ('new-window', 'new-session', 'split-window'):
   def commands(self, calls):
     commands = []
     for args in calls:
-      if args[0] != 'respawn-pane':
+      if (args[0] not in ('new-window', 'new-session', 'split-window')
+          or '/usr/bin/env' not in args):
         continue
-      command = args[4:]
-      if command[0] == '/usr/bin/env':
-        while command[1] == '-u':
-          command = [command[0], *command[3:]]
-        while '=' in command[1]:
-          command = [command[0], *command[2:]]
-        command = command[1:]
-      commands.append(command)
+      command = args[args.index('/usr/bin/env'):]
+      while command[1] == '-u':
+        command = [command[0], *command[3:]]
+      while '=' in command[1]:
+        command = [command[0], *command[2:]]
+      command = command[1:]
+      self.assertEqual(command[:2], ['/bin/sh', '-c'])
+      self.assertIn('wait-for', command[2])
+      commands.append(command[6:])  # The view after its readiness wait.
     return commands
+
+  def test_each_pane_starts_its_view_without_respawn(self):
+    # Respawning a placeholder closes its pty while the next one is
+    # allocated; at a full macOS pty slot vector that fork fails (ENXIO).
+    base = dict(self.env)
+    for env in ({}, {'TMUX': ''}, {'DASH_WIDTH': '30', 'DASH_HEIGHT': '8'}):
+      with self.subTest(env=env):
+        self.env = dict(base, **env)
+        self.log.unlink(missing_ok=True)
+        _, calls = self.run_dash('--personal')
+        self.assertFalse(any(a[0] == 'respawn-pane' for a in calls))
+        created = [a for a in calls
+                   if a[0] in ('new-window', 'new-session', 'split-window')]
+        self.assertEqual(len(created), 4)
+        self.assertTrue(all('/usr/bin/env' in a for a in created), created)
+        self.assertEqual(len(self.commands(calls)), 4)
+        # Each view waits on its own fresh channel; each channel is
+        # signalled once, after the last layout, title and option change.
+        channels = []
+        for args in created:
+          wait = args[args.index('/bin/sh'):]
+          self.assertEqual(wait[3:5], ['agent-dash', str(self.bin / 'tmux')])
+          channels.append(wait[5])
+        stem = channels[0].rsplit('-', 1)[0]
+        self.assertRegex(stem, r'^agent-dash-[0-9]+-[0-9a-f]{8}$')
+        self.assertEqual(sorted(channels), [
+          stem + '-' + view
+          for view in ('agents', 'personal', 'timeline', 'work')])
+        signals = [i for i, a in enumerate(calls)
+                   if a[:2] == ['wait-for', '-S']]
+        self.assertEqual(sorted(calls[i][2] for i in signals), sorted(channels))
+        self.assertIn(['set-option', '-p', '-t', '%1',
+                       '@agent_attention_dashboard', '1'],
+                      calls[:signals[0]])
+        self.assertEqual([a[0] for a in calls[signals[0]:]],
+                         ['wait-for'] * 4 +
+                         (['attach-session'] if env.get('TMUX') == '' else []))
 
   def test_core_default_needs_no_personal_tool_or_summaries(self):
     (self.bin / 'taskglance').unlink()
     _, calls = self.run_dash()
     commands = self.commands(calls)
     self.assertEqual(len(commands), 3)
+    # Only created views are signalled; an unused channel stays marked.
+    self.assertEqual(sorted(a[2].rsplit('-', 1)[1] for a in calls
+                            if a[:2] == ['wait-for', '-S']),
+                     ['agents', 'timeline', 'work'])
     self.assertIn([str(self.bin / 'agent-task'), 'list', '--live'], commands)
     for command in commands:
       if '--agents' in command:
@@ -202,7 +247,10 @@ esac
 
   def test_failed_split_cleans_only_created_window(self):
     self.env['DASH_FAIL'] = 'split-window'
-    _, calls = self.run_dash(success=False)
+    result, calls = self.run_dash(success=False)
+    self.assertIn('agent-dash: could not start the Timeline view',
+                  result.stderr)
+    self.assertFalse(any(a[:2] == ['wait-for', '-S'] for a in calls))
     self.assertIn(['kill-window', '-t', '@1'], calls)
     self.assertFalse(any(a[0] in ('kill-server', 'kill-session') for a in calls))
 
@@ -237,14 +285,27 @@ class RealDashboardTest(unittest.TestCase):
                            'if [ "${DASH_FAIL:-}" = "$1" ]; then exit 1; fi\n'
                            'if [ "${DASH_NO_ATTACH:-}" = 1 ] && '
                            '[ "$1" = attach-session ]; then exit 0; fi\n'
+                           # Hold the Timeline's readiness wait until the
+                           # launcher has signalled and exited.
+                           'if [ "$1" = wait-for ] && [ "$2" != -S ] && '
+                           '[ -e "${0%/*}/hold timeline" ] && '
+                           'ps -o args= -p "$PPID" | '
+                           'grep -q -- "--timeline --live"; then\n'
+                           '  while [ ! -e "${0%/*}/launched" ]; do '
+                           'sleep 0.05; done\n'
+                           'fi\n'
                            'exec ' +
                            "'" + real + "' -S '" + str(socket) + "' \"$@\"\n")
         wrapper.chmod(0o755)
         (tools / 'dashboard-python').symlink_to(sys.executable)
-        for name in ('agent-quota', 'agent-task'):
+        for name in ('agent-quota', 'agent-task', 'taskglance'):
           tool = tools / name
           tool.write_text('''#!/usr/bin/env dashboard-python
-import sys, time
+import os, subprocess, sys, time
+from pathlib import Path
+def ask(command, *args):
+  return subprocess.run(['tmux', command, '-t', os.environ['TMUX_PANE'], *args],
+                        capture_output=True, text=True).stdout.strip()
 if '--help' in sys.argv:
   print('--live')
 elif '--json' in sys.argv:
@@ -252,10 +313,38 @@ elif '--json' in sys.argv:
 elif '--cached' in sys.argv:
   print('timeline')
 else:
+  # What the view sees at startup: title, size and dashboard option.
+  print('start', ask('display-message', '-p',
+                     '#{pane_title}|#{pane_width}x#{pane_height}'),
+        'dashboard=' + ask('show-options', '-pqv',
+                           '@agent_attention_dashboard'), flush=True)
   print(' '.join(sys.argv[1:]), flush=True)
+  if '--timeline' in sys.argv and \\
+      Path(__file__).with_name('timeline exits').exists():
+    sys.exit(0)
   time.sleep(600)
 ''')
           tool.chmod(0o755)
+        def assert_started(*target, sized=True):
+          # Each view starts only with its final title, size and option.
+          for pane in tmux('list-panes', *target, '-F',
+                           '#{pane_id}|#{pane_title}|'
+                           '#{pane_width}x#{pane_height}').stdout.splitlines():
+            pane_id, title, size = pane.split('|')
+            expected = 'start %s|%s dashboard=%s' % (
+              title, size, '1' if title == 'Agents' else '')
+            deadline = time.monotonic() + 5
+            while True:
+              screen = tmux('capture-pane', '-pJ', '-t', pane_id).stdout
+              if 'start ' in screen:
+                break
+              self.assertLess(time.monotonic(), deadline, title)
+              time.sleep(0.05)
+            start = screen.splitlines()[0]
+            if not sized:  # Another view exited and resized this pane.
+              start, expected = (re.sub(r'\|[0-9x]+ ', ' ', line)
+                                 for line in (start, expected))
+            self.assertEqual(start, expected)
         env = dict(os.environ, PATH=str(tools) + ':' + os.environ['PATH'],
                    TMUX=tmux('display-message', '-p', '-t', 'sentinel:',
                              '#{socket_path},#{pid},0').stdout.strip())
@@ -264,6 +353,50 @@ else:
         panes = tmux('list-panes', '-t', 'sentinel:new dashboard', '-F',
                      '#{pane_title}|#{pane_dead}').stdout.splitlines()
         self.assertEqual(set(panes), {'Agents|0', 'Agent Tasks|0', 'Timeline|0'})
+        assert_started('-t', 'sentinel:new dashboard')
+        self.assertIn('--agents --live --no-summaries',
+                      tmux('capture-pane', '-pJ', '-t',
+                           'sentinel:new dashboard.0').stdout)
+        # A view that exits at once cannot break the launch of the others.
+        (tools / 'timeline exits').touch()
+        quick = subprocess.run([str(tools / 'agent-dash'), '--personal',
+                                'quick'], env=env, capture_output=True,
+                               text=True, timeout=8)
+        self.assertEqual(quick.returncode, 0, quick.stderr)
+        deadline = time.monotonic() + 5
+        while True:
+          titles = set(tmux('list-panes', '-t', 'sentinel:quick', '-F',
+                            '#{pane_title}').stdout.split('\n')) - {''}
+          if titles == {'Agents', 'Agent Tasks', 'My Tasks'}:
+            break
+          self.assertLess(time.monotonic(), deadline, titles)
+          time.sleep(0.05)
+        (tools / 'timeline exits').unlink()
+        assert_started('-t', 'sentinel:quick', sized=False)
+        tmux('kill-window', '-t', 'sentinel:quick')
+        # A view that starts waiting only after the signals still starts.
+        (tools / 'hold timeline').touch()
+        late = subprocess.run([str(tools / 'agent-dash'), 'late'], env=env,
+                              capture_output=True, text=True, timeout=8)
+        self.assertEqual(late.returncode, 0, late.stderr)
+        # The hold engaged: the other views start, Timeline is still held.
+        held = dict(line.split('|') for line in tmux(
+          'list-panes', '-t', 'sentinel:late', '-F',
+          '#{pane_title}|#{pane_id}').stdout.splitlines())
+        self.assertEqual(set(held), {'Agents', 'Agent Tasks', 'Timeline'})
+        deadline = time.monotonic() + 1
+        while not all('start ' in tmux('capture-pane', '-pJ', '-t',
+                                       held[title]).stdout
+                      for title in ('Agents', 'Agent Tasks')):
+          self.assertLess(time.monotonic(), deadline)
+          time.sleep(0.05)
+        self.assertNotIn('start ', tmux('capture-pane', '-pJ', '-t',
+                                        held['Timeline']).stdout)
+        (tools / 'launched').touch()
+        assert_started('-t', 'sentinel:late')
+        (tools / 'hold timeline').unlink()
+        (tools / 'launched').unlink()
+        tmux('kill-window', '-t', 'sentinel:late')
         self.assertEqual(tmux('list-windows', '-t', 'sentinel', '-F',
                               '#{window_name}').stdout.splitlines(),
                          ['sentinel', 'new dashboard'])
@@ -284,6 +417,7 @@ else:
           self.assertEqual(tmux('list-panes', '-t', 'sentinel:' + name,
                                 '-F', '#{pane_title}|#{pane_dead}').stdout.strip(),
                            title + '|0')
+          assert_started('-t', 'sentinel:' + name)
         # Outside tmux uses a new isolated session, without attaching this
         # test process. Only the adapter suppresses the terminal attach.
         subprocess.run([str(tools / 'agent-dash'), 'outside'],
@@ -292,6 +426,7 @@ else:
         self.assertEqual(tmux('list-panes', '-s', '-t', 'outside', '-F',
                               '#{pane_title}').stdout.splitlines(),
                          ['Agents', 'Agent Tasks', 'Timeline'])
+        assert_started('-s', '-t', 'outside')
         self.assertEqual(tmux('list-windows', '-t', 'sentinel', '-F',
                               '#{window_name}').stdout.splitlines(),
                          ['sentinel', 'new dashboard', 'narrow',
