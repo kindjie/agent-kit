@@ -109,7 +109,8 @@ elif args[0] in ('new-window', 'new-session', 'split-window'):
         self.assertEqual(sorted(channels), [
           stem + '-' + view
           for view in ('agents', 'personal', 'timeline', 'work')])
-        signals = [i for i, a in enumerate(calls) if a[:2] == ['wait-for', '-S']]
+        signals = [i for i, a in enumerate(calls)
+                   if a[:2] == ['wait-for', '-S']]
         self.assertEqual(sorted(calls[i][2] for i in signals), sorted(channels))
         self.assertIn(['set-option', '-p', '-t', '%1',
                        '@agent_attention_dashboard', '1'],
@@ -123,6 +124,10 @@ elif args[0] in ('new-window', 'new-session', 'split-window'):
     _, calls = self.run_dash()
     commands = self.commands(calls)
     self.assertEqual(len(commands), 3)
+    # Only created views are signalled; an unused channel stays marked.
+    self.assertEqual(sorted(a[2].rsplit('-', 1)[1] for a in calls
+                            if a[:2] == ['wait-for', '-S']),
+                     ['agents', 'timeline', 'work'])
     self.assertIn([str(self.bin / 'agent-task'), 'list', '--live'], commands)
     for command in commands:
       if '--agents' in command:
@@ -374,6 +379,19 @@ else:
         late = subprocess.run([str(tools / 'agent-dash'), 'late'], env=env,
                               capture_output=True, text=True, timeout=8)
         self.assertEqual(late.returncode, 0, late.stderr)
+        # The hold engaged: the other views start, Timeline is still held.
+        held = dict(line.split('|') for line in tmux(
+          'list-panes', '-t', 'sentinel:late', '-F',
+          '#{pane_title}|#{pane_id}').stdout.splitlines())
+        self.assertEqual(set(held), {'Agents', 'Agent Tasks', 'Timeline'})
+        deadline = time.monotonic() + 1
+        while not all('start ' in tmux('capture-pane', '-pJ', '-t',
+                                       held[title]).stdout
+                      for title in ('Agents', 'Agent Tasks')):
+          self.assertLess(time.monotonic(), deadline)
+          time.sleep(0.05)
+        self.assertNotIn('start ', tmux('capture-pane', '-pJ', '-t',
+                                        held['Timeline']).stdout)
         (tools / 'launched').touch()
         assert_started('-t', 'sentinel:late')
         (tools / 'hold timeline').unlink()
