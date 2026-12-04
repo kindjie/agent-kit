@@ -60,10 +60,11 @@ def parser():
       "with the new cursor. watch --until accepts closed, status=S, "
       "owner=ID|none, message (requires --for), or change.") + "\n" +
     textwrap.fill(
-      "Unread: a write on a task prints the lines on it addressed to the "
-      "writer that it has not seen; unread lists them across the tasks it "
-      "owns or helps on. Read cursors live on this machine, outside the "
-      "records.")
+      "Unread: a write on a task prints to stderr the lines on it "
+      "addressed to the writer that it has not acknowledged; a successful "
+      "write acknowledges them, a failed one does not. unread lists them "
+      "across the tasks it owns or helps on. Read cursors live on this "
+      "machine, outside the records.")
   )
   p = Parser(
     description=textwrap.fill("Manage task files and git commits. " +
@@ -125,9 +126,8 @@ def parser():
 
   estimate_options(new)
 
-  show = add("show", "Read a task, associations and cursor; writes no "
-             "records. An identified reader's read cursor advances when "
-             "the output includes its unread messages.",
+  show = add("show", "Read a task, associations and cursor; writes "
+             "nothing and acknowledges no unread messages.",
              "agent-task show T-0001")
   show.add_argument("task")
   show.add_argument("--after")
@@ -292,12 +292,13 @@ def parser():
   events.add_argument("--interval", default="5")
   events.add_argument("--pending-wait", default=str(PENDING_WAIT))
   unread = add("unread", "Print unread log lines addressed to you on the "
-               "live tasks you own or help, then advance your read "
-               "cursors; writes no records.",
+               "live tasks you own or help, oldest first, and acknowledge "
+               "the ones printed; writes no records.",
                "agent-task --agent helper unread")
   unread.add_argument("--peek", action="store_true")
   unread.add_argument("--json", action="store_true")
-  watch = add("watch", "Poll task changes; writes no records.",
+  watch = add("watch", "Poll task changes; writes nothing and "
+              "acknowledges no unread messages.",
               "agent-task watch T-0001 --until closed")
   watch.add_argument("task")
   watch.add_argument("--for", dest="for_id")
@@ -371,7 +372,7 @@ def parser():
     "transfer": "move open associated records to this live task",
     "by": "live task that supersedes this one",
     "for_id": "show lines addressed to this ID or all",
-    "peek": "print without advancing the read cursors",
+    "peek": "print without acknowledging",
     "until": ("closed, status=S, owner=ID|none, message (requires "
               "--for), or change"),
     "timeout": "watch deadline in seconds; exit 4 on timeout",
@@ -462,7 +463,7 @@ def main():
     roots_to_write.append(changes)
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
-  inbox = None
+  inbox = pending = None
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
                     auto_recover=args.command != "recover") as authoritative:
@@ -470,44 +471,59 @@ def main():
       # Unread messages for the writer, read before its own entry lands.
       import agent_records_inbox as inbox
       pending = inbox.before_write(root, args.task, agent)
-    if args.command == "new":
-      new_task(root, args, agent, push_policy(cfg, root, changes))
-    elif args.command in ("show", "list", "next"):
-      task_read(root, changes, args, authoritative)
-    elif args.command == "unread":
-      from agent_records_inbox import unread
-      unread(root, args, authoritative)
-    elif dependency_read:
-      dependency_view(root, args, authoritative)
-    elif args.command == "lint":
-      errors = lint_tasks(root, changes)
-      for error in errors:
-        print(error)
-      return 1 if errors else 0
-    elif args.command == "sync":
-      sync(root, push_policy(cfg, root, changes))
-    elif args.command == "recover":
-      from agent_records_core import (read_journal, resolve_cross,
-                                      recover_single)
-      pending = read_journal(root) or (
-        read_journal(changes) if changes else None)
-      if pending:
-        print("journal:", pending.get("operation", pending["id"]))
-        if pending.get("cross") or pending.get("cross_stub"):
-          from agent_records_changelog import lint_records
-          resolve_cross(
-            root, changes, args.keep, args.discard,
-            {"tasks": lambda: lint_tasks(root, changes),
-             "changelog": lambda: lint_records(changes, root)})
-        else:
-          recover_single(root, keep=args.keep, discard=args.discard,
-                         validator=lambda: lint_tasks(root, changes))
-    elif args.command == "close":
-      close_task(root, changes, args, agent, push_policy(cfg, root, changes))
-    else:
-      alter_task(root, args, agent, push_policy(cfg, root, changes), changes)
+    try:
+      code = write_or_read(args, cfg, root, changes, agent, authoritative,
+                           dependency_read)
+    except BaseException:
+      if inbox:
+        # A refused or failed write still shows them, unacknowledged.
+        inbox.print_pending(pending)
+      raise
     if inbox:
-      inbox.after_write(root, args.task, agent, pending)
+      inbox.print_pending(pending)
+      inbox.acknowledge(root, agent, pending)
+  return code
+
+
+def write_or_read(args, cfg, root, changes, agent, authoritative,
+                  dependency_read):
+  """Run the selected command under main's locks; return its exit code."""
+  if args.command == "new":
+    new_task(root, args, agent, push_policy(cfg, root, changes))
+  elif args.command in ("show", "list", "next"):
+    task_read(root, changes, args, authoritative)
+  elif args.command == "unread":
+    from agent_records_inbox import unread
+    unread(root, args, authoritative)
+  elif dependency_read:
+    dependency_view(root, args, authoritative)
+  elif args.command == "lint":
+    errors = lint_tasks(root, changes)
+    for error in errors:
+      print(error)
+    return 1 if errors else 0
+  elif args.command == "sync":
+    sync(root, push_policy(cfg, root, changes))
+  elif args.command == "recover":
+    from agent_records_core import (read_journal, resolve_cross,
+                                    recover_single)
+    pending = read_journal(root) or (
+      read_journal(changes) if changes else None)
+    if pending:
+      print("journal:", pending.get("operation", pending["id"]))
+      if pending.get("cross") or pending.get("cross_stub"):
+        from agent_records_changelog import lint_records
+        resolve_cross(
+          root, changes, args.keep, args.discard,
+          {"tasks": lambda: lint_tasks(root, changes),
+           "changelog": lambda: lint_records(changes, root)})
+      else:
+        recover_single(root, keep=args.keep, discard=args.discard,
+                       validator=lambda: lint_tasks(root, changes))
+  elif args.command == "close":
+    close_task(root, changes, args, agent, push_policy(cfg, root, changes))
+  else:
+    alter_task(root, args, agent, push_policy(cfg, root, changes), changes)
   return 0
 
 

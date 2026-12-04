@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +39,15 @@ class InboxBase(RecordsFixture):
   def as_agent(self, agent, *args, code=0):
     return self.run_cmd("agent-task", "--agent", agent, *args, code=code)
 
+  def write(self, agent, *args, code=0):
+    """Run as agent and return the whole result: messages go to stderr."""
+    result = subprocess.run(
+      [sys.executable, str(ROOT / "bin/agent-task"), "--agent", agent,
+       *args], cwd=self.base, env=self.env, text=True,
+      capture_output=True, timeout=8)
+    self.assertEqual(result.returncode, code, result)
+    return result
+
   def send(self, task, to, text, sender="agent-a"):
     return self.as_agent(sender, "log", task, text, "--to", to)
 
@@ -58,7 +68,7 @@ class InboxBase(RecordsFixture):
 
 
 class WriterInboxTest(InboxBase):
-  def test_log_shows_unread_addressed_lines_once(self):
+  def test_log_shows_unread_addressed_lines_on_stderr_once(self):
     task = self.task()
     self.as_agent("agent-a", "helper", "add", task, "agent-b")
     self.as_agent("agent-b", "log", task, "starting")
@@ -66,82 +76,102 @@ class WriterInboxTest(InboxBase):
     self.send(task, "agent-c", "for c only")
     self.as_agent("agent-a", "log", task, "plain note")
     self.send(task, "all", "everyone pause")
-    out = self.as_agent("agent-b", "log", task, "progress")
-    self.assertIn(HEADER, out)
-    self.assertIn("stop and merge main", out)
-    self.assertIn("everyone pause", out)
-    self.assertNotIn("for c only", out)
-    self.assertNotIn("plain note", out)
-    self.assertEqual(self.as_agent("agent-b", "log", task, "again"), "")
+    result = self.write("agent-b", "log", task, "progress")
+    self.assertEqual(result.stdout, "")
+    self.assertIn(HEADER, result.stderr)
+    self.assertIn("stop and merge main", result.stderr)
+    self.assertIn("everyone pause", result.stderr)
+    self.assertNotIn("for c only", result.stderr)
+    self.assertNotIn("plain note", result.stderr)
+    self.assertNotIn(HEADER, self.write("agent-b", "log", task, "x").stderr)
     # The sender's own broadcast is not unread mail for the sender.
     self.assertNotIn("everyone pause",
-                     self.as_agent("agent-a", "log", task, "next"))
+                     self.write("agent-a", "log", task, "next").stderr)
 
   def test_other_writes_deliver_and_others_messages_stay_hidden(self):
     task = self.task()
     self.send(task, "agent-b", "for b only")
     self.send(task, "agent-c", "for c")
-    out = self.as_agent("agent-c", "log", task, "hello")
-    self.assertIn("for c", out)
-    self.assertNotIn("for b only", out)
+    err = self.write("agent-c", "log", task, "hello").stderr
+    self.assertIn("for c", err)
+    self.assertNotIn("for b only", err)
     self.send(task, "agent-a", "owner note", sender="agent-c")
-    out = self.as_agent("agent-a", "set", task, "--known", "fact")
-    self.assertIn("owner note", out)
-    self.assertNotIn("for b only", out)
+    err = self.write("agent-a", "set", task, "--known", "fact").stderr
+    self.assertIn("owner note", err)
+    self.assertNotIn("for b only", err)
 
-  def test_quiet_without_messages(self):
+  def test_quiet_until_a_message_arrives(self):
     task = self.task()
-    self.assertEqual(self.as_agent("agent-a", "log", task, "note"), "")
-    self.assertEqual(self.as_agent("agent-b", "log", task, "note"), "")
+    self.assertNotIn(HEADER, self.write("agent-a", "log", task, "n").stderr)
+    self.assertNotIn(HEADER, self.write("agent-b", "log", task, "n").stderr)
+    self.send(task, "agent-b", "now there is one")
+    self.assertIn("now there is one",
+                  self.write("agent-b", "log", task, "n").stderr)
 
-  def test_first_read_starts_after_own_last_entry(self):
+  def test_failed_write_prints_and_does_not_advance(self):
     task = self.task()
-    self.send(task, "agent-b", "old message")
-    self.as_agent("agent-b", "log", task, "read it")
+    self.send(task, "agent-b", "stop, I took over")
+    result = self.write("agent-b", "release", task, "--note", "done",
+                        code=1)
+    self.assertIn("stop, I took over", result.stderr)
+    self.assertIn("stop, I took over",
+                  self.write("agent-b", "log", task, "ok").stderr)
+    self.assertNotIn(HEADER, self.write("agent-b", "log", task, "x").stderr)
+
+  def test_unwritable_state_still_prints_every_time(self):
+    task = self.task(owner="agent-b")
+    inbox = self.base / "agent-kit" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    inbox.chmod(0o500)
+    self.addCleanup(inbox.chmod, 0o700)
+    self.send(task, "agent-b", "stop")
+    for text in ("one", "two"):
+      self.assertIn("stop", self.write("agent-b", "log", task, text).stderr)
+    result = self.write("agent-b", "unread")
+    self.assertIn("read cursor not saved", result.stderr)
+
+  def test_first_read_without_a_cursor_starts_at_the_beginning(self):
+    task = self.task()
+    self.as_agent("agent-a", "helper", "add", task, "agent-b")
+    self.send(task, "agent-b", "stop before your entry")
+    self.assertIn("stop before your entry",
+                  self.as_agent("agent-b", "unread"))
+    self.as_agent("agent-b", "log", task, "progress")
+    # A missing cursor (first install) means the whole log is unread,
+    # even lines older than the agent's own last entry.
     shutil.rmtree(self.base / "agent-kit" / "inbox")
     self.send(task, "agent-b", "new message")
-    out = self.as_agent("agent-b", "log", task, "progress")
-    self.assertIn("new message", out)
-    self.assertNotIn("old message", out)
+    err = self.write("agent-b", "log", task, "again").stderr
+    self.assertIn("stop before your entry", err)
+    self.assertIn("new message", err)
 
-  def test_long_backlog_shows_the_newest_lines_and_a_pointer(self):
+  def test_long_backlog_shows_oldest_first_and_keeps_the_rest(self):
     task = self.task()
     for index in range(12):
       self.send(task, "agent-b", f"message {index:02d}")
-    out = self.as_agent("agent-b", "log", task, "progress")
-    self.assertIn("message 11", out)
-    self.assertNotIn("message 00", out)
-    self.assertIn("4 earlier", out)
-    self.assertIn("agent-task show " + task, out)
+    err = self.write("agent-b", "log", task, "progress").stderr
+    self.assertIn("message 00", err)
+    self.assertIn("message 09", err)
+    self.assertNotIn("message 10", err)
+    self.assertIn("2 more unread", err)
+    err = self.write("agent-b", "log", task, "progress").stderr
+    self.assertNotIn("message 09", err)
+    self.assertIn("message 10", err)
+    self.assertIn("message 11", err)
+    self.assertNotIn(HEADER, self.write("agent-b", "log", task, "x").stderr)
 
 
 class ReadCursorTest(InboxBase):
-  def test_show_marks_read_only_when_it_printed_the_unread_lines(self):
+  def test_show_never_consumes_even_when_filtered(self):
     task = self.task()
-    self.send(task, "agent-b", "first")
-    self.run_cmd("agent-task", "--agent", "agent-b", "show", task, "--full")
-    self.assertEqual(self.as_agent("agent-b", "log", task, "x"), "")
-    self.send(task, "agent-b", "second")
-    for index in range(6):
-      self.as_agent("agent-a", "log", task, f"filler {index}")
-    self.run_cmd("agent-task", "--agent", "agent-b", "show", task,
-                 "--tail", "2")
-    self.assertIn("second", self.as_agent("agent-b", "log", task, "y"))
+    self.send(task, "agent-b", "stop now")
+    for args in (("--full",), ("--json",), ()):
+      out = self.run_cmd("agent-task", "--agent", "agent-b", "show", task,
+                         *args, env=dict(self.env, AGENT_ID="agent-b"))
+      self.assertIn("stop now", out)
+    self.assertIn("stop now", self.write("agent-b", "log", task, "x").stderr)
 
-  def test_show_marks_read_for_the_agent_id_variable(self):
-    task = self.task()
-    self.send(task, "agent-b", "first")
-    self.run_cmd("agent-task", "show", task,
-                 env=dict(self.env, AGENT_ID="agent-b"))
-    self.assertEqual(self.as_agent("agent-b", "log", task, "x"), "")
-
-  def test_show_without_identity_marks_nothing(self):
-    task = self.task()
-    self.send(task, "agent-b", "first")
-    self.run_cmd("agent-task", "show", task, "--full")
-    self.assertIn("first", self.as_agent("agent-b", "log", task, "x"))
-
-  def test_watch_for_self_marks_read(self):
+  def test_watch_never_consumes(self):
     task = self.task()
     show = self.run_cmd("agent-task", "show", task)
     after = show.rsplit("cursor: ", 1)[1].strip()
@@ -151,18 +181,9 @@ class ReadCursorTest(InboxBase):
                        "--after", after, "--until", "message",
                        "--timeout", "5", env=env)
     self.assertIn("wake up", out)
-    self.assertEqual(self.as_agent("agent-b", "log", task, "x"), "")
-
-  def test_watch_for_someone_else_marks_nothing(self):
-    task = self.task()
-    show = self.run_cmd("agent-task", "show", task)
-    after = show.rsplit("cursor: ", 1)[1].strip()
-    self.send(task, "agent-b", "wake up")
-    env = dict(self.env, AGENT_ID="agent-c")
     self.run_cmd("agent-task", "watch", task, "--for", "agent-b",
-                 "--after", after, "--until", "message", "--timeout", "5",
-                 env=env)
-    self.assertIn("wake up", self.as_agent("agent-b", "log", task, "x"))
+                 "--until", "message", "--timeout", "1", code=4, env=env)
+    self.assertIn("wake up", self.write("agent-b", "log", task, "x").stderr)
 
   def test_unread_covers_held_and_helped_tasks_and_advances(self):
     owned = self.task(owner="agent-b", title="Owned")
@@ -182,9 +203,10 @@ class ReadCursorTest(InboxBase):
     self.assertEqual(data["agent"], "agent-b")
     self.assertEqual(sorted(m["task"] for m in data["messages"]),
                      sorted([owned, helped]))
+    # Neither --peek nor --json acknowledges anything.
+    self.assertIn("on owned", self.as_agent("agent-b", "unread"))
     self.assertEqual(self.as_agent("agent-b", "unread"), "")
     state = self.base / "agent-kit" / "inbox" / "agent-b.json"
-    self.assertTrue(state.is_file())
     self.assertEqual(state.stat().st_mode & 0o777, 0o600)
 
   def test_unread_needs_an_identity(self):
@@ -197,8 +219,39 @@ class ReadCursorTest(InboxBase):
   def test_unread_refuses_mid_recovery(self):
     task = self.task(owner="agent-b")
     self.send(task, "agent-b", "hello")
+    self.assertIn("hello", self.as_agent("agent-b", "unread", "--peek"))
     self.pending_journal(task)
     self.as_agent("agent-b", "unread", code=5)
+
+
+class CursorStoreTest(InboxBase):
+  def setUp(self):
+    super().setUp()
+    env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.base)})
+    env.start()
+    self.addCleanup(env.stop)
+    sys.path.insert(0, str(ROOT / "bin"))
+    self.addCleanup(sys.path.remove, str(ROOT / "bin"))
+    import agent_records_inbox
+    self.inbox = agent_records_inbox
+    self.lines = [f"- 2026-01-01 00:00:0{i} +0000 agent-a -> agent-b -- m{i}"
+                  for i in range(5)]
+
+  def test_save_never_moves_backwards_on_the_same_log(self):
+    self.inbox.save("agent-b", self.tasks, "T-0001", self.lines, 5)
+    self.inbox.save("agent-b", self.tasks, "T-0001", self.lines, 3)
+    saved = self.inbox.stored("agent-b", self.tasks, "T-0001")
+    self.assertTrue(saved.startswith("5:"))
+
+  def test_shrunken_log_replaces_the_cursor(self):
+    self.inbox.save("agent-b", self.tasks, "T-0001", self.lines, 5)
+    shorter = self.lines[:2] + ["- 2026-01-01 00:00:09 +0000 agent-a -> "
+                                "agent-b -- replaced"]
+    self.assertEqual(self.inbox.start(
+      shorter, self.inbox.stored("agent-b", self.tasks, "T-0001")), 0)
+    self.inbox.save("agent-b", self.tasks, "T-0001", shorter, 3)
+    self.assertEqual(self.inbox.start(
+      shorter, self.inbox.stored("agent-b", self.tasks, "T-0001")), 3)
 
 
 class HookInboxTest(InboxBase):

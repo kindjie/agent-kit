@@ -1192,7 +1192,6 @@ def task_read(root, changes, args, authoritative=True):
     related = associations(changes, args.task) if command == "show" else []
     if command == "show":
       lines = log_lines(body)
-      shown_from = 0
       if args.after:
         if not re.fullmatch(r"\d+:[0-9a-f]{16}", args.after):
           raise bad_cursor(args.after, args.task)
@@ -1215,7 +1214,6 @@ def task_read(root, changes, args, authoritative=True):
       if compact:
         tail = max(0, getattr(args, "tail", SHOW_TAIL))
         older = max(0, len(lines) - tail)
-        shown_from = older
         if older:
           body = (body[:body.index("## Log")] + "## Log\n" +
                   "\n".join(lines[older:]) + "\n")
@@ -1241,9 +1239,6 @@ def task_read(root, changes, args, authoritative=True):
                      "".join("\n" + n for n in notes) +
                      "\ncursor: " + cursor(lines)).splitlines():
           print(prefix + line)
-      if authoritative and not args.no_messages:
-        from agent_records_inbox import caller, mark_read
-        mark_read(caller(args.agent), root, fields["id"], lines, shown_from)
     else:
       return fields, body
   elif command in ("list", "next"):
@@ -1308,13 +1303,6 @@ def watch_task(root, changes, args):
   deadline = time.monotonic() + timeout
   previous = args.after
   previous_fields = None
-  reader = None
-  if args.for_id:
-    from agent_records_inbox import caller, mark_read
-    reader = caller(args.agent)
-    reader = reader if reader == args.for_id else None
-  # --after declares what the reader consumed; otherwise only what it saw.
-  base = 0 if args.after else None
   while True:
     with record_locks(root, changes, wait=args.wait,
                       unlocked=args.unlocked,
@@ -1350,9 +1338,6 @@ def watch_task(root, changes, args):
           print(("" if authoritative else "UNVERIFIED ") +
                 args.task + " " + line)
       current = cursor(lines)
-      base = count if base is None else base
-      if reader and authoritative:
-        mark_read(reader, root, args.task, lines, base)
       until = args.until
       met = ((until == "closed" and fields["status"] in CLOSED) or
              (until and until.startswith("status=") and

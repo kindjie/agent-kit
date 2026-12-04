@@ -92,12 +92,14 @@ explicitly.
   before you close, release or hand off. Read your task before every
   submit, merge or push, too.
 - **Unread messages come to you:** every write to a task (`log`, `set`,
-  `check` and the rest) prints the lines on it addressed to you that you
-  have not seen, marked `Unread messages addressed to you`; act on them
-  before your plan. `agent-task unread` lists them across the tasks you
-  own or help on, and the records hook adds them as context at most once
-  a minute. Cursors are per agent on this machine and advance only past
-  lines you were shown. This does not replace the watch above.
+  `check` and the rest) prints on stderr the lines on it addressed to you
+  that you have not acknowledged, marked `Unread messages addressed to
+  you`; read them before continuing your plan. `agent-task unread` lists
+  them across the tasks you own or help on, and the records hook adds
+  them as context at most once a minute. Only a successful write or
+  `unread` acknowledges; `show`, `watch`, `--peek` and the hook never do,
+  so a line repeats until then. Keep stderr visible on records writes.
+  This does not replace the watch above.
   For several tasks, use `agent-task events T-0001 T-0002` and resume with
   its JSON cursor via `--after`. It returns one batch per wake; `--for ID`
   filters messages while preserving state changes. Exit 4 is a timeout,

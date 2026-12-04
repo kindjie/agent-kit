@@ -575,16 +575,22 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_records_inbox
 ```
 
 `test_agent_records_inbox.py` uses real temporary records repositories.
-It covers unread addressed lines shown once after a write, broadcasts,
-silence without messages, lines for other agents never shown, the first
-read starting after the agent's own last entry, long backlogs, cursor
-advance through `unread`, `show` (only when it printed the lines) and
-`watch --for` the caller's own ID, and `unread` refusing without an
-identity or mid-recovery (exit 5). Hook cases run the sibling
-`agent-task`: delivery at most once a minute, IDs learned from literal
-`--agent`/`AGENT_ID=` records commands, silence without a session ID,
-for an unknown ID, without `agent-task`, and while a pending journal
-awaits recovery, when the state-creation reminder still appears.
+It covers unread addressed lines printed on stderr after a write and
+acknowledged by it, broadcasts, lines for other agents never shown, a
+failed write printing without acknowledging, an unwritable state
+directory, the first read without a cursor starting at line 0, a long
+backlog printed oldest first in batches, `show` and `watch` never
+acknowledging (also when output is filtered), `unread` text versus
+`--peek`/`--json`, and `unread` refusing without an identity or
+mid-recovery (exit 5). Direct cursor-store cases cover monotonic saves
+and replacing a cursor after the log shrinks. Hook cases run the sibling
+`agent-task`: delivery at most once a minute and once per session, never
+acknowledging, IDs learned only from the session's own records commands
+(not echo, comments or another command's `AGENT_ID=` prefix), the
+six-second budget, silence without a session ID, for an unknown ID,
+without `agent-task`, and while a pending journal awaits recovery, when
+the state-creation reminder still appears. Each silence case also checks
+a positive delivery.
 
 ## Agent Records
 

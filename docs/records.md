@@ -457,22 +457,23 @@ Agents sharing a task may use `helper add`, `log --to`, `show --after` and
 `watch --for` to exchange messages. `watch` prints a cursor to resume from;
 after a log rewrite, scan the full log it prints before resuming.
 
-Messages also reach an agent that is working rather than reading. After
-any write to a task (`log`, `set`, `check`, `status` and the rest),
-`agent-task` prints the lines on that task addressed to the writer or to
-`all` that it has not yet seen, under `Unread messages addressed to you`,
-and nothing extra when there are none. `agent-task unread` does the same
-across the live tasks the agent owns or helps on (`--peek` leaves the
-cursors alone), and the records hook delivers it as context at most once
-a minute. Read cursors are per agent and per machine, under
+Messages also reach an agent that is working rather than reading. Any
+write to a task (`log`, `set`, `check`, `status` and the rest) prints on
+stderr the lines on that task addressed to the writer or to `all` that it
+has not acknowledged, oldest first and ten at a time, under `Unread
+messages addressed to you`; it prints nothing extra when there are none.
+`agent-task unread` lists them across the live tasks the agent owns or
+helps on, and the records hook adds them as context at most once a
+minute. Printing is not reading: only a successful write or `unread` in
+text mode acknowledges the lines it printed. A failed write, `unread
+--peek` or `--json`, `show`, `watch` and the hook never do, so a line
+repeats until acknowledged rather than being lost to a filtered or
+discarded output. Read cursors are per agent and per machine, under
 `${XDG_STATE_HOME:-~/.local/state}/agent-kit/inbox/`, never in the
-records repository. They advance only past lines the agent was shown: by
-those commands, a `show` that printed them, or `watch --for` its own ID;
-an `--after` cursor counts as read up to that point. Without a cursor,
-reading starts after the agent's own last entry. The reader is the ID it
-writes as (`--agent`, else `AGENT_ID`, else the session ID), and lines
-addressed only to others are never shown. This complements, not replaces,
-the rule to read your task before every submit, merge or push, and to arm
+records repository; without a cursor, or after the log was rewritten,
+every addressed line counts as unread. Lines addressed only to others are
+never shown, and sender IDs are self-reported. This complements the rule
+to read your task before every submit, merge or push, and to arm
 `agent-task watch` when you can wait in the background.
 
 Every mutation requires `--agent` or `AGENT_ID`; inherited session variables do
