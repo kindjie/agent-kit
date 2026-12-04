@@ -33,8 +33,10 @@ OPTION_HINTS = {
   "--here": ("--repo", "the repository name"),
 }
 
+# Python 3.14+ adds its own ", maybe you meant 'x'?"; ours replaces it.
 CHOICE_RE = re.compile(
-  r"argument (?P<arg>\S+): invalid choice: '(?P<value>[^']*)' "
+  r"argument (?P<arg>\S+): invalid choice: '(?P<value>[^']*)'"
+  r"(?P<builtin>, maybe you meant '[^']*'\?)? "
   r"\(choose from (?P<choices>.*)\)$")
 
 
@@ -44,6 +46,8 @@ class Parser(argparse.ArgumentParser):
   def error(self, message):
     match = CHOICE_RE.match(message)
     if match:
+      if match["builtin"]:
+        message = message.replace(match["builtin"], "", 1)
       choices = re.findall(r"'([^']*)'", match["choices"])
       value = match["value"]
       guess = next((hint for hint in COMMAND_HINTS.get(value, ())
