@@ -242,8 +242,12 @@ class TransitionTest(RecordsFixture):
     shown = self.run_cmd("agent-task", "show", task)
     self.assertIn("- [ ] docs: API page\n", shown)
     self.assertIn("- [ ] docs: documentation updated\n", shown)
+    # A Unicode line separator could forge a checklist or log line.
+    before = next(self.tasks.glob(task + "-*.md")).read_bytes()
     self.run_task("agent-a", "check", task, "6", "--evidence",
-                  "a\u2028- [ ] fake")
+                  "a\u2028- [ ] fake", code=2)
+    self.assertEqual(next(self.tasks.glob(task + "-*.md")).read_bytes(),
+                     before)
     self.run_task("agent-a", "check", task, "7", "--evidence", "done")
     shown = self.run_cmd("agent-task", "show", task)
     self.assertIn("- [x] target -- evidence: done\n- [ ] other\n", shown)

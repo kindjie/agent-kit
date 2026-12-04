@@ -344,7 +344,9 @@ def log_lines(body):
   match = re.search(r"(?m)^## Log\s*$", body)
   if not match:
     raise RecordsError("task has no Log section", 2)
-  return [line for line in body[match.end():].splitlines()
+  # Records end lines with \n only; splitlines() would also split on
+  # U+2028 and similar inside a line, letting text forge another entry.
+  return [line.removesuffix("\r") for line in body[match.end():].split("\n")
           if line.startswith("- ")]
 
 

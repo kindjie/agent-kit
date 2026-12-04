@@ -590,7 +590,9 @@ acknowledging, IDs learned only from the session's own records commands
 six-second budget, silence without a session ID, for an unknown ID,
 without `agent-task`, and while a pending journal awaits recovery, when
 the state-creation reminder still appears. Each silence case also checks
-a positive delivery.
+a positive delivery. Forged-line cases refuse log text carrying control
+characters or Unicode line separators and check that the log parser
+splits only on newlines.
 
 ## Agent Records
 

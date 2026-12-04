@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -93,10 +94,17 @@ def parse_record_date(value):
 
 
 def one_line(value, name="text"):
+  """Refuse anything str.splitlines() or a terminal would treat as more
+  than plain text on one line: control characters except tab, and the
+  Unicode line and paragraph separators."""
   if not isinstance(value, str):
     raise RecordsError(name + " must be text", 2)
   if "\n" in value or "\r" in value:
     raise RecordsError(name + " must be one line", 2)
+  if any(char != "\t" and unicodedata.category(char) in ("Cc", "Zl", "Zp")
+         for char in value):
+    raise RecordsError(name + " must not contain control characters or "
+                       "line separators", 2)
   return value
 
 
