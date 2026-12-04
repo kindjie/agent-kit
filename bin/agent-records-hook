@@ -3,7 +3,12 @@
 
 post-tool: after a shell command that creates state outliving the session
 (a worktree, stash, new branch, tool install or service), remind the agent
-to record it with agent-changelog. It only reminds; it never blocks.
+to record it with agent-changelog. It only reminds; it never blocks. At most
+once a minute per session it also delivers unread task-log lines addressed
+to the session's agent IDs, on the live tasks they own or help, through
+`agent-task unread`. Those IDs are the session-derived one and any ID the
+session passed literally to its own records commands (`--agent ID`,
+`AGENT_ID=ID`).
 
 session-start: tell the agent its records ID, the tasks it holds, open
 tasks and open changelog entries for the current repository, and where the
@@ -26,6 +31,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 # (kind, pattern): commands that leave state behind. Reading, listing and
@@ -65,6 +72,15 @@ WHY = {
   "service": "a service or background container",
 }
 CLAIMED = ("in-progress", "in-review", "blocked")
+INBOX_INTERVAL = 60  # seconds between message checks per session
+INBOX_BUDGET = 6  # seconds a check may spend across all IDs
+INBOX_IDS = 4  # explicit IDs remembered per session
+AGENT_ID = r"([A-Za-z0-9._@:-]{1,64})(?![^\s;&|)])"
+RECORDS_CMD = r"\bagent-(?:task|changelog)\b"
+AGENT_OPTION = re.compile(RECORDS_CMD + r"[^;&|\n]*?\s--agent(?:=|\s+)" +
+                          AGENT_ID)
+AGENT_ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?AGENT_ID=" +
+                          AGENT_ID)
 
 
 def configured() -> bool:
@@ -320,6 +336,98 @@ def session_context(payload: dict, provider: str) -> str:
   return "\n".join(lines)
 
 
+def explicit_ids(command: str) -> list[str]:
+  """IDs a command literally names for its own records calls: `--agent ID`
+  on agent-task or agent-changelog, or `AGENT_ID=ID` beside one. Quoted
+  text, heredoc bodies and variables do not count."""
+  plain = QUOTED.sub('""', without_heredoc_bodies(command))
+  found = AGENT_OPTION.findall(plain)
+  if re.search(START + r"(?:\S*/)?" + RECORDS_CMD.removeprefix(r"\b"),
+               plain):
+    found += AGENT_ASSIGN.findall(plain)
+  return list(dict.fromkeys(found))
+
+
+def session_state(session: str, provider: str) -> Path:
+  root = Path(os.environ.get("XDG_STATE_HOME") or
+              Path.home() / ".local/state")
+  name = hashlib.sha256((provider + ":" + session).encode()).hexdigest()[:16]
+  return root / "agent-kit" / "inbox" / ("session-" + name + ".json")
+
+
+def write_state(path: Path, data: dict) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+  fd, name = tempfile.mkstemp(prefix=".session-", dir=path.parent)
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+      json.dump(data, stream)
+    os.replace(name, path)
+  finally:
+    if os.path.exists(name):
+      os.unlink(name)
+
+
+def records_command() -> str | None:
+  """agent-task beside this hook, else the one on PATH."""
+  sibling = Path(os.path.realpath(__file__)).parent / "agent-task"
+  if os.access(sibling, os.X_OK):
+    return str(sibling)
+  return shutil.which("agent-task")
+
+
+def inbox_context(payload: dict, provider: str, command: str) -> str:
+  """Unread addressed lines, at most once a minute per session."""
+  session = str(payload.get("session_id") or "")
+  if not session:
+    return ""
+  path = session_state(session, provider)
+  try:
+    state = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    state = {}
+  if not isinstance(state, dict):
+    state = {}
+  known = [i for i in state.get("ids") or [] if isinstance(i, str)]
+  learned = [i for i in explicit_ids(command) if i not in known]
+  checked = state.get("checked")
+  checked = checked if isinstance(checked, (int, float)) else 0
+  started = time.time()
+  due = not 0 <= started - checked < INBOX_INTERVAL
+  if not (due or learned):
+    return ""
+  ids = (known + learned)[-INBOX_IDS:]
+  write_state(path, {"checked": started if due else checked, "ids": ids})
+  tool = records_command()
+  if not due or not tool:
+    return ""
+  sections = []
+  for ident in dict.fromkeys([records_id(provider, session), *ids]):
+    remaining = INBOX_BUDGET - (time.time() - started)
+    if remaining < 1:
+      break
+    try:
+      result = subprocess.run(
+        [tool, "--wait", "2", "--agent", ident, "unread", "--json"],
+        capture_output=True, text=True, timeout=min(4, remaining),
+        stdin=subprocess.DEVNULL)
+      found = (json.loads(result.stdout).get("messages")
+               if result.returncode == 0 else None)
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+      continue
+    lines = []
+    for message in found or []:
+      task = message.get("task")
+      if message.get("omitted"):
+        lines.append(f"({message['omitted']} earlier on {task}; agent-task "
+                     f"show {task} --full prints them)")
+      lines.extend(f"{task} {line}" for line in message.get("lines") or [])
+    if lines:
+      sections.append(f"Unread messages addressed to you ({ident}); act on "
+                      "them before continuing your plan:\n" +
+                      "\n".join(lines))
+  return "\n".join(sections)
+
+
 def emit(event: str, context: str) -> None:
   if context:
     json.dump({"hookSpecificOutput": {"hookEventName": event,
@@ -339,8 +447,13 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(payload, dict) or not configured():
       return 0
     if args.mode == "post-tool":
-      found = reminders(command_of(payload.get("tool_input")))
-      emit("PostToolUse", "\n".join(message for _, message in found))
+      command = command_of(payload.get("tool_input"))
+      found = [message for _, message in reminders(command)]
+      try:
+        found.append(inbox_context(payload, args.provider, command))
+      except Exception:  # messages are best effort; reminders still go out
+        pass
+      emit("PostToolUse", "\n".join(text for text in found if text))
     else:
       emit("SessionStart", session_context(payload, args.provider))
   except Exception:  # never let a reminder break the session

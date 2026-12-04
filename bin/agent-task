@@ -58,7 +58,12 @@ def parser():
       "Cursor: N:HASH identifies N consumed log lines. A rewritten log "
       "prints the full log; scan for lines addressed to you and resume "
       "with the new cursor. watch --until accepts closed, status=S, "
-      "owner=ID|none, message (requires --for), or change.")
+      "owner=ID|none, message (requires --for), or change.") + "\n" +
+    textwrap.fill(
+      "Unread: a write on a task prints the lines on it addressed to the "
+      "writer that it has not seen; unread lists them across the tasks it "
+      "owns or helps on. Read cursors live on this machine, outside the "
+      "records.")
   )
   p = Parser(
     description=textwrap.fill("Manage task files and git commits. " +
@@ -120,7 +125,9 @@ def parser():
 
   estimate_options(new)
 
-  show = add("show", "Read a task, associations and cursor; writes nothing.",
+  show = add("show", "Read a task, associations and cursor; writes no "
+             "records. An identified reader's read cursor advances when "
+             "the output includes its unread messages.",
              "agent-task show T-0001")
   show.add_argument("task")
   show.add_argument("--after")
@@ -284,7 +291,13 @@ def parser():
   events.add_argument("--timeout", default="540")
   events.add_argument("--interval", default="5")
   events.add_argument("--pending-wait", default=str(PENDING_WAIT))
-  watch = add("watch", "Poll task changes; writes nothing.",
+  unread = add("unread", "Print unread log lines addressed to you on the "
+               "live tasks you own or help, then advance your read "
+               "cursors; writes no records.",
+               "agent-task --agent helper unread")
+  unread.add_argument("--peek", action="store_true")
+  unread.add_argument("--json", action="store_true")
+  watch = add("watch", "Poll task changes; writes no records.",
               "agent-task watch T-0001 --until closed")
   watch.add_argument("task")
   watch.add_argument("--for", dest="for_id")
@@ -358,6 +371,7 @@ def parser():
     "transfer": "move open associated records to this live task",
     "by": "live task that supersedes this one",
     "for_id": "show lines addressed to this ID or all",
+    "peek": "print without advancing the read cursors",
     "until": ("closed, status=S, owner=ID|none, message (requires "
               "--for), or change"),
     "timeout": "watch deadline in seconds; exit 4 on timeout",
@@ -440,20 +454,29 @@ def main():
   if args.command == "list" and args.live:
     from agent_records_live_terminal import run_live
     return run_live(root, changes, args)
-  read = args.command in ("show", "list", "next", "lint") or dependency_read
+  read = (args.command in ("show", "list", "next", "lint", "unread") or
+          dependency_read)
   agent = "reader" if read else require_agent(args.agent)
   roots_to_write = [] if read else [root]
   if args.command == "close" and (args.transfer or args.by):
     roots_to_write.append(changes)
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
+  inbox = None
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
                     auto_recover=args.command != "recover") as authoritative:
+    if not read and getattr(args, "task", None):
+      # Unread messages for the writer, read before its own entry lands.
+      import agent_records_inbox as inbox
+      pending = inbox.before_write(root, args.task, agent)
     if args.command == "new":
       new_task(root, args, agent, push_policy(cfg, root, changes))
     elif args.command in ("show", "list", "next"):
       task_read(root, changes, args, authoritative)
+    elif args.command == "unread":
+      from agent_records_inbox import unread
+      unread(root, args, authoritative)
     elif dependency_read:
       dependency_view(root, args, authoritative)
     elif args.command == "lint":
@@ -483,6 +506,8 @@ def main():
       close_task(root, changes, args, agent, push_policy(cfg, root, changes))
     else:
       alter_task(root, args, agent, push_policy(cfg, root, changes), changes)
+    if inbox:
+      inbox.after_write(root, args.task, agent, pending)
   return 0
 
 

@@ -89,7 +89,15 @@ explicitly.
   `agent-task watch T-NNNN --for <your id> --until message` running and
   re-arm it from the cursor it prints. Otherwise read
   `agent-task show T-NNNN --after <cursor>` at each milestone, and always
-  before you close, release or hand off.
+  before you close, release or hand off. Read your task before every
+  submit, merge or push, too.
+- **Unread messages come to you:** every write to a task (`log`, `set`,
+  `check` and the rest) prints the lines on it addressed to you that you
+  have not seen, marked `Unread messages addressed to you`; act on them
+  before your plan. `agent-task unread` lists them across the tasks you
+  own or help on, and the records hook adds them as context at most once
+  a minute. Cursors are per agent on this machine and advance only past
+  lines you were shown. This does not replace the watch above.
   For several tasks, use `agent-task events T-0001 T-0002` and resume with
   its JSON cursor via `--after`. It returns one batch per wake; `--for ID`
   filters messages while preserving state changes. Exit 4 is a timeout,
@@ -178,9 +186,12 @@ Pass --agent helper-0123456789abcdef to every records write and --holder
 with that ID to steamos. In Claude Code, also start each shell call with
 `export AGENT_ID=helper-0123456789abcdef;`; in Codex, pass the flags alone so
 allow rules match. Run nested claude/codex with `env -u AGENT_ID`.
-At each milestone, read new messages with
+Read the task before every submit, merge or push and at each milestone:
   agent-task show T-0001 --after <cursor>
-and report progress or blockers with
+When you can wait in the background, keep
+  agent-task watch T-0001 --for helper-0123456789abcdef --until message
+running and re-arm it from the cursor it prints. Report progress or
+blockers with
   agent-task log T-0001 --to <my id> '...'.
 ```
 

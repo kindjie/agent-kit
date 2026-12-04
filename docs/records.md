@@ -447,12 +447,35 @@ matching a call that needs approval.
 Start nested claude or codex sessions with `env -u AGENT_ID`.
 Use agent-task --agent helper-0123456789abcdef log T-0001
   --to all 'Progress update' for coordination.
+Read your task (agent-task show T-0001 --after <cursor>) before every
+submit, merge or push. When you can wait in the background, keep
+agent-task watch T-0001 --for helper-0123456789abcdef --until message
+running and re-arm it from the cursor it prints.
 ```
 
 Agents sharing a task may use `helper add`, `log --to`, `show --after` and
 `watch --for` to exchange messages. `watch` prints a cursor to resume from;
-after a log rewrite, scan the full log it prints before resuming. Every
-mutation requires `--agent` or `AGENT_ID`; inherited session variables do
+after a log rewrite, scan the full log it prints before resuming.
+
+Messages also reach an agent that is working rather than reading. After
+any write to a task (`log`, `set`, `check`, `status` and the rest),
+`agent-task` prints the lines on that task addressed to the writer or to
+`all` that it has not yet seen, under `Unread messages addressed to you`,
+and nothing extra when there are none. `agent-task unread` does the same
+across the live tasks the agent owns or helps on (`--peek` leaves the
+cursors alone), and the records hook delivers it as context at most once
+a minute. Read cursors are per agent and per machine, under
+`${XDG_STATE_HOME:-~/.local/state}/agent-kit/inbox/`, never in the
+records repository. They advance only past lines the agent was shown: by
+those commands, a `show` that printed them, or `watch --for` its own ID;
+an `--after` cursor counts as read up to that point. Without a cursor,
+reading starts after the agent's own last entry. The reader is the ID it
+writes as (`--agent`, else `AGENT_ID`, else the session ID), and lines
+addressed only to others are never shown. This complements, not replaces,
+the rule to read your task before every submit, merge or push, and to arm
+`agent-task watch` when you can wait in the background.
+
+Every mutation requires `--agent` or `AGENT_ID`; inherited session variables do
 not silently grant the parent's identity. `--force REASON` is only for the
 human owner's explicit instruction, quoted or cited in the reason. It never
 bypasses a completion gate; close as `cancelled` or `superseded` with a reason

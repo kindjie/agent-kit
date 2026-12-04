@@ -44,11 +44,19 @@ A delegate in the other tool (`codex exec` from Claude Code, `claude -p`
 from Codex) or in a background process cannot receive cross-session
 messages, so for anything beyond a single exchange the task is the channel.
 Add the delegate as a helper (`agent-task helper add T-NNNN <id>`), brief
-it to read `agent-task show T-NNNN --after <cursor>` at milestones and to
-report progress and blockers with `agent-task log T-NNNN --to <your id>`,
-and wait with `agent-task watch T-NNNN --for <its id> --until message` (or
+it to read `agent-task show T-NNNN --after <cursor>` before every submit,
+merge or push and at milestones, to arm `agent-task watch T-NNNN --for
+<its id> --until message` when it can wait in the background, and to
+report progress and blockers with `agent-task log T-NNNN --to <your id>`.
+Wait with `agent-task watch T-NNNN --for <its id> --until message` (or
 `--until closed`) instead of polling. Its final result still comes back as
 its output.
+
+A delegate that keeps writing to its task also receives your messages
+without reading: each write prints the lines addressed to it that it has
+not seen, and the records hook adds them as context at most once a minute.
+Neither wakes a delegate parked on a long background command, so the
+brief's read-before-acting and watch rules still apply.
 
 ## Coordination and waiting
 

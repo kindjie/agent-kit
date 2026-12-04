@@ -570,6 +570,22 @@ and Codex tool inputs, the PostToolUse context JSON, silence
 without records configuration or on bad input, and the session-start
 summary through a stubbed `agent-task` and `agent-changelog`.
 
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_records_inbox
+```
+
+`test_agent_records_inbox.py` uses real temporary records repositories.
+It covers unread addressed lines shown once after a write, broadcasts,
+silence without messages, lines for other agents never shown, the first
+read starting after the agent's own last entry, long backlogs, cursor
+advance through `unread`, `show` (only when it printed the lines) and
+`watch --for` the caller's own ID, and `unread` refusing without an
+identity or mid-recovery (exit 5). Hook cases run the sibling
+`agent-task`: delivery at most once a minute, IDs learned from literal
+`--agent`/`AGENT_ID=` records commands, silence without a session ID,
+for an unknown ID, without `agent-task`, and while a pending journal
+awaits recovery, when the state-creation reminder still appears.
+
 ## Agent Records
 
 The explicit local starter setup tests run with:
