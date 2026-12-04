@@ -326,8 +326,9 @@ def current_id():
 
 
 def state_path(name):
-  root = Path(os.environ.get(
-    "XDG_STATE_HOME", str(Path.home() / ".local/state")))
+  # An empty XDG_STATE_HOME means the default, not the current directory.
+  root = Path(os.environ.get("XDG_STATE_HOME") or
+              str(Path.home() / ".local/state"))
   return root / "agent-kit" / name
 
 

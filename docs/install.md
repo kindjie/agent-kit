@@ -250,7 +250,9 @@ the sibling `agent-task unread --peek` locally, with no fetch or network,
 takes well under a second per ID, and stops after six seconds. It never
 acknowledges a line, delivers each line once per session, and sends at
 most ten per check, newest first, so a fresh stop is not queued behind a
-backlog. It prunes other sessions' state after seven days. It only
+backlog; it remembers delivered lines only while they stay unread. It
+prunes other sessions' state after seven days, and read cursors and their
+lock files untouched for 30 days. It only
 adds context, never blocks, and stays silent when the records tools are
 not configured or the records cannot be read (for example while a pending
 journal awaits recovery). Claude Code, in `~/.claude/settings.json`:

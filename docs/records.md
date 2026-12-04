@@ -469,6 +469,11 @@ minute, newest first across tasks. Printing is not reading: only
 printed. Writes, `unread --peek` or `--json`, `show`, `watch` and the
 hook never do, so a line repeats on every write until the agent runs
 `agent-task unread`; output that was discarded or filtered loses nothing.
+`agent-task unread` covers the live tasks the agent owns, helps on, has
+written on or is named on in a `--to` list, so a coordinator who only
+logs on a task can acknowledge what it prints; `agent-task unread
+T-0001` reads the named tasks only, closed ones included. A write that
+leaves more than ten unread says to run it to page through them.
 Read cursors are per agent and per machine, under
 `${XDG_STATE_HOME:-~/.local/state}/agent-kit/inbox/`, never in the
 records repository. Without a cursor (first use, or a rewritten log),

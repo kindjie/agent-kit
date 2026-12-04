@@ -95,8 +95,10 @@ explicitly.
   `check` and the rest) prints on stderr the lines on it addressed to you
   that you have not acknowledged, marked `Unread messages addressed to
   you`; read them before continuing your plan. `agent-task unread` lists
-  them across the tasks you own or help on, and the records hook adds
-  them as context at most once a minute. Only `agent-task unread` (not
+  them across the live tasks you own, help on, have written on or are
+  named on (`agent-task unread T-NNNN` for one task), and the records
+  hook adds them as context at most once a minute. Only `agent-task
+  unread` (not
   `--peek` or `--json`) marks them read; writes, `show`, `watch` and the
   hook never do, so they repeat until you run it. Without a cursor yet,
   lines older than 24 hours are summarised, not shown. This does not

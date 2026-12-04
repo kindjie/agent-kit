@@ -582,14 +582,21 @@ unwritable state directory, the 24-hour window without a cursor (older
 lines summarised; `AGENT_TASK_UNREAD_HOURS` widens it) and no window
 with one, a long backlog printed in batches, a fresh line ahead of a
 backlog, `show` and `watch` never acknowledging (also when output is
-filtered), `unread` text versus `--peek`/`--json`, and `unread` refusing
-without an identity or mid-recovery (exit 5). Direct cursor-store cases
-cover monotonic saves (also from concurrent processes) and replacing a
-cursor after the log shrinks. Hook cases run the sibling `agent-task`:
+filtered), `unread` text versus `--peek`/`--json`, `unread` covering
+tasks the agent only wrote on or is named on (a lead acknowledging a
+worker's message) but not a bare broadcast elsewhere, skipping an
+unrelated task without a log, `unread T-NNNN`,
+and `unread` refusing without an identity or mid-recovery (exit 5).
+Direct cursor-store cases cover monotonic saves (also from concurrent
+processes), replacing a cursor after the log shrinks, and an empty
+`XDG_STATE_HOME` meaning the default. Hook cases run the sibling
+`agent-task`:
 delivery at most once a minute and once per session, never
 acknowledging, after a write with discarded output, newest first so a
 fresh stop on a later task beats a 30-line backlog in one check, the
-window, pruning week-old session state, IDs learned only from the
+window, paging a backlog once and forgetting acknowledged lines,
+pruning week-old session state and month-old read cursors, IDs learned
+only from the
 session's own records commands (not echo, comments, escaped separators
 or another command's `AGENT_ID=` prefix; `time`, `env AGENT_ID=` and
 line continuations are recognised), the six-second budget, silence

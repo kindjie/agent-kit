@@ -63,7 +63,8 @@ def parser():
       "Unread: a write on a task prints to stderr the lines on it "
       "addressed to the writer that it has not acknowledged, and never "
       "acknowledges them; only unread (text mode) does. unread lists them "
-      "across the tasks it owns or helps on. Without a read cursor, lines "
+      "across the live tasks it owns, helps on, has written on or is named "
+      "on, or on the tasks it is given. Without a read cursor, lines "
       "older than AGENT_TASK_UNREAD_HOURS (default 24) are summarised, not "
       "shown. Read cursors live on this machine, outside the records.")
   )
@@ -293,10 +294,12 @@ def parser():
   events.add_argument("--interval", default="5")
   events.add_argument("--pending-wait", default=str(PENDING_WAIT))
   unread = add("unread", "Print unread log lines addressed to you on the "
-               "live tasks you own or help, newest task first, and "
+               "given tasks, else on the live tasks you own, help on, have "
+               "written on or are named on, newest task first, and "
                "acknowledge the ones printed; the only command that "
                "acknowledges. Writes no records.",
-               "agent-task --agent helper unread")
+               "agent-task --agent helper unread T-0001")
+  unread.add_argument("tasks", nargs="*", metavar="task")
   unread.add_argument("--peek", action="store_true")
   unread.add_argument("--json", action="store_true")
   watch = add("watch", "Poll task changes; writes nothing and "

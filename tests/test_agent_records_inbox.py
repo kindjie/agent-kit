@@ -195,7 +195,8 @@ class WriterInboxTest(InboxBase):
     self.assertIn("message 00", err)
     self.assertIn("message 09", err)
     self.assertNotIn("message 10", err)
-    self.assertIn("2 more unread", err)
+    self.assertIn(f"(2 more unread on {task}; run `agent-task unread "
+                  f"{task}` to page through them)", err)
     out = self.as_agent("agent-b", "unread")
     self.assertIn("message 09", out)
     self.assertNotIn("message 10", out)
@@ -218,6 +219,35 @@ class WriterInboxTest(InboxBase):
     # Acknowledgement is a prefix; the fresh line repeats until reached.
     self.assertIn("fresh stop", self.as_agent("agent-b", "unread"))
     self.assertEqual(self.as_agent("agent-b", "unread"), "")
+
+
+  def test_a_lead_who_does_not_hold_the_task_can_acknowledge(self):
+    task = self.task(owner="worker")
+    self.as_agent("worker", "log", task, "ready for review", "--to", "lead")
+    err = self.write("lead", "log", task, "looking").stderr
+    self.assertIn("ready for review", err)
+    self.assertIn("Run `agent-task unread " + task + "`",
+                  err.splitlines()[-1])
+    self.assertIn("ready for review", self.as_agent("lead", "unread"))
+    self.assertNotIn(HEADER, self.write("lead", "log", task, "ok").stderr)
+
+  def test_unread_covers_tasks_written_on_and_named_tasks(self):
+    wrote = self.task(title="Wrote")
+    named = self.task(title="Named")
+    self.as_agent("agent-b", "log", wrote, "starting")
+    self.send(wrote, "all", "everyone pause")
+    self.send(named, "all", "broadcast elsewhere")
+    peek = self.as_agent("agent-b", "unread", "--peek")
+    self.assertIn("everyone pause", peek)
+    self.assertNotIn("broadcast elsewhere", peek)
+    out = self.as_agent("agent-b", "unread", named)
+    self.assertIn("broadcast elsewhere", out)
+    self.assertNotIn("everyone pause", out)
+    self.assertNotIn(HEADER,
+                     self.write("agent-b", "log", named, "seen").stderr)
+    self.assertIn("everyone pause",
+                  self.write("agent-b", "log", wrote, "again").stderr)
+    self.as_agent("agent-b", "unread", "T-9999", code=1)
 
 
 class ReadCursorTest(InboxBase):
@@ -244,14 +274,15 @@ class ReadCursorTest(InboxBase):
                  "--until", "message", "--timeout", "1", code=4, env=env)
     self.assertIn("wake up", self.write("agent-b", "log", task, "x").stderr)
 
-  def test_unread_covers_held_and_helped_tasks_and_advances(self):
+  def test_unread_covers_involved_tasks_and_advances(self):
     owned = self.task(owner="agent-b", title="Owned")
     helped = self.task(title="Helped")
     other = self.task(title="Other")
     self.as_agent("agent-a", "helper", "add", helped, "agent-b")
     self.send(owned, "agent-b", "on owned")
     self.send(helped, "agent-b", "on helped")
-    self.send(other, "agent-b", "on other")
+    # A broadcast alone does not bring an uninvolved task into scope.
+    self.send(other, "all", "on other")
     self.send(helped, "agent-c", "for c")
     peek = self.as_agent("agent-b", "unread", "--peek")
     self.assertIn("on owned", peek)
@@ -267,6 +298,17 @@ class ReadCursorTest(InboxBase):
     self.assertEqual(self.as_agent("agent-b", "unread"), "")
     state = self.base / "agent-kit" / "inbox" / "agent-b.json"
     self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+
+  def test_unread_skips_an_unrelated_task_without_a_log(self):
+    broken = self.task(title="Broken")
+    task = self.task(owner="agent-b")
+    self.send(task, "agent-b", "still delivered")
+    path = next(self.tasks.glob(broken + "-*.md"))
+    path.write_text(path.read_text().split("## Log", 1)[0])
+    subprocess.run(["git", "-C", str(self.tasks), "commit", "-qam", "cut"],
+                   env=self.env, check=True)
+    self.assertIn("still delivered", self.as_agent("agent-b", "unread"))
+    self.as_agent("agent-b", "unread", broken, code=2)
 
   def test_unread_needs_an_identity(self):
     err = subprocess.run(
@@ -317,6 +359,13 @@ class CursorStoreTest(InboxBase):
       self.assertEqual([p.wait(timeout=30) for p in procs], [0] * 8)
       saved = self.inbox.stored("agent-b", self.tasks, "T-0001")
       self.assertTrue(saved.startswith("5:"), saved)
+
+  def test_empty_xdg_state_home_means_the_default(self):
+    import agent_records_core
+    with patch.dict(os.environ, {"XDG_STATE_HOME": ""}):
+      self.assertEqual(agent_records_core.state_path("inbox"),
+                       agent_records_core.Path.home() /
+                       ".local/state/agent-kit/inbox")
 
   def test_shrunken_log_replaces_the_cursor(self):
     self.inbox.save("agent-b", self.tasks, "T-0001", self.lines, 5)
@@ -369,6 +418,8 @@ class HookInboxTest(InboxBase):
     context = self.hook()
     self.assertIn(HEADER, context)
     self.assertIn("self-reported", context)
+    self.assertIn("They stay unread until you run `agent-task", context)
+    self.assertNotIn("write to the task", context)
     self.assertIn("stop resubmitting", context)
     self.assertNotIn("not for you", context)
     self.send(task, self.me, "second message")
@@ -498,6 +549,46 @@ class HookInboxTest(InboxBase):
     self.assertFalse(old.exists())
     self.assertTrue(recent.exists())
     self.assertTrue(HOOK.session_state(self.session, "claude").exists())
+
+
+  def test_hook_pages_a_backlog_once_and_forgets_read_lines(self):
+    task = self.task()
+    self.as_agent("agent-a", "helper", "add", task, self.me)
+    for index in range(6):
+      self.send(task, self.me, f"line {index}")
+    delivered = []
+    with patch.object(HOOK, "INBOX_LINES", 2):
+      for check in range(4):
+        if check:
+          self.expire_rate_limit()
+        delivered += re.findall(r"line \d", self.hook())
+    self.assertEqual(sorted(delivered), [f"line {i}" for i in range(6)])
+    self.as_agent(self.me, "unread")
+    self.send(task, self.me, "after reading")
+    self.expire_rate_limit()
+    self.assertIn("after reading", self.hook())
+    state = json.loads(HOOK.session_state(self.session, "claude").read_text())
+    seen = state["seen"]
+    self.assertEqual(sum(len(v) for v in seen.values()), 1, seen)
+
+  def test_hook_prunes_month_old_read_cursors(self):
+    inbox = self.base / "agent-kit" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    month = 31 * 24 * 3600
+    paths = {}
+    for name in ("old.json", "old.lock", "recent.json", "recent.lock",
+                 "stray.lock"):
+      paths[name] = inbox / name
+      paths[name].write_text("{}")
+    for name in ("old.json", "old.lock", "recent.lock", "stray.lock"):
+      stat = paths[name].stat()
+      os.utime(paths[name], (stat.st_atime - month, stat.st_mtime - month))
+    self.hook()
+    self.assertFalse(paths["old.json"].exists())
+    self.assertFalse(paths["old.lock"].exists())
+    self.assertFalse(paths["stray.lock"].exists())
+    self.assertTrue(paths["recent.json"].exists())
+    self.assertTrue(paths["recent.lock"].exists())
 
 
 class ExplicitIdTest(unittest.TestCase):
