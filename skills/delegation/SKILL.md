@@ -55,7 +55,8 @@ its output.
 A delegate that keeps writing to its task also receives your messages
 without reading: each write prints on stderr the lines addressed to it
 that it has not acknowledged, and the records hook adds them as context
-at most once a minute; a line repeats until the delegate acknowledges it.
+at most once a minute; a line repeats until the delegate runs
+`agent-task unread`.
 Neither wakes a delegate parked on a long background command, so the
 brief's read-before-acting and watch rules still apply.
 

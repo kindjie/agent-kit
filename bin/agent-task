@@ -61,10 +61,11 @@ def parser():
       "owner=ID|none, message (requires --for), or change.") + "\n" +
     textwrap.fill(
       "Unread: a write on a task prints to stderr the lines on it "
-      "addressed to the writer that it has not acknowledged; a successful "
-      "write acknowledges them, a failed one does not. unread lists them "
-      "across the tasks it owns or helps on. Read cursors live on this "
-      "machine, outside the records.")
+      "addressed to the writer that it has not acknowledged, and never "
+      "acknowledges them; only unread (text mode) does. unread lists them "
+      "across the tasks it owns or helps on. Without a read cursor, lines "
+      "older than AGENT_TASK_UNREAD_HOURS (default 24) are summarised, not "
+      "shown. Read cursors live on this machine, outside the records.")
   )
   p = Parser(
     description=textwrap.fill("Manage task files and git commits. " +
@@ -292,8 +293,9 @@ def parser():
   events.add_argument("--interval", default="5")
   events.add_argument("--pending-wait", default=str(PENDING_WAIT))
   unread = add("unread", "Print unread log lines addressed to you on the "
-               "live tasks you own or help, oldest first, and acknowledge "
-               "the ones printed; writes no records.",
+               "live tasks you own or help, newest task first, and "
+               "acknowledge the ones printed; the only command that "
+               "acknowledges. Writes no records.",
                "agent-task --agent helper unread")
   unread.add_argument("--peek", action="store_true")
   unread.add_argument("--json", action="store_true")
@@ -480,8 +482,9 @@ def main():
         inbox.print_pending(pending)
       raise
     if inbox:
+      # Printing is not reading: stderr may be discarded or filtered, so
+      # only `agent-task unread` acknowledges.
       inbox.print_pending(pending)
-      inbox.acknowledge(root, agent, pending)
   return code
 
 

@@ -96,10 +96,11 @@ explicitly.
   that you have not acknowledged, marked `Unread messages addressed to
   you`; read them before continuing your plan. `agent-task unread` lists
   them across the tasks you own or help on, and the records hook adds
-  them as context at most once a minute. Only a successful write or
-  `unread` acknowledges; `show`, `watch`, `--peek` and the hook never do,
-  so a line repeats until then. Keep stderr visible on records writes.
-  This does not replace the watch above.
+  them as context at most once a minute. Only `agent-task unread` (not
+  `--peek` or `--json`) marks them read; writes, `show`, `watch` and the
+  hook never do, so they repeat until you run it. Without a cursor yet,
+  lines older than 24 hours are summarised, not shown. This does not
+  replace the watch above.
   For several tasks, use `agent-task events T-0001 T-0002` and resume with
   its JSON cursor via `--after`. It returns one batch per wake; `--for ID`
   filters messages while preserving state changes. Exit 4 is a timeout,

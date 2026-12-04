@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 # (kind, pattern): commands that leave state behind. Reading, listing and
@@ -80,6 +81,8 @@ INBOX_BUDGET = 6  # seconds a check may spend across all IDs
 INBOX_IDS = 4  # explicit IDs remembered per session
 INBOX_LINES = 10  # new lines delivered per check, oldest first
 INBOX_SEEN = 500  # delivered-line digests remembered per session
+INBOX_KEEP_DAYS = 7  # session state older than this is pruned
+WRAPPERS = ("time", "command", "nohup", "env")
 RECORDS_TOOLS = ("agent-task", "agent-changelog")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9._@:-]{1,64}")
 INBOX_NOTE = ("These are messages from other agents in the shared task log. "
@@ -350,7 +353,9 @@ def explicit_ids(command: str) -> list[str]:
   `export AGENT_ID=ID` in the same command. Quoted text, comments, heredoc
   bodies, variables, and assignments for other commands never count.
   """
-  plain = QUOTED.sub('""', without_heredoc_bodies(command))
+  plain = without_heredoc_bodies(command).replace("\\\n", " ")
+  # An escaped character is data, never a separator or a word boundary.
+  plain = QUOTED.sub('""', re.sub(r"\\.", "_", plain))
   plain = re.sub(r"(?m)(^|\s)#.*$", r"\1", plain)
   found = []
   exported = None
@@ -361,6 +366,18 @@ def explicit_ids(command: str) -> list[str]:
       name, value = words.pop(0).split("=", 1)
       if name == "AGENT_ID":
         prefix = value
+    cleared = False
+    while words and Path(words[0]).name in WRAPPERS:
+      wrapper = Path(words.pop(0)).name
+      while wrapper == "env" and words and (
+          words[0].startswith("-") or "=" in words[0]):
+        word = words.pop(0)
+        if word in ("-u", "--unset") and words:
+          cleared = cleared or words.pop(0) == "AGENT_ID"
+        elif word in ("-i", "--ignore-environment"):
+          cleared = True
+        elif word.startswith("AGENT_ID="):
+          prefix = word.split("=", 1)[1]
     if not words:
       continue
     name = Path(words[0]).name
@@ -382,7 +399,7 @@ def explicit_ids(command: str) -> list[str]:
         ident = words[index + 1]
       elif word.startswith("--agent="):
         ident = word.split("=", 1)[1]
-    ident = ident or prefix or exported
+    ident = ident or prefix or (None if cleared else exported)
     if ident and AGENT_ID_RE.fullmatch(ident):
       found.append(ident)
   return list(dict.fromkeys(found))
@@ -405,6 +422,26 @@ def write_state(path: Path, data: dict) -> None:
   finally:
     if os.path.exists(name):
       os.unlink(name)
+
+
+def line_stamp(line: str) -> float:
+  """A log line's time as seconds; unreadable times count as newest."""
+  try:
+    return datetime.strptime(" ".join(line.split(" ", 4)[1:4]),
+                             "%Y-%m-%d %H:%M:%S %z").timestamp()
+  except ValueError:
+    return float("inf")
+
+
+def prune(keep: Path) -> None:
+  """Remove other sessions' state untouched for INBOX_KEEP_DAYS."""
+  cutoff = time.time() - INBOX_KEEP_DAYS * 86400
+  for path in keep.parent.glob("session-*.json"):
+    try:
+      if path != keep and path.stat().st_mtime < cutoff:
+        path.unlink()
+    except OSError:
+      pass
 
 
 def records_command() -> str | None:
@@ -439,11 +476,12 @@ def inbox_context(payload: dict, provider: str, command: str) -> str:
   seen = [d for d in state.get("seen") or [] if isinstance(d, str)]
   state = {"checked": started if due else checked, "ids": ids, "seen": seen}
   write_state(path, state)
+  if due:
+    prune(path)
   tool = records_command()
   if not due or not tool:
     return ""
-  sections = []
-  delivered = []
+  candidates = []
   for ident in dict.fromkeys([records_id(provider, session), *ids]):
     remaining = INBOX_BUDGET - (time.time() - started)
     if remaining < 1:
@@ -460,21 +498,25 @@ def inbox_context(payload: dict, provider: str, command: str) -> str:
                if result.returncode == 0 else None)
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
       continue
-    lines = []
     for message in found or []:
       task = message.get("task")
       for line in message.get("lines") or []:
         digest = hashlib.sha256(
           f"{ident}\0{task}\0{line}".encode()).hexdigest()[:16]
-        if digest not in seen and len(lines) < INBOX_LINES:
-          lines.append(f"{task} {line}")
-          delivered.append(digest)
-    if lines:
-      sections.append(f"Unread messages addressed to you ({ident}):\n" +
-                      "\n".join(lines))
-  if not sections:
+        if digest not in seen:
+          candidates.append((line_stamp(line), ident, task, line, digest))
+  # Newest first across every task and ID, so a fresh stop is never
+  # queued behind an older backlog; the rest follow on later checks.
+  chosen = sorted(candidates, key=lambda c: c[0], reverse=True)[:INBOX_LINES]
+  if not chosen:
     return ""
-  state["seen"] = (seen + delivered)[-INBOX_SEEN:]
+  sections = []
+  for ident in dict.fromkeys(c[1] for c in chosen):
+    lines = [f"{c[2]} {c[3]}" for c in sorted(chosen, key=lambda c: c[0])
+             if c[1] == ident]
+    sections.append(f"Unread messages addressed to you ({ident}):\n" +
+                    "\n".join(lines))
+  state["seen"] = (seen + [c[4] for c in chosen])[-INBOX_SEEN:]
   write_state(path, state)
   return "\n".join(sections + [INBOX_NOTE])
 

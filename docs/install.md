@@ -248,7 +248,9 @@ also adds unread task-log lines addressed to the session's agent IDs (see
 `AGENT_ID=ID` on the command, or `export AGENT_ID=ID` before it). It runs
 the sibling `agent-task unread --peek` locally, with no fetch or network,
 takes well under a second per ID, and stops after six seconds. It never
-acknowledges a line, and it delivers each line once per session. It only
+acknowledges a line, delivers each line once per session, and sends at
+most ten per check, newest first, so a fresh stop is not queued behind a
+backlog. It prunes other sessions' state after seven days. It only
 adds context, never blocks, and stays silent when the records tools are
 not configured or the records cannot be read (for example while a pending
 journal awaits recovery). Claude Code, in `~/.claude/settings.json`:
