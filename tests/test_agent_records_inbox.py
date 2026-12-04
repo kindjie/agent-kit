@@ -240,6 +240,7 @@ class HookInboxTest(InboxBase):
     self.send(task, "agent-c", "not for you")
     context = self.hook()
     self.assertIn(HEADER, context)
+    self.assertIn("self-reported", context)
     self.assertIn("stop resubmitting", context)
     self.assertNotIn("not for you", context)
     self.send(task, self.me, "second message")
@@ -251,6 +252,14 @@ class HookInboxTest(InboxBase):
     self.expire_rate_limit()
     self.assertEqual(self.hook(), "")
 
+  def test_hook_never_acknowledges(self):
+    task = self.task()
+    self.as_agent("agent-a", "helper", "add", task, "lane-1")
+    self.send(task, "lane-1", "stop now")
+    context = self.hook("agent-task --agent lane-1 show " + task)
+    self.assertIn("stop now", context)
+    self.assertIn("stop now", self.as_agent("lane-1", "unread"))
+
   def test_hook_learns_ids_the_session_writes_as(self):
     task = self.task()
     self.as_agent("agent-a", "helper", "add", task, "lane-1")
@@ -261,19 +270,41 @@ class HookInboxTest(InboxBase):
       "export AGENT_ID=lane-1; agent-task log " + task + " progress")
     self.assertIn("for lane one", context)
     self.assertNotIn("for lane two", context)
-    self.expire_rate_limit()
-    self.assertEqual(self.hook('echo "agent-task --agent lane-2 show"'), "")
+    for command in ('echo "agent-task --agent lane-2 show"',
+                    "echo agent-task --agent lane-2 show",
+                    "ls # agent-task --agent lane-2",
+                    "agent-task helper add " + task + " x && "
+                    "AGENT_ID=lane-2 codex exec"):
+      self.expire_rate_limit()
+      self.assertEqual(self.hook(command), "", command)
     self.expire_rate_limit()
     context = self.hook("agent-task --agent lane-2 show " + task)
     self.assertIn("for lane two", context)
 
+  def test_hook_check_stops_within_its_time_budget(self):
+    clock = [1000.0]
+    calls = []
+
+    def run(args, **kwargs):
+      calls.append(kwargs["timeout"])
+      clock[0] += 4
+      raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+    state = HOOK.session_state(self.session, "claude")
+    HOOK.write_state(state, {"checked": 0, "ids": ["lane-1", "lane-2"]})
+    with patch.object(HOOK.time, "time", side_effect=lambda: clock[0]), \
+         patch.object(HOOK.subprocess, "run", side_effect=run):
+      self.assertEqual(self.hook(), "")
+    self.assertEqual(calls, [4, 2])
+
   def test_hook_without_session_or_with_unknown_id_is_silent(self):
     task = self.task()
-    self.send(task, "agent-a", "owner message", sender="agent-c")
+    self.as_agent("agent-a", "helper", "add", task, self.me)
+    self.send(task, self.me, "for this session", sender="agent-c")
     self.assertEqual(self.hook(session=False), "")
     self.assertEqual(
       list((self.base / "agent-kit").glob("inbox/session-*")), [])
     self.assertEqual(self.hook(session="unknown-session"), "")
+    self.assertIn("for this session", self.hook())
 
   def test_hook_survives_records_mid_recovery(self):
     task = self.task()
@@ -290,6 +321,8 @@ class HookInboxTest(InboxBase):
     self.send(task, self.me, "stop")
     with patch.object(HOOK, "records_command", return_value=None):
       self.assertEqual(self.hook(), "")
+    self.expire_rate_limit()
+    self.assertIn("stop", self.hook())
 
 
 class ExplicitIdTest(unittest.TestCase):
@@ -299,12 +332,20 @@ class ExplicitIdTest(unittest.TestCase):
                      ["lane-1"])
     self.assertEqual(ids("agent-task log T-0001 x --agent=lane-1"),
                      ["lane-1"])
+    self.assertEqual(ids("cd /src && ~/bin/agent-task --agent lane-1 show"),
+                     ["lane-1"])
     self.assertEqual(ids("export AGENT_ID=lane-2; agent-task show T-0001"),
                      ["lane-2"])
     self.assertEqual(ids("AGENT_ID=lane-3 agent-changelog list"),
                      ["lane-3"])
     self.assertEqual(ids("agent-task log T-0001 x --to lane-4"), [])
     self.assertEqual(ids('echo "agent-task --agent lane-5"'), [])
+    self.assertEqual(ids("echo agent-task --agent lane-5"), [])
+    self.assertEqual(ids("ls # agent-task --agent lane-5"), [])
+    self.assertEqual(ids("ls; # x; agent-task --agent lane-5"), [])
     self.assertEqual(ids("agent-task --agent \"$ID\" log T-0001 x"), [])
     self.assertEqual(ids("env -u AGENT_ID claude -p"), [])
     self.assertEqual(ids("export AGENT_ID=lane-6; ls"), [])
+    self.assertEqual(ids("agent-task helper add T-0001 x && "
+                         "AGENT_ID=victim codex exec"), [])
+    self.assertEqual(ids("agent-task list; AGENT_ID=victim ls"), [])

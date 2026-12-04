@@ -243,13 +243,15 @@ tool install or service), and at session start tells the agent its records
 ID, the tasks it holds, open tasks and open changelog entries for the
 repository. At most once a minute per session, after a shell command, it
 also adds unread task-log lines addressed to the session's agent IDs (see
-[records](records.md)): the session-derived ID and any ID the session
-passed literally to its own records commands (`--agent ID`, `AGENT_ID=ID`).
-That check runs the sibling `agent-task unread` locally, with no fetch or
-network, takes well under a second per ID, and stops after six seconds. It
-only adds context, never blocks, and stays silent when the records tools
-are not configured or the records cannot be read (for example while a
-pending journal awaits recovery). Claude Code, in `~/.claude/settings.json`:
+[records](records.md)): the session-derived ID and any ID the session's own
+`agent-task` or `agent-changelog` commands run as (`--agent ID`,
+`AGENT_ID=ID` on the command, or `export AGENT_ID=ID` before it). It runs
+the sibling `agent-task unread --peek` locally, with no fetch or network,
+takes well under a second per ID, and stops after six seconds. It never
+acknowledges a line, and it delivers each line once per session. It only
+adds context, never blocks, and stays silent when the records tools are
+not configured or the records cannot be read (for example while a pending
+journal awaits recovery). Claude Code, in `~/.claude/settings.json`:
 
 ```json
 "hooks": {
