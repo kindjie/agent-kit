@@ -52,6 +52,21 @@ class InboxBase(RecordsFixture):
   def send(self, task, to, text, sender="agent-a"):
     return self.as_agent(sender, "log", task, text, "--to", to)
 
+  def run_with_closed_stdout(self, script, *args, input=None, unbuffered=False):
+    env = self.env.copy()
+    env.pop("PYTHONUNBUFFERED", None)
+    command = [sys.executable, *(["-u"] if unbuffered else []),
+               str(ROOT / "bin" / script), *args]
+    reader, writer = os.pipe()
+    # Close the only reader before launch so the first OS write must fail.
+    os.close(reader)
+    try:
+      return subprocess.run(command, cwd=self.base, env=env, text=True,
+                            input=input, stdout=writer, stderr=subprocess.PIPE,
+                            timeout=8)
+    finally:
+      os.close(writer)
+
   def age(self, task, text, hours):
     """Back-date the log lines containing text, as an old log would be."""
     path = next(self.tasks.glob(task + "-*.md"))
@@ -299,6 +314,25 @@ class ReadCursorTest(InboxBase):
     state = self.base / "agent-kit" / "inbox" / "agent-b.json"
     self.assertEqual(state.stat().st_mode & 0o777, 0o600)
 
+  def test_unread_closed_stdout_leaves_messages_unread(self):
+    for unbuffered in (False, True):
+      with self.subTest(unbuffered=unbuffered):
+        first = self.task(owner="agent-b", title="First message")
+        second = self.task(owner="agent-b", title="Second message")
+        self.send(first, "agent-b", "first reply")
+        self.send(second, "agent-b", "second reply")
+        result = self.run_with_closed_stdout(
+          "agent-task", "--agent", "agent-b", "unread", unbuffered=unbuffered)
+        peek = self.as_agent("agent-b", "unread", "--peek")
+        self.assertIn("first reply", peek)
+        self.assertIn("second reply", peek)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("read cursor not saved", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
+        self.assertEqual(self.as_agent("agent-b", "unread"), peek)
+        self.assertEqual(self.as_agent("agent-b", "unread", "--peek"), "")
+
   def test_unread_skips_an_unrelated_task_without_a_log(self):
     broken = self.task(title="Broken")
     task = self.task(owner="agent-b")
@@ -438,6 +472,22 @@ class HookInboxTest(InboxBase):
     context = self.hook("agent-task --agent lane-1 show " + task)
     self.assertIn("stop now", context)
     self.assertIn("stop now", self.as_agent("lane-1", "unread"))
+
+  def test_hook_closed_stdout_leaves_messages_for_the_next_check(self):
+    task = self.task()
+    self.send(task, self.me, "deliver on retry")
+    payload = {"session_id": self.session, "hook_event_name": "PostToolUse",
+               "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    result = self.run_with_closed_stdout(
+      "agent-records-hook", "post-tool", input=json.dumps(payload))
+    self.expire_rate_limit()
+    self.assertIn("deliver on retry", self.hook())
+    self.expire_rate_limit()
+    self.assertEqual(self.hook(), "")
+    self.assertIn("deliver on retry",
+                  self.as_agent(self.me, "unread", "--peek"))
+    self.assertNotEqual(result.returncode, 0)
+    self.assertEqual(result.stderr, "")
 
   def test_hook_learns_ids_the_session_writes_as(self):
     task = self.task()

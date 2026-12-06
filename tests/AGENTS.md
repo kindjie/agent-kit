@@ -587,12 +587,15 @@ tasks the agent only wrote on or is named on (a lead acknowledging a
 worker's message) but not a bare broadcast elsewhere, skipping an
 unrelated task without a log, `unread T-NNNN`,
 and `unread` refusing without an identity or mid-recovery (exit 5).
+With a closed stdout pipe, both buffered and unbuffered `unread` fail
+cleanly and leave all messages unread until a successful retry.
 Direct cursor-store cases cover monotonic saves (also from concurrent
 processes), replacing a cursor after the log shrinks, and an empty
 `XDG_STATE_HOME` meaning the default. Hook cases run the sibling
 `agent-task`:
 delivery at most once a minute and once per session, never
-acknowledging, after a write with discarded output, newest first so a
+acknowledging, retrying after a closed stdout pipe on the next check,
+after a write with discarded output, newest first so a
 fresh stop on a later task beats a 30-line backlog in one check, the
 window, paging a backlog once and forgetting acknowledged lines,
 pruning week-old session state and month-old read cursors, IDs learned

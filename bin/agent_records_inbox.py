@@ -299,15 +299,27 @@ def unread(root, args, authoritative):
                                    for task, _, hits, older in found]}))
     return
   prefix = "" if authoritative else "UNVERIFIED "
-  if found:
-    print(prefix + HEADER + ". " + NOTE)
+  acknowledge = authoritative and not args.peek
   acknowledged = []
-  for task, lines, hits, older in found:
-    shown, more, upto = batch(lines, hits)
-    for line in block(task, shown, more, older, prefix=task + " "):
-      print(prefix + (line if line.startswith(task) else task + " " + line))
-    acknowledged.append((task, lines, upto))
-  if authoritative and not args.peek:
+  try:
+    if found:
+      print(prefix + HEADER + ". " + NOTE)
+    for task, lines, hits, older in found:
+      shown, more, upto = batch(lines, hits)
+      for line in block(task, shown, more, older, prefix=task + " "):
+        print(prefix + (line if line.startswith(task) else task + " " + line))
+      acknowledged.append((task, lines, upto))
+    if acknowledge and acknowledged:
+      sys.stdout.flush()
+  except (OSError, UnicodeEncodeError) as exc:
+    if not acknowledge:
+      raise
+    # Discard buffered output if Python flushes stdout again at shutdown.
+    with open(os.devnull, "wb") as sink:
+      os.dup2(sink.fileno(), sys.stdout.fileno())
+    raise RecordsError("agent-task: read cursor not saved: " + str(exc),
+                       1) from exc
+  if acknowledge:
     try:
       for task, lines, upto in acknowledged:
         save(agent, root, task, lines, upto)

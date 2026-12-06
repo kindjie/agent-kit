@@ -485,11 +485,12 @@ def records_command() -> str | None:
   return shutil.which("agent-task")
 
 
-def inbox_context(payload: dict, provider: str, command: str) -> str:
-  """Unread addressed lines, at most once a minute per session."""
+def inbox_context(payload: dict, provider: str, command: str
+                  ) -> tuple[str, tuple[Path, dict] | None]:
+  """Unread addressed lines and session state to save after output."""
   session = str(payload.get("session_id") or "")
   if not session:
-    return ""
+    return "", None
   path = session_state(session, provider)
   try:
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -504,7 +505,7 @@ def inbox_context(payload: dict, provider: str, command: str) -> str:
   started = time.time()
   due = not 0 <= started - checked < INBOX_INTERVAL
   if not (due or learned):
-    return ""
+    return "", None
   ids = (known + learned)[-INBOX_IDS:]
   seen = state.get("seen")
   seen = {i: [d for d in v if isinstance(d, str)]
@@ -516,7 +517,7 @@ def inbox_context(payload: dict, provider: str, command: str) -> str:
     prune(path)
   tool = records_command()
   if not due or not tool:
-    return ""
+    return "", None
   candidates = []
   unread = {}
   for ident in dict.fromkeys([records_id(provider, session), *ids]):
@@ -558,23 +559,30 @@ def inbox_context(payload: dict, provider: str, command: str) -> str:
     seen[ident] = [d for d in digests if d in keep]
   asked = {records_id(provider, session), *ids}
   state["seen"] = {i: v for i, v in seen.items() if v and i in asked}
-  write_state(path, state)
   if not chosen:
-    return ""
+    return "", (path, state)
   sections = []
   for ident in dict.fromkeys(c[1] for c in chosen):
     lines = [f"{c[2]} {c[3]}" for c in sorted(chosen, key=lambda c: c[0])
              if c[1] == ident]
     sections.append(f"Unread messages addressed to you ({ident}):\n" +
                     "\n".join(lines))
-  return "\n".join(sections + [INBOX_NOTE])
+  return "\n".join(sections + [INBOX_NOTE]), (path, state)
 
 
-def emit(event: str, context: str) -> None:
+def emit(event: str, context: str) -> bool:
   if context:
-    json.dump({"hookSpecificOutput": {"hookEventName": event,
-                                      "additionalContext": context}},
-              sys.stdout)
+    try:
+      json.dump({"hookSpecificOutput": {"hookEventName": event,
+                                        "additionalContext": context}},
+                sys.stdout)
+      sys.stdout.flush()
+    except OSError:
+      # Discard buffered output if Python flushes stdout again at shutdown.
+      with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), sys.stdout.fileno())
+      return False
+  return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -588,16 +596,22 @@ def main(argv: list[str] | None = None) -> int:
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict) or not configured():
       return 0
+    delivery = None
     if args.mode == "post-tool":
       command = command_of(payload.get("tool_input"))
       found = [message for _, message in reminders(command)]
       try:
-        found.append(inbox_context(payload, args.provider, command))
+        messages, delivery = inbox_context(payload, args.provider, command)
+        found.append(messages)
       except Exception:  # messages are best effort; reminders still go out
         pass
-      emit("PostToolUse", "\n".join(text for text in found if text))
+      event, context = "PostToolUse", "\n".join(text for text in found if text)
     else:
-      emit("SessionStart", session_context(payload, args.provider))
+      event, context = "SessionStart", session_context(payload, args.provider)
+    if not emit(event, context):
+      return 1
+    if delivery is not None:
+      write_state(*delivery)
   except Exception:  # never let a reminder break the session
     return 0
   return 0
