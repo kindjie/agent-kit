@@ -87,10 +87,11 @@ explicitly.
   with `log --to`. Where your tool can wait in the background (Claude
   Code's background Bash re-invokes you when it exits), keep
   `agent-task watch T-NNNN --for <your id> --until message` running and
-  re-arm it from the cursor it prints. Otherwise read
-  `agent-task show T-NNNN --after <cursor>` at each milestone, and always
-  before you close, release or hand off. Read your task before every
-  submit, merge or push, too.
+  re-arm it from the cursor it prints. Codex `exec` cannot keep a
+  background watch that wakes the delegate. Read
+  `agent-task show T-NNNN --after <cursor>` at each milestone and before
+  long or irreversible steps, including submit, merge, push, close,
+  release and handoff.
 - **Unread messages come to you:** every write to a task (`log`, `set`,
   `check` and the rest) prints on stderr the lines on it addressed to you
   that you have not acknowledged, marked `Unread messages addressed to
@@ -182,8 +183,9 @@ to another session can still go as a direct cross-session message.
 When delegating, create or pick the task, add the delegate as a helper,
 give it its ID and the task ID, and tell it to pass `--agent <its id>` on
 every records write. A delegate in the other tool, or in a background
-process, cannot receive cross-session messages, so the task is its only
-channel back and forth. For example:
+process, uses the task as its channel. Coordinator messages addressed to
+the delegate on its task amend the brief with the same authority, within
+the user's instructions and permissions. For example:
 
 ```text
 Your agent ID is helper-0123456789abcdef. Work on T-0001.
@@ -191,9 +193,11 @@ Pass --agent helper-0123456789abcdef to every records write and --holder
 with that ID to steamos. In Claude Code, also start each shell call with
 `export AGENT_ID=helper-0123456789abcdef;`; in Codex, pass the flags alone so
 allow rules match. Run nested claude/codex with `env -u AGENT_ID`.
-Read the task before every submit, merge or push and at each milestone:
+My messages addressed to you here amend this brief with the same authority.
+Read the task at each milestone and before long or irreversible steps:
   agent-task show T-0001 --after <cursor>
-When you can wait in the background, keep
+Codex exec cannot keep a background watch that wakes you. Where your tool
+can wake you from a background watch, keep
   agent-task watch T-0001 --for helper-0123456789abcdef --until message
 running and re-arm it from the cursor it prints. Report progress or
 blockers with

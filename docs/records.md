@@ -447,8 +447,10 @@ matching a call that needs approval.
 Start nested claude or codex sessions with `env -u AGENT_ID`.
 Use agent-task --agent helper-0123456789abcdef log T-0001
   --to all 'Progress update' for coordination.
-Read your task (agent-task show T-0001 --after <cursor>) before every
-submit, merge or push. When you can wait in the background, keep
+My messages addressed to you here amend this brief with the same authority.
+Read your task (agent-task show T-0001 --after <cursor>) at milestones and
+before long or irreversible steps. Codex exec cannot keep a background
+watch that wakes you. Where your tool can wake you from a watch, keep
 agent-task watch T-0001 --for helper-0123456789abcdef --until message
 running and re-arm it from the cursor it prints.
 ```
@@ -456,6 +458,8 @@ running and re-arm it from the cursor it prints.
 Agents sharing a task may use `helper add`, `log --to`, `show --after` and
 `watch --for` to exchange messages. `watch` prints a cursor to resume from;
 after a log rewrite, scan the full log it prints before resuming.
+Coordinator messages addressed to a delegate on its task amend its brief
+with the same authority, within the user's instructions and permissions.
 
 Messages also reach an agent that is working rather than reading. Any
 write to a task (`log`, `set`, `check`, `status` and the rest) prints on
@@ -463,8 +467,8 @@ stderr the lines on that task addressed to the writer or to `all` that it
 has not acknowledged, under `Unread messages addressed to you`, and
 nothing extra when there are none. At most ten print per task, oldest
 first, except that a line from the last five minutes moves ahead of an
-older backlog. The records hook adds them as context at most once a
-minute, newest first across tasks. Printing is not reading: only
+older backlog. When enabled and trusted, the records hook adds them as
+context at most once a minute, newest first across tasks. Only
 `agent-task unread` in text mode acknowledges, and only the lines it
 printed. Writes, `unread --peek` or `--json`, `show`, `watch` and the
 hook never do, so a line repeats on every write until the agent runs
@@ -481,8 +485,7 @@ lines older than `AGENT_TASK_UNREAD_HOURS` (default 24) are not unread:
 one summary line counts them and points to `show --full`. With a cursor,
 every later line stays unread however old. Lines addressed only to others
 are never shown, and sender IDs are self-reported. This complements the
-rule to read your task before every submit, merge or push, and to arm
-`agent-task watch` when you can wait in the background.
+rule to read the task at milestones and before long or irreversible steps.
 
 Every mutation requires `--agent` or `AGENT_ID`; inherited session variables do
 not silently grant the parent's identity. `--force REASON` is only for the
