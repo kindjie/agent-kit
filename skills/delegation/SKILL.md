@@ -9,6 +9,8 @@ description: >-
 
 # Delegation
 
+Use the [brief template](references/brief-template.md) for every delegate brief.
+
 Use `high` reasoning effort by default, or `medium` for mechanical work.
 Anything above `xhigh` requires a task that `xhigh` has demonstrably failed
 on and the owner's agreement. Security relevance or high stakes alone do not

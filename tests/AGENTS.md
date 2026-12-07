@@ -612,6 +612,9 @@ on newlines.
 
 ## Agent Records
 
+`test_agent_records_basic.py` checks that `show --json --after` returns
+the exact log delta when Known includes an inline `## Log` reference.
+
 The explicit local starter setup tests run with:
 
 ```bash

@@ -460,6 +460,20 @@ Agents sharing a task may use `helper add`, `log --to`, `show --after` and
 after a log rewrite, scan the full log it prints before resuming.
 Coordinator messages addressed to a delegate on its task amend its brief
 with the same authority, within the user's instructions and permissions.
+Records IDs are self-reported. Addressing messages precisely protects the
+brief and launcher stop channel against misrouting. A trusted records
+writer can impersonate another sender by supplying their ID.
+
+For a task-bound launcher stop, address the `STOP:` line to the run UUID.
+The launcher always matches that UUID. It also matches the delegate's
+session-derived records ID once known. It ignores assigned helper IDs and
+rejects broadcasts even when the same line includes the run UUID.
+
+For machine readers, `agent-task show T-0001 --json` returns log entries
+in the `log` array. With `--after`, the array contains entries added after
+the supplied cursor. A rewritten prefix fails the read. `--no-messages`
+returns an empty array and the current cursor. Use the `authoritative`
+field to distinguish verified snapshots from unverified reads.
 
 Messages also reach an agent that is working rather than reading. Any
 write to a task (`log`, `set`, `check`, `status` and the rest) prints on
