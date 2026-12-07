@@ -53,11 +53,12 @@ turn. Stale or unknown observations do not justify accelerating consumption.
 
 ### Multiple accounts
 
-The owner may have more than one ChatGPT or Claude account and switches
-between them manually. Quota and purchased credits are per account, so a
-constrained active account does not establish that any other is exhausted.
-Do not assume how many accounts exist or which is signed in; a live report
-names the one in use.
+Quota and purchased credits are per account. With a Codex homes inventory,
+`agent-quota codex --brief` reports each registered home by label, including
+homes marked `[OFF]`. Read each allocation's own quota, pace and burn.
+`[OFF]` means the home is disabled for new launches. In single-home mode,
+a live report names the account in use and keeps previously observed
+accounts in its archive.
 
 Check the account email and plan in a live `agent-quota codex --brief` or
 `agent-quota claude --brief` report before any account-specific capacity
@@ -67,18 +68,19 @@ be signed in as someone else; `claude auth status --json` covers Claude
 login diagnostics. After a switch, refresh quota before resuming capacity
 decisions.
 
-When the active account is running low, say which one is constrained and
-suggest switching if another is available. Treat archived readings as
-historical: do not promise capacity until a live check after switching, and
-do not claim an account exists that has not been observed. Preserve a
+When an account is running low, name the constrained account. Base any use
+of another registered home on its live reading and launch authorization.
+Treat archived readings as historical. Confirm capacity with a live check
+after switching. Preserve a
 concise handoff if work must pause. Never switch accounts or manipulate
 saved credentials automatically; existing authorization for necessary
 credit-backed work still applies.
 
 #### When another account is likely ready
 
-The brief report lists other accounts as *Likely available* when their
-windows have reset since they were last checked. Treat that as unverified
+In single-home mode, the brief report lists other accounts as *Likely
+available* when their windows have reset since they were last checked.
+Treat that as unverified
 until a live check after a switch, but let it change pacing. Each account's
 weekly allowance is lost at its own reset whether or not it was used, so
 with a ready alternate, active allowance left unspent at its reset is
@@ -140,7 +142,8 @@ spend outside the user's stated budget; ordinary calls within an authorized
 task do not each need renewed permission. An explicit user budget or
 provider preference takes precedence.
 
-Token lines are labeled by provider: Codex account activity and Claude Code
+Token lines identify Codex accounts by their registered labels. Codex account
+activity and Claude Code
 locally observed transcripts have different coverage. Hour/day/week values
 are averages over the reported seven-day window, not instantaneous rates;
 check freshness and truncation. Cached input is included in token totals,

@@ -1,0 +1,421 @@
+"""Registered Codex homes through the CLI, cache, timeline and tmux."""
+
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE = "ca18091d7d571677b69c8ad9999df9bd15ad3229"
+
+# Run the real entry points with a reproducible clock in both revisions.
+DRIVER = """
+from datetime import datetime
+import runpy
+import sys
+
+script, clock, *args = sys.argv[1:]
+mod = runpy.run_path(script)
+entry = mod['main']
+entry.__globals__['utc_now'] = lambda: datetime.fromisoformat(clock)
+if script.endswith('agent-status'):
+  entry.__globals__['trigger_refresh'] = lambda path: None
+sys.exit(entry(args))
+"""
+
+FAKE_CODEX = """#!/usr/bin/env python3
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+fixtures = Path(__file__).parent
+settings = json.loads((fixtures / 'fixture.json').read_text())
+home = Path(os.environ['CODEX_HOME'])
+desktop = home == fixtures / 'home' / '.codex' or settings.get('legacy')
+key = 'desktop-demo' if desktop else 'lane-one'
+auth_path = home / 'auth.json'
+auth = json.loads(auth_path.read_text()) if auth_path.is_file() else {}
+tokens = auth.get('tokens', {})
+if not desktop:
+  lane = fixtures / 'home' / '.codex-accounts' / 'lane-one'
+  assert home != lane
+  assert home.parent == fixtures / 'cache' / 'agent-quota'
+  assert home.stat().st_mode & 0o777 == 0o700
+  assert auth_path.stat().st_mode & 0o777 == 0o600
+  assert not tokens.get('refresh_token')
+  assert tokens['access_token'] == 'fixture-access'
+  assert not os.environ.get('CODEX_SQLITE_HOME')
+  assert not os.environ.get('CODEX_ACCESS_TOKEN')
+  # Assert that sign-in can acquire its exclusive lock during the RPC.
+  # This check is omitted in the case that simulates a running lane.
+  if not settings.get('shared'):
+    with (lane / '.agent-kit.lock').open('rb') as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  if settings.get('replace'):
+    auth = lane / 'auth.json'
+    changed = lane / 'auth-new.json'
+    changed.write_bytes(auth.read_bytes())
+    changed.chmod(0o600)
+    changed.replace(auth)
+  (home / 'test-state').touch()
+with (fixtures / 'calls').open('a') as calls:
+  calls.write(key + '\\n')
+if not desktop and settings.get('hang'):
+  (fixtures / 'lane-started').touch()
+  time.sleep(30)
+
+address = settings.get(key + '-email', key + '@example.test')
+for line in sys.stdin:
+  request = json.loads(line)
+  method = request['method']
+  if method == 'initialized':
+    continue
+  if method == 'account/read':
+    assert request['params'] == {'refreshToken': False}
+  response = {'id': request['id'], 'result': {}}
+  if method == 'account/read':
+    response['result'] = {
+      'account': {'type': 'chatgpt', 'email': address, 'planType': 'pro'},
+    }
+  if method == 'account/rateLimits/read':
+    if settings.get('offline') == key:
+      response = {'id': request['id'], 'error': {'message': address}}
+    else:
+      response['result'] = {
+        'accountId': settings.get(key + '-id', 'workspace-' + key),
+        'rateLimits': {
+          'limitId': 'codex',
+          'primary': {'usedPercent': settings.get(key, 25 if desktop else 4),
+                      'windowDurationMins': 10080, 'resetsAt': 1787434200},
+          'credits': {'hasCredits': True, 'unlimited': False,
+                      'balance': str(settings.get(key + '-credits', 90))},
+        },
+      }
+  if method == 'account/usage/read':
+    response = {'id': request['id'], 'error': {'message': address}}
+  print(json.dumps(response), flush=True)
+"""
+
+
+class RegisteredCodexQuotaTest(unittest.TestCase):
+  clock = "2026-08-19T21:30:00+00:00"
+
+  def setUp(self):
+    temporary = tempfile.TemporaryDirectory()
+    self.addCleanup(temporary.cleanup)
+    self.root = Path(temporary.name).resolve()
+    self.home = self.root / "home"
+    self.desktop = self.home / ".codex"
+    self.lane = self.home / ".codex-accounts" / "lane-one"
+    self.desktop.mkdir(parents=True, mode=0o700)
+    self.lane.parent.mkdir(mode=0o700)
+    self.lane.mkdir(mode=0o700)
+    self.auth = self.lane / "auth.json"
+    self.auth.write_text(json.dumps({"auth_mode": "chatgpt",
+                                     "last_refresh": self.clock, "tokens": {
+      "access_token": "fixture-access", "id_token": "fixture-id",
+      "account_id": "fixture-routing", "refresh_token": "fixture-refresh",
+    }}))
+    self.auth.chmod(0o600)
+    self.lock = self.lane / ".agent-kit.lock"
+    self.lock.touch(mode=0o600)
+    self.fake = self.root / "fake-codex"
+    self.fake.write_text(FAKE_CODEX)
+    self.fake.chmod(0o700)
+    self.config = self.root / "config" / "agent-kit" / "codex-accounts.json"
+    self.config.parent.mkdir(parents=True)
+    self.cache = self.root / "cache" / "agent-quota" / "report-v3.json"
+    self.env = {
+      "PATH": os.environ["PATH"], "HOME": str(self.home),
+      "TZ": "UTC", "LANG": "en_US.UTF-8", "PYTHONUTF8": "1",
+      "TMPDIR": str(self.root), "XDG_CONFIG_HOME": str(self.config.parents[1]),
+      "XDG_CACHE_HOME": str(self.cache.parents[1]),
+      "XDG_DATA_HOME": str(self.root / "data"),
+      "XDG_STATE_HOME": str(self.root / "state"),
+      "CODEX_HOME": str(self.desktop), "CODEX_BIN": str(self.fake),
+      "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    self.settings()
+
+  def inventory(self, run=False):
+    data = {"version": 1, "accounts": {
+      "desktop-demo": {"role": "legacy-desktop", "run": True,
+                       "email": "private-desktop@example.test"},
+      "lane-one": {"role": "lane", "run": run,
+                   "email": "private-lane@example.test", "ignored": [1]},
+    }}
+    self.config.write_text(json.dumps(data))
+    self.config.chmod(0o600)
+    return data
+
+  def settings(self, **data):
+    (self.root / "fixture.json").write_text(json.dumps(data))
+
+  def cli(self, *args, script="agent-quota", source=ROOT, clock=None):
+    return subprocess.run(
+      [sys.executable, "-c", DRIVER, str(source / "bin" / script),
+       clock or self.clock, *args],
+      env=self.env, cwd=self.root, capture_output=True, timeout=35,
+    )
+
+  def document(self, *args, clock=None, status=0):
+    result = self.cli("codex", *args, clock=clock)
+    self.assertEqual(result.returncode, status, result.stderr.decode())
+    return json.loads(result.stdout)
+
+  def calls(self):
+    path = self.root / "calls"
+    return path.read_text().splitlines() if path.exists() else []
+
+  def test_live_cached_brief_and_tmux_keep_the_disabled_unreachable_row(self):
+    self.inventory()
+    self.env.pop("CODEX_HOME")
+    self.settings(offline="lane-one")
+    doc = self.document("--json")
+    lane = doc["codex_homes"]["lane-one"]
+    self.assertEqual(lane["registration"], {
+      "label": "lane-one", "role": "lane", "run": False,
+    })
+    self.assertEqual(lane["data_status"], "unavailable")
+    self.assertEqual(self.document("--cached"), doc)
+    strict = self.document("--cached", "--strict", status=1)
+    self.assertEqual(strict, doc)
+    brief = self.cli("codex", "--cached", "--brief").stdout.decode()
+    self.assertIn("Codex account desktop-demo (last checked): "
+                  "desktop-demo@example.test", brief)
+    self.assertIn("Codex account lane-one [OFF] (last checked): "
+                  "lane-one@example.test", brief)
+    self.assertRegex(brief, r"Codex desktop-demo weekly +75% +3d 0h +Surplus")
+    self.assertRegex(brief, r"Codex lane-one \[OFF\] +UNKNOWN +— +Unavailable")
+    self.assertRegex(brief, r"Codex desktop-demo +90\.00")
+    for width, rendered in (
+        ("120", "Codex desktop-demo▲75% lane-one off? │ "),
+        ("80", "Cx desktop-demo▲75% lane-one off? │ ")):
+      output = self.cli("tmux", "fixture", width, script="agent-status")
+      self.assertEqual(output.returncode, 0, output.stderr.decode())
+      self.assertEqual(re.sub(r"#\[[^]]*\]", "", output.stdout.decode()),
+                       rendered)
+    for output in (json.dumps(doc), brief, self.cache.read_text()):
+      self.assertNotIn("private-", output)
+      self.assertNotIn("fixture-access", output)
+      self.assertNotIn("workspace-", output)
+    self.assertNotIn("Token lookup failed: lane-one@example.test", brief)
+    self.assertEqual(self.calls(), ["desktop-demo", "lane-one"])
+    self.assertEqual(list(self.cache.parent.glob(".codex-quota-*")), [])
+
+  def test_shared_lane_is_read_without_mutation_and_exclusive_is_skipped(self):
+    self.inventory()
+    self.settings(shared=True)
+    original = self.auth.read_bytes()
+    with self.lock.open("rb") as lock:
+      fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+      doc = self.document()
+      self.assertEqual(doc["codex_homes"]["lane-one"]["data_status"], "complete")
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      doc = self.document()
+      lane = doc["codex_homes"]["lane-one"]
+      self.assertEqual(lane["refresh"]["error"]["code"], "codex_home_busy")
+      self.assertEqual(lane["limits"][0]["last_observation"]["freshness"], "stale")
+      self.assertTrue(lane["last_known"])
+      self.assertEqual(lane["data_status"], "unavailable")
+    self.assertEqual(self.auth.read_bytes(), original)
+    self.assertEqual(sorted(p.name for p in self.lane.iterdir()),
+                     [".agent-kit.lock", "auth.json"])
+    self.assertEqual(self.calls(), ["desktop-demo", "lane-one", "desktop-demo"])
+
+  def test_replaced_credentials_discard_in_flight_reading(self):
+    self.inventory()
+    self.settings(replace=True)
+    doc = self.document()
+    lane = doc["codex_homes"]["lane-one"]
+    self.assertEqual(lane["refresh"]["error"]["code"], "codex_home_changed")
+    self.assertEqual(lane["limits"], [])
+
+  def test_per_home_history_recovers_after_failure_and_rejects_identity_change(self):
+    self.inventory(run=True)
+    same_account = {"lane-one-id": "workspace-desktop-demo",
+                    "lane-one-email": "desktop-demo@example.test"}
+    self.settings(**same_account)
+    self.document()
+    self.settings(offline="lane-one", **same_account)
+    self.document()
+    self.settings(**same_account, **{
+      "desktop-demo": 27, "lane-one": 21,
+      "desktop-demo-credits": 89, "lane-one-credits": 80,
+    })
+    doc = self.document(clock="2026-08-19T22:00:00+00:00")
+    desktop, lane = doc["services"]["codex"], doc["codex_homes"]["lane-one"]
+    for service, expected, rates in (
+        (desktop, [25, 27], (4, 2)), (lane, [4, 21], (34, 20))):
+      limit = service["limits"][0]
+      self.assertEqual([point["used_percent"] for point in limit["history"]],
+                       expected)
+      self.assertEqual(limit["burn"]["rate_percent_per_hour"], rates[0])
+      self.assertEqual(service["credits"][0]["pace"]["rate_credits_per_hour"],
+                       rates[1])
+    timeline = self.document("--cached", "--timeline", "--compact",
+                             clock="2026-08-19T22:00:00+00:00")
+    self.assertEqual({(e["account"], e["active"]) for e in timeline["events"]},
+                     {("desktop-demo", True), ("lane-one", True)})
+    self.settings(**{"lane-one-id": "new-workspace"})
+    doc = self.document(clock="2026-08-19T22:20:00+00:00")
+    lane = doc["codex_homes"]["lane-one"]
+    self.assertEqual(len(lane["limits"][0]["history"]), 1)
+
+  def test_old_cache_waits_for_identity_match_and_applies_inventory_edits(self):
+    self.document()
+    old_cache = self.cache.read_bytes()
+    self.inventory()
+    doc = self.document("--cached", status=1)
+    self.assertIsNone(doc["services"]["codex"]["account"])
+    self.assertEqual(doc["codex_homes"]["lane-one"]["limits"], [])
+    self.assertNotIn("@example.test", json.dumps(doc))
+    self.assertEqual(self.cache.read_bytes(), old_cache)
+    doc = self.document(clock="2026-08-19T21:50:00+00:00")
+    self.assertEqual(len(doc["services"]["codex"]["limits"][0]["history"]), 2)
+    self.assertEqual(len(doc["codex_homes"]["lane-one"]["limits"][0]["history"]), 1)
+    changed = self.inventory(run=True)
+    self.assertTrue(self.document("--cached")["codex_homes"]["lane-one"]
+                    ["registration"]["run"])
+    del changed["accounts"]["lane-one"]
+    self.config.write_text(json.dumps(changed))
+    self.assertEqual(self.document("--cached")["codex_homes"], {})
+
+  def test_invalid_inventory_does_not_emit_input_or_probe(self):
+    self.config.write_text('{"version": 1, "accounts": {"bad@example.test": {}}}')
+    doc = self.document(status=1)
+    self.assertEqual(doc["services"]["codex"]["refresh"]["error"]["code"],
+                     "codex_inventory_invalid")
+    self.assertNotIn("@example.test", json.dumps(doc))
+    self.assertEqual(self.calls(), [])
+
+  def test_narrow_tmux_shortens_common_label_prefix(self):
+    inventory = self.inventory()
+    doc = self.document()
+    accounts = inventory["accounts"]
+    accounts["demo-desktop"] = accounts.pop("desktop-demo")
+    accounts["demo-lane"] = accounts.pop("lane-one")
+    self.config.write_text(json.dumps(inventory))
+    doc["services"]["codex"]["registration"]["label"] = "demo-desktop"
+    lane = doc["codex_homes"]["demo-lane"] = doc["codex_homes"].pop("lane-one")
+    lane["registration"]["label"] = "demo-lane"
+    self.cache.write_text(json.dumps(doc))
+    for width, names in (("120", ("Codex demo-desktop", "demo-lane off")),
+                         ("80", ("Cx desktop", "lane off"))):
+      result = self.cli("tmux", "fixture", width, script="agent-status")
+      output = re.sub(r"#\[[^]]*\]", "", result.stdout.decode())
+      self.assertEqual(result.returncode, 0, result.stderr.decode())
+      self.assertEqual(output, f"{names[0]}▲75% {names[1]}▲96% │ ")
+
+  def test_probe_does_not_create_the_lane_lock(self):
+    self.inventory()
+    self.lock.unlink()
+    doc = self.document()
+    self.assertEqual(doc["codex_homes"]["lane-one"]["data_status"], "unavailable")
+    self.assertFalse(self.lock.exists())
+    self.assertEqual(self.calls(), ["desktop-demo"])
+
+  def test_explicit_custom_home_keeps_single_home_contract(self):
+    self.inventory()
+    self.settings(legacy=True)
+    self.env["CODEX_HOME"] = str(self.lane)
+    self.config.unlink()
+    before = self.cli("codex", "--compact", "--no-cache")
+    self.inventory()
+    after = self.cli("codex", "--compact", "--no-cache")
+    self.assertEqual((after.returncode, after.stdout, after.stderr),
+                     (before.returncode, before.stdout, before.stderr))
+    self.assertEqual(after.returncode, 0)
+    self.assertNotIn(b"codex_homes", after.stdout)
+    self.assertEqual(self.calls(), ["desktop-demo", "desktop-demo"])
+
+  def test_probe_timeout_removes_credentials(self):
+    self.inventory()
+    self.settings(hang=True)
+    doc = self.document("--timeout", "1")
+    self.assertEqual(doc["codex_homes"]["lane-one"]["data_status"],
+                     "unavailable")
+    self.assertTrue((self.root / "lane-started").exists())
+    self.assertEqual(list(self.cache.parent.glob(".codex-quota-*")), [])
+
+  def test_sigterm_cleans_up_the_running_probe_and_credentials(self):
+    self.inventory()
+    self.settings(hang=True)
+    with subprocess.Popen(
+        [sys.executable, str(ROOT / "bin" / "agent-quota"), "codex"],
+        cwd=self.root, env=self.env, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE) as proc:
+      try:
+        deadline = time.monotonic() + 15
+        started = self.root / "lane-started"
+        while not started.exists() and proc.poll() is None:
+          self.assertLess(time.monotonic(), deadline, "lane probe did not start")
+          time.sleep(0.02)
+        self.assertTrue(started.exists(), "lane probe did not start")
+        sandbox, = self.cache.parent.glob(".codex-quota-*")
+        self.assertTrue((sandbox / "auth.json").exists())
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=10)
+        self.assertIn(proc.returncode, (128 + signal.SIGTERM, -signal.SIGTERM))
+        self.assertFalse(sandbox.exists())
+      finally:
+        if proc.poll() is None:
+          proc.kill()
+
+  def test_no_inventory_bytes_match_baseline(self):
+    try:
+      archive = subprocess.run(
+        ["git", "archive", BASELINE, "bin"], cwd=ROOT, env=self.env,
+        capture_output=True, check=True, timeout=15,
+      ).stdout
+    except subprocess.CalledProcessError as exc:
+      if b"not a valid object" in exc.stderr:
+        self.skipTest("ca18091 comparison requires repository history")
+      raise
+    baseline = self.root / "baseline"
+    baseline.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+      (baseline / "bin").mkdir()
+      for item in tar:
+        if item.isfile():
+          with tar.extractfile(item) as stream:
+            (baseline / "bin" / Path(item.name).name).write_bytes(stream.read())
+
+    def run_modes(source):
+      results = []
+      for script, args in (
+          ("agent-quota", ("codex", "--compact")),
+          ("agent-quota", ("codex", "--cached")),
+          ("agent-quota", ("codex", "--cached", "--brief")),
+          ("agent-quota", ("codex", "--cached", "--verbose")),
+          ("agent-quota", ("codex", "--cached", "--timeline", "--compact")),
+          ("agent-status", ("tmux", "fixture", "120")),
+          ("agent-status", ("tmux", "fixture", "80")),
+          ("agent-quota", ("--models", "--codex-models-file", "models.json"))):
+        result = self.cli(*args, script=script, source=source)
+        results.append((result.returncode, result.stdout, result.stderr))
+      caches = {p.name: p.read_bytes() for p in self.cache.parent.iterdir()}
+      return results, caches
+
+    (self.root / "models.json").write_text(json.dumps({"models": [{
+      "slug": "fixture", "supported_reasoning_levels": [{"effort": "high"}],
+    }]}))
+    self.env["CLAUDE_BIN"] = str(self.root / "missing-claude")
+    expected, old_caches = run_modes(baseline)
+    self.assertEqual([item[0] for item in expected], [0] * len(expected))
+    for path in self.cache.parent.iterdir():
+      path.unlink()
+    self.assertEqual(run_modes(ROOT), (expected, old_caches))

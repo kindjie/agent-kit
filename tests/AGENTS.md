@@ -331,6 +331,17 @@ a plan change, inactive logins, preserved snapshots, and distinct quota IDs.
 The status suite also checks that superseded snapshots cannot produce tmux
 alternate-ready or alternate-reset hints at either display width.
 
+`tests.test_registered_codex_quota` runs the quota and status commands with
+disposable HOME and XDG paths and a fake app-server. It covers live and
+cached enrollment, inventory privacy, disabled and unreachable accounts,
+shared and exclusive lane locks, credential replacement and probe cleanup
+on failure, timeout and SIGTERM. It checks per-home history even when two
+homes return the same quota ID, old cache migration, explicit custom-home
+behavior, and the rendered brief, timeline and two tmux widths.
+With the `ca18091` Git object available, it also compares no-inventory
+CLI output and cache bytes with that revision under the same fixtures and
+clock.
+
 ## Agent Quota
 
 Run from the repository root:

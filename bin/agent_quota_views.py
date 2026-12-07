@@ -7,6 +7,30 @@ file a reviewable size. Use names from agent-quota freely.
 """
 
 
+def quota_services(document, order=None):
+  services = document.get("services", {})
+  for service_id in services if order is None else order:
+    service = services.get(service_id)
+    if isinstance(service, dict):
+      yield service_id, service
+    if service_id == "codex":
+      yield from (("codex", home) for home in codex_lane_services(document))
+
+
+def quota_service_name(service, default):
+  name = str(service.get("display_name", default))
+  registration = codex_home_registration(service)
+  if registration:
+    name += " " + registration["label"]
+  return name
+
+
+def quota_credit_name(credit, service):
+  name = credit["bucket"]["name"]
+  registration = codex_home_registration(service)
+  return f"{name} {registration['label']}" if registration else name
+
+
 def service_label(limit: dict[str, Any], service_name: str) -> str:
   bucket = limit.get("bucket", {})
   window = limit.get("window", {})
@@ -186,7 +210,7 @@ def brief_credits(service: dict[str, Any]) -> list[str]:
       value = "NONE; balance UNKNOWN"
     else:
       value = "UNKNOWN"
-    label = credit["bucket"]["name"]
+    label = quota_credit_name(credit, service)
     freshness = str(credit.get("freshness", "unknown")).upper()
     lines.append(f"{label} credits: {value} [{freshness}]; "
                  "separate from subscription quota.")
@@ -442,11 +466,13 @@ def brief_row_styles(row: list[str]) -> list[tuple[str, ...]]:
 
 def render_brief(document: dict[str, Any], color: bool = False) -> str:
   rows, credit_rows, alerts, notes, tokens = [], [], [], [], []
-  for service_id, service in document.get("services", {}).items():
-    name = str(service.get("display_name", service_id))
+  for service_id, service in quota_services(document):
+    name = quota_service_name(service, service_id)
+    registration = codex_home_registration(service)
+    off = " [OFF]" if registration and not registration.get("run") else ""
     for limit in service.get("limits", []):
       observation = limit.get("last_observation") or {}
-      label = service_label(limit, name)
+      label = service_label(limit, name) + off
       marker = stale_marker(observation)
       relation = observation.get("period_relation")
       pace = limit.get("pace") or {}
@@ -459,7 +485,9 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
         remaining = format_percent(observation.get("remaining_percent"))
         reset = format_duration(pace.get("reset_in_seconds"))
         state = str(pace.get("state", "unknown")).replace("_", " ").title()
-        if observation.get("remaining_percent") == 0:
+        if observation.get("last_known"):
+          state = "Unavailable"
+        elif observation.get("remaining_percent") == 0:
           state = "Exhausted"
           alerts.append(f"{label} exhausted{marker}")
         elif (limit.get("burn") or {}).get("exhausts_before_reset"):
@@ -467,7 +495,7 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
           alerts.append(f"{label}: recent burn exhausts before reset{marker}")
         elif pace.get("state") == "behind":
           alerts.append(f"{label}: projected exhaustion before reset{marker}")
-        if sub_limit_blocked(limit, service):
+        if not observation.get("last_known") and sub_limit_blocked(limit, service):
           state = "Blocked"
       rows.append([label + marker, remaining, reset, state])
     refresh = service.get("refresh") or {}
@@ -476,6 +504,8 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
       notes.append(f"{name} refresh failed: {error.get('message', 'unknown')}.")
     if not service.get("limits"):
       notes.append(f"{name} quota: unavailable.")
+      if registration:
+        rows.append([name + off, "UNKNOWN", "—", "Unavailable"])
     for warning_item in service.get("warnings", []):
       notes.append(f"{name}: {warning_item.get('message', 'unknown warning')}")
     if service_id == "claude_code":
@@ -503,24 +533,25 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
         elif credit.get("has_credits") is False:
           value = "None reported"
       credit_rows.append([
-        credit["bucket"]["name"] + stale_marker(credit), value, burn, until,
+        quota_credit_name(credit, service) + stale_marker(credit),
+        value, burn, until,
       ])
     if service_id == "codex":
       if not service.get("credits"):
-        credit_rows.append(["Codex", "UNKNOWN", "—", "—"])
+        credit_rows.append([name, "UNKNOWN", "—", "—"])
       usage = service.get("token_usage") or {}
-      tokens.append(brief_tokens(usage).replace(" [FRESH]", ""))
+      tokens.append(brief_tokens(usage, name).replace(" [FRESH]", ""))
       if usage.get("error"):
-        notes.append(f"Token lookup failed: {usage['error']}")
+        context = f"{name} token" if registration else "Token"
+        notes.append(f"{context} lookup failed: {usage['error']}")
     elif service_id == "antigravity" and service.get("credits") == []:
       credit_rows.append([name, "UNKNOWN", "—", "—"])
 
   lines = ["Attention: " + "; ".join(alerts) + "."] if alerts else []
-  for service_id in SERVICE_IDS:
-    if service_id in document.get("services", {}):
-      if lines:
-        lines.append("")
-      lines.extend(account_lines(document["services"][service_id]))
+  for _, service in quota_services(document, SERVICE_IDS):
+    if lines:
+      lines.append("")
+    lines.extend(account_lines(service))
   lines = [highlight(line, color) for line in lines]
   if rows:
     if lines:
@@ -689,7 +720,7 @@ def timeline_limit_events(
   exhausts = parse_timestamp(burn.get("exhausts_at"))
   reset = parse_timestamp(observation.get("reset_at"))
   if remaining == 0:
-    if active:
+    if active and not observation.get("last_known"):
       events.append(timeline_event(now, 0, "exhausted", quota, **fields))
   elif (active and exhausts is not None and burn.get("exhausts_before_reset")
         and not fields["stale"]):
@@ -703,7 +734,9 @@ def timeline_limit_events(
   if reset is not None and reset > now:
     # While spent account-wide buckets block the account, a reset before
     # the last of them frees nothing; that last reset frees the account.
-    if unblock is not None and reset < unblock:
+    if observation.get("last_known"):
+      flags = {}
+    elif unblock is not None and reset < unblock:
       flags = {"blocked": True}
     elif unblock is not None and reset == unblock:
       flags = {"restores": True}
@@ -758,23 +791,24 @@ def timeline_past_resets(
 def timeline_events(document: dict[str, Any], now: datetime
                     ) -> list[dict[str, Any]]:
   """Every event for the checked and archived accounts, unmerged, in order."""
-  services = document.get("services", {})
-  sources = [(services[sid], sid, True) for sid in SERVICE_IDS
-             if isinstance(services.get(sid), dict)]
+  sources = [(service, sid, True)
+             for sid, service in quota_services(document, SERVICE_IDS)]
   sources += [(item, item.get("service_id"), False)
               for item in archived_accounts(document, now)]
   labels = [(sid, (service.get("account") or {}).get("label"))
             for service, sid, _ in sources]
   events: list[dict[str, Any]] = []
   for service, service_id, active in sources:
-    name = str(service.get("display_name", service_id or "?"))
+    name = quota_service_name(service, service_id or "?")
     account = service.get("account")
     account = account if isinstance(account, dict) else {}
+    registration = codex_home_registration(service)
     base = {"provider": service_id, "active": active,
-            "account": str(account.get("label") or "account unknown")}
+            "account": registration.get("label")
+            or str(account.get("label") or "account unknown")}
     # Keep the JSON email field, but distinguish identities in text rows
     # and their merge/alert keys when a provider has reused the same label.
-    if labels.count((service_id, account.get("label"))) > 1:
+    if not registration and labels.count((service_id, account.get("label"))) > 1:
       status = "current account" if active else "not current account"
       base["account_display"] = f"{account_label(account)}; {status}"
     unblock = unblock_moment(service)
@@ -1009,6 +1043,10 @@ def render_timeline(document: dict[str, Any], tz: Any = None,
   details in priority order while they fit `width` (all when None);
   `consumers` maps a service to its busiest agents and their shares.
   """
+  if consumers and "codex_homes" in document:
+    # Transcript activity has no per-home attribution.
+    consumers = {key: shares for key, shares in consumers.items()
+                 if key != "codex"}
   now = parse_timestamp(document.get("generated_at")) or utc_now()
   events, rows, hidden = timeline_rows(document, now, tz)
   colours: dict[str, str] = {}
@@ -1081,7 +1119,6 @@ def render_verbose_text(document: dict[str, Any]) -> str:
   available = likely_available_line(document)
   if available:
     lines.append(available)
-  services = document.get("services", {})
   others = other_account_lines(document)
   if others:
     lines.extend(others)
@@ -1089,11 +1126,8 @@ def render_verbose_text(document: dict[str, Any]) -> str:
       "Those accounts were not queried here; switching back is what "
       "confirms a reset."
     )
-  for service_id in SERVICE_IDS:
-    service = services.get(service_id)
-    if not isinstance(service, dict):
-      continue
-    name = str(service.get("display_name", service_id))
+  for service_id, service in quota_services(document, SERVICE_IDS):
+    name = quota_service_name(service, service_id)
     refresh = service.get("refresh", {})
     status = str(refresh.get("status", "unknown")).upper()
     attempted = refresh.get("attempted_at") or "not attempted"
@@ -1117,7 +1151,7 @@ def render_verbose_text(document: dict[str, Any]) -> str:
       )
     if service_id == "codex":
       lines.extend(brief_credits(service))
-      lines.append(brief_tokens(service.get("token_usage", {})))
+      lines.append(brief_tokens(service.get("token_usage", {}), name))
     elif service_id == "claude_code":
       lines.append(brief_tokens(service.get("token_usage", {}), "Claude Code"))
     elif "credits" in service:

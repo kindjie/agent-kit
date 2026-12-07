@@ -24,12 +24,12 @@ without passing a flag. Ordinary quota queries never start summarization.
 
 ## Output modes
 
-- Default output is indented canonical JSON.
+- Default output and `--json` are indented canonical JSON.
 - `--compact` emits the same JSON on one line.
 - `--brief` emits compact quota and credit tables, constraints first, plus
-  one token-activity line. Fresh observations share a checked-time footer;
-  stale/unknown observations are marked individually. Errors and warnings
-  remain visible. Ended quota periods show unknown remaining capacity.
+  token activity by account for Codex. Fresh observations share a checked-time
+  footer. Stale or unknown observations, errors and warnings remain visible.
+  Ended quota periods show unknown remaining capacity.
 - `--verbose` (also accepted with `--brief`) emits detailed text including
   observation timestamps, projections, bindings, and velocity. It cannot
   be combined with `--compact`, `--models` or `--timeline`.
@@ -177,9 +177,9 @@ Availability is separate from utilization. A blocked event must not fabricate
 
 Live collection reads `account/read`, quota, token activity, and `account/read`
 again in one app-server process. If the account or plan changes during the
-collection, the snapshot is rejected. No credentials are read or stored by
-this tool. These are the CLI's credentials; a desktop app using a different
-login may report different usage.
+collection, the snapshot is rejected. In single-home mode, the app-server
+manages credentials. These are the CLI's credentials. A desktop app using a
+different login may report different usage.
 
 The Codex service carries an `account` object with `key`, `label` (email),
 `plan`, `observed_at`, and `source`, or null when identity is unknown. The key
@@ -216,7 +216,7 @@ use the same snapshot identity derivation and compare both key and plan.
 A failed identity lookup similarly leaves fresh quota usable as partial data,
 without carrying forward history or last-good balances.
 
-The private derived cache has an additive `codex_accounts` map of at most
+In single-home mode, the derived cache has a `codex_accounts` map of at most
 eight account snapshots, keeping those most recently checked. Only
 `services.codex` represents the account just collected; archived snapshots
 are not active allowances and are never summed or used for provider selection.
@@ -228,7 +228,71 @@ unlabelled history is not assigned to the first account encountered.
 
 Local transcript totals remain observations of sessions on this machine.
 A thread continued across accounts is not attributed to either subscription.
-The tool does not sign in, sign out, save alternate logins, or switch accounts.
+The tool leaves sign-in, sign-out and switching to the user.
+
+### Registered Codex homes
+
+Place the private inventory at
+`${XDG_CONFIG_HOME:-~/.config}/agent-kit/codex-accounts.json`. The quota
+reader uses this version-1 subset:
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "desktop-demo": {"role": "legacy-desktop", "run": true},
+    "lane-one": {"role": "lane", "run": false}
+  }
+}
+```
+
+Register exactly one `legacy-desktop` for `~/.codex`. Each `lane` uses
+`~/.codex-accounts/<label>`. Labels start with a lowercase ASCII letter
+and use lowercase letters, digits and single hyphens between segments,
+up to 24 characters. The labels `all`, `list`, `login`, `logout`,
+`status` and `use` are reserved. `run` is a boolean. The reader ignores
+all other fields, including the inventory email. The account identity in
+the quota report still comes from the app-server's account read. An
+invalid or unreadable inventory makes Codex unavailable and reports a
+generic error. With no inventory, or an explicit `CODEX_HOME` different
+from `~/.codex`, the single-home report and switch history apply.
+`--models` uses its existing model sources.
+
+The desktop stays under `services.codex`. Lane observations are under
+`codex_homes.<label>`, with the same service fields. Each registered
+service has a `registration` object containing its `label`, `role` and
+`run`. Quota, pace, recent burn and credits are calculated independently
+for each home. `run: false` marks a home as `[OFF]` in brief output and
+`off` in tmux. It remains eligible for a quota read when signed in.
+Tmux keeps all registered labels inside one Codex segment, abbreviating
+their common prefix at narrow widths when each label remains distinct.
+The Codex switch hint and archived-account timeline entries are replaced
+by labelled reset and burn events for the registered homes. Registered
+Codex timeline events omit transcript-based consumer shares.
+
+A lane observation takes a nonblocking shared lock on the home's existing
+`.agent-kit.lock` just long enough to snapshot its private `auth.json`.
+Headless work can hold the same shared lock. An exclusive lock held for
+sign-in or interactive use makes the home temporarily unavailable. The
+app-server runs with isolated state in a private temporary directory
+under the quota cache, using the snapshot's access credential without
+the refresh token. Its scratch files are removed on completion. A changed
+credential file or exclusive lock on recheck discards the reading.
+An expired or rejected access credential leaves the home unavailable
+until its source login has usable credentials again. The last reading
+remains visible as stale when available.
+
+The schema-v3 cache stores each registered home's current result in the
+same fields as the JSON report. `codex_home_history` holds up to eight
+identity snapshots per label for that home's quota and credit histories.
+The pre-inventory cache can seed desktop history after a live quota-ID and
+plan match. A cache-only read before that match lists unchecked homes
+without assigning the old reading to a label. `--cached` applies current
+inventory membership and `run` flags without contacting any provider.
+A failed read can display the same home's last-known readings with their
+original timestamps. It contributes neither usable quota nor a current
+burn projection. `--strict` requires a complete reading for each
+requested registered home, including disabled homes.
 
 ## Claude Code account identity and switching
 
@@ -268,6 +332,9 @@ The cache format is not a provider guarantee; concurrent clients sharing
 that file can still race with collection. This tool never switches accounts.
 
 ## Accounts not checked now
+
+For Codex, these archive views apply in single-home mode. Registered
+Codex timeline rows use the home label in the JSON `account` field.
 
 Alternate-account lists, timeline events and tmux alternate hints omit a
 legacy Codex email-keyed snapshot once a later quota-ID snapshot exists for
@@ -317,7 +384,7 @@ bucket below 100%; `null` when a blocker's reset is unknown or nothing is
 below 100%. It depends only on the snapshot, so it is fixed when the cache
 is written.
 
-The tmux component appends, per service, `alt ready` (`alt✓` when narrow,
+For Claude and single-home Codex, tmux appends `alt ready` (`alt✓` when narrow,
 green) when an archived account's `ready_at` has passed since it was last
 checked, which usually means full quota on that account. Otherwise it
 shows the soonest weekly reset among those archived accounts when it falls
