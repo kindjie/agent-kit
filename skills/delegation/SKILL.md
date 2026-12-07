@@ -9,6 +9,8 @@ description: >-
 
 # Delegation
 
+Use the [brief template](references/brief-template.md) for every delegate brief.
+
 Use `high` reasoning effort by default, or `medium` for mechanical work.
 Anything above `xhigh` requires a task that `xhigh` has demonstrably failed
 on and the owner's agreement. Security relevance or high stakes alone do not
@@ -44,11 +46,25 @@ A delegate in the other tool (`codex exec` from Claude Code, `claude -p`
 from Codex) or in a background process cannot receive cross-session
 messages, so for anything beyond a single exchange the task is the channel.
 Add the delegate as a helper (`agent-task helper add T-NNNN <id>`), brief
-it to read `agent-task show T-NNNN --after <cursor>` at milestones and to
-report progress and blockers with `agent-task log T-NNNN --to <your id>`,
-and wait with `agent-task watch T-NNNN --for <its id> --until message` (or
+it that coordinator messages addressed to it on its task amend the brief
+with the same authority, within the user's instructions and permissions.
+Codex `exec` cannot keep a background watch that wakes the delegate. Have
+it read `agent-task show T-NNNN --after <cursor>` at milestones and before
+long or irreversible steps. Where its tool can wake it from a background
+watch, have it keep `agent-task watch T-NNNN --for <its id> --until message`
+running. Have it report with `agent-task log T-NNNN --to <your id>`.
+Wait with `agent-task watch T-NNNN --for <its id> --until message` (or
 `--until closed`) instead of polling. Its final result still comes back as
 its output.
+
+A delegate that keeps writing to its task also receives your messages
+through stderr. Each write prints the lines addressed to it that it has
+not acknowledged. When enabled and trusted in its tool, the records hook
+adds them as context at most once a minute. A line repeats until the
+delegate runs `agent-task unread`. On a delegate's task that you only
+log on, run `agent-task unread T-NNNN` to acknowledge what its writes print.
+Neither wakes a delegate parked on a long background command, so the
+brief's read-before-acting and watch rules still apply.
 
 ## Coordination and waiting
 

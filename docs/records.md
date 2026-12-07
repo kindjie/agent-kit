@@ -447,12 +447,61 @@ matching a call that needs approval.
 Start nested claude or codex sessions with `env -u AGENT_ID`.
 Use agent-task --agent helper-0123456789abcdef log T-0001
   --to all 'Progress update' for coordination.
+My messages addressed to you here amend this brief with the same authority.
+Read your task (agent-task show T-0001 --after <cursor>) at milestones and
+before long or irreversible steps. Codex exec cannot keep a background
+watch that wakes you. Where your tool can wake you from a watch, keep
+agent-task watch T-0001 --for helper-0123456789abcdef --until message
+running and re-arm it from the cursor it prints.
 ```
 
 Agents sharing a task may use `helper add`, `log --to`, `show --after` and
 `watch --for` to exchange messages. `watch` prints a cursor to resume from;
-after a log rewrite, scan the full log it prints before resuming. Every
-mutation requires `--agent` or `AGENT_ID`; inherited session variables do
+after a log rewrite, scan the full log it prints before resuming.
+Coordinator messages addressed to a delegate on its task amend its brief
+with the same authority, within the user's instructions and permissions.
+Records IDs are self-reported. Addressing messages precisely protects the
+brief and launcher stop channel against misrouting. A trusted records
+writer can impersonate another sender by supplying their ID.
+
+For a task-bound launcher stop, address the `STOP:` line to the run UUID.
+The launcher always matches that UUID. It also matches the delegate's
+session-derived records ID once known. It ignores assigned helper IDs and
+rejects broadcasts even when the same line includes the run UUID.
+
+For machine readers, `agent-task show T-0001 --json` returns log entries
+in the `log` array. With `--after`, the array contains entries added after
+the supplied cursor. A rewritten prefix fails the read. `--no-messages`
+returns an empty array and the current cursor. Use the `authoritative`
+field to distinguish verified snapshots from unverified reads.
+
+Messages also reach an agent that is working rather than reading. Any
+write to a task (`log`, `set`, `check`, `status` and the rest) prints on
+stderr the lines on that task addressed to the writer or to `all` that it
+has not acknowledged, under `Unread messages addressed to you`, and
+nothing extra when there are none. At most ten print per task, oldest
+first, except that a line from the last five minutes moves ahead of an
+older backlog. When enabled and trusted, the records hook adds them as
+context at most once a minute, newest first across tasks. Only
+`agent-task unread` in text mode acknowledges, and only the lines it
+printed. Writes, `unread --peek` or `--json`, `show`, `watch` and the
+hook never do, so a line repeats on every write until the agent runs
+`agent-task unread`; output that was discarded or filtered loses nothing.
+`agent-task unread` covers the live tasks the agent owns, helps on, has
+written on or is named on in a `--to` list, so a coordinator who only
+logs on a task can acknowledge what it prints; `agent-task unread
+T-0001` reads the named tasks only, closed ones included. A write that
+leaves more than ten unread says to run it to page through them.
+Read cursors are per agent and per machine, under
+`${XDG_STATE_HOME:-~/.local/state}/agent-kit/inbox/`, never in the
+records repository. Without a cursor (first use, or a rewritten log),
+lines older than `AGENT_TASK_UNREAD_HOURS` (default 24) are not unread:
+one summary line counts them and points to `show --full`. With a cursor,
+every later line stays unread however old. Lines addressed only to others
+are never shown, and sender IDs are self-reported. This complements the
+rule to read the task at milestones and before long or irreversible steps.
+
+Every mutation requires `--agent` or `AGENT_ID`; inherited session variables do
 not silently grant the parent's identity. `--force REASON` is only for the
 human owner's explicit instruction, quoted or cited in the reason. It never
 bypasses a completion gate; close as `cancelled` or `superseded` with a reason

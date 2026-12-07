@@ -241,8 +241,22 @@ moment hard to miss. `agent-records-hook` adds a one-line reminder after a
 shell command that creates lasting state (a worktree, stash, new branch,
 tool install or service), and at session start tells the agent its records
 ID, the tasks it holds, open tasks and open changelog entries for the
-repository. It only adds context, never blocks, and stays silent when the
-records tools are not configured. Claude Code, in `~/.claude/settings.json`:
+repository. At most once a minute per session, after a shell command, it
+also adds unread task-log lines addressed to the session's agent IDs (see
+[records](records.md)): the session-derived ID and any ID the session's own
+`agent-task` or `agent-changelog` commands run as (`--agent ID`,
+`AGENT_ID=ID` on the command, or `export AGENT_ID=ID` before it). It runs
+the sibling `agent-task unread --peek` locally for the session ID and up
+to four recently used explicit IDs. Checks stop after six seconds. It never
+acknowledges a line, delivers each line once per session, and sends at
+most ten per check, newest first, so a fresh stop is not queued behind a
+backlog; it remembers delivered lines only while they stay unread. It
+prunes inactive session state and locks after seven days, and read cursors
+and their locks untouched for 30 days. Parallel hooks use a short, bounded
+session lock to remember IDs and reserve one poll per minute. The hook only
+adds context, never blocks, and stays silent when the records tools are
+not configured or the records cannot be read (for example while a pending
+journal awaits recovery). Claude Code, in `~/.claude/settings.json`:
 
 ```json
 "hooks": {

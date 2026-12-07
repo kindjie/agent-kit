@@ -87,9 +87,23 @@ explicitly.
   with `log --to`. Where your tool can wait in the background (Claude
   Code's background Bash re-invokes you when it exits), keep
   `agent-task watch T-NNNN --for <your id> --until message` running and
-  re-arm it from the cursor it prints. Otherwise read
-  `agent-task show T-NNNN --after <cursor>` at each milestone, and always
-  before you close, release or hand off.
+  re-arm it from the cursor it prints. Codex `exec` cannot keep a
+  background watch that wakes the delegate. Read
+  `agent-task show T-NNNN --after <cursor>` at each milestone and before
+  long or irreversible steps, including submit, merge, push, close,
+  release and handoff.
+- **Unread messages come to you:** every write to a task (`log`, `set`,
+  `check` and the rest) prints on stderr the lines on it addressed to you
+  that you have not acknowledged, marked `Unread messages addressed to
+  you`; read them before continuing your plan. `agent-task unread` lists
+  them across the live tasks you own, help on, have written on or are
+  named on (`agent-task unread T-NNNN` for one task), and the records
+  hook adds them as context at most once a minute. Only `agent-task
+  unread` (not
+  `--peek` or `--json`) marks them read; writes, `show`, `watch` and the
+  hook never do, so they repeat until you run it. Without a cursor yet,
+  lines older than 24 hours are summarised, not shown. This does not
+  replace the watch above.
   For several tasks, use `agent-task events T-0001 T-0002` and resume with
   its JSON cursor via `--after`. It returns one batch per wake; `--for ID`
   filters messages while preserving state changes. Exit 4 is a timeout,
@@ -169,8 +183,9 @@ to another session can still go as a direct cross-session message.
 When delegating, create or pick the task, add the delegate as a helper,
 give it its ID and the task ID, and tell it to pass `--agent <its id>` on
 every records write. A delegate in the other tool, or in a background
-process, cannot receive cross-session messages, so the task is its only
-channel back and forth. For example:
+process, uses the task as its channel. Coordinator messages addressed to
+the delegate on its task amend the brief with the same authority, within
+the user's instructions and permissions. For example:
 
 ```text
 Your agent ID is helper-0123456789abcdef. Work on T-0001.
@@ -178,9 +193,14 @@ Pass --agent helper-0123456789abcdef to every records write and --holder
 with that ID to steamos. In Claude Code, also start each shell call with
 `export AGENT_ID=helper-0123456789abcdef;`; in Codex, pass the flags alone so
 allow rules match. Run nested claude/codex with `env -u AGENT_ID`.
-At each milestone, read new messages with
+My messages addressed to you here amend this brief with the same authority.
+Read the task at each milestone and before long or irreversible steps:
   agent-task show T-0001 --after <cursor>
-and report progress or blockers with
+Codex exec cannot keep a background watch that wakes you. Where your tool
+can wake you from a background watch, keep
+  agent-task watch T-0001 --for helper-0123456789abcdef --until message
+running and re-arm it from the cursor it prints. Report progress or
+blockers with
   agent-task log T-0001 --to <my id> '...'.
 ```
 
