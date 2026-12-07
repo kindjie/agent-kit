@@ -106,7 +106,7 @@ def agy_command(executable: str, command: str) -> dict[str, Any]:
   raw = json.loads(agy_run(executable, [
     "--log-file", os.devnull, "--settings", '{"disableSlashCommands":false}',
     "-p", f"/{command}", "--print-timeout", "10s", "--output-format", "json",
-  ], 15))
+  ], 15), parse_float=Decimal if command == "usage" else float)
   response = raw.get("command") if isinstance(raw, dict) else None
   usage = raw.get("usage") if isinstance(raw, dict) else None
   if (not isinstance(response, dict) or response.get("name") != command
@@ -116,6 +116,25 @@ def agy_command(executable: str, command: str) -> dict[str, Any]:
       or not isinstance(response.get("data"), dict)):
     raise ValueError("Unexpected Antigravity CLI response")
   return response["data"]
+
+
+def agy_bucket_reset(raw: Any) -> datetime | None:
+  """Reject fractional resets that could be mistaken for the epoch."""
+  if isinstance(raw, str) and re.fullmatch(r"\d+(?:\.\d+)?", raw.strip()):
+    raw = Decimal(raw.strip())
+  if type(raw) in (int, float, Decimal):
+    reset = parse_timestamp(float(raw) if type(raw) is Decimal else raw)
+    fractional_epoch = 0 < raw < 1 or (reset == AGY_EPOCH and raw != 0)
+  else:
+    reset = parse_timestamp(raw)
+    # Datetime ignores ISO fractional digits beyond its microsecond precision.
+    fractional_epoch = (
+      reset is not None and reset.replace(microsecond=0) == AGY_EPOCH
+      and (reset != AGY_EPOCH or re.search(r"[.,][0-9]*[1-9]", raw))
+    )
+  if fractional_epoch:
+    raise ValueError("Antigravity quota reset is a fractional epoch")
+  return reset
 
 
 def agy_buckets(
@@ -144,20 +163,28 @@ def agy_buckets(
     if record.get("disabled") is True:
       continue
     fraction = record.get("remaining_fraction")
-    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+    if (type(fraction) not in (int, float, Decimal)
+        or (type(fraction) is Decimal and not fraction.is_finite())
+        or not 0 <= fraction <= 1):
       partial = True
       continue
     raw_reset = record.get("reset_time")
-    reset = parse_timestamp(raw_reset)
+    try:
+      reset = agy_bucket_reset(raw_reset)
+    except (ValueError, InvalidOperation):
+      partial = True
+      continue
     if raw_reset is not None and reset is None:
       partial = True
-    if reset == AGY_EPOCH and fraction != 1:
+    not_started = reset == AGY_EPOCH
+    if not_started and fraction != 1:
       partial = True
       continue
     buckets[native_id] = {
       "group": group, "window": window,
       "remaining_fraction": float(fraction) + 0.0,
       "reset_time": iso_utc(reset) if reset is not None else None,
+      "window_not_started": not_started,
     }
   return list(buckets.values()), partial
 
@@ -204,11 +231,11 @@ def agy_service(buckets: list[dict], partial: bool, source: str,
       "antigravity_invalid_window", "Some Antigravity quota windows were ignored"))
   for item in buckets:
     group, window = item["group"], item["window"]
-    reset = parse_timestamp(item["reset_time"])
-    not_started = reset == AGY_EPOCH
+    not_started = item["window_not_started"]
+    reset = None if not_started else parse_timestamp(item["reset_time"])
     observation = make_observation(
       (1 - item["remaining_fraction"]) * 100,
-      observed, None if not_started else reset, AGY_FRESH_SECONDS,
+      observed, reset, AGY_FRESH_SECONDS,
       source, "documented" if source == "agy.statusLine" else "undocumented",
       now,
     )
@@ -298,8 +325,9 @@ def record_antigravity_statusline(stream: Any) -> None:
     return
   raw = stream.read(AGY_MAX_INPUT + 1)
   try:
-    observed = agy_statusline(json.loads(raw)) if len(raw) <= AGY_MAX_INPUT else None
-  except (ValueError, RecursionError):
+    observed = (agy_statusline(json.loads(raw, parse_float=Decimal))
+                if len(raw) <= AGY_MAX_INPUT else None)
+  except (ValueError, InvalidOperation, RecursionError):
     return
   if observed is None:
     return
@@ -452,7 +480,8 @@ def agy_probe(
   write_cache(path, dict(list(pending.items())[-AGY_PROBE_CACHE_ENTRIES:]))
   try:
     result = validate(agy_command(executable, command))
-  except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+  except (OSError, ValueError, InvalidOperation, RecursionError,
+          subprocess.SubprocessError):
     result = None
   if result is None:
     return None, warning(f"antigravity_{command}_failed",

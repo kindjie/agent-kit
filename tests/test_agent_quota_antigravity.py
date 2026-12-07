@@ -363,10 +363,16 @@ class AntigravityQuotaTests(unittest.TestCase):
     )
     brief = AGENT_QUOTA.render_brief(document)
     verbose = AGENT_QUOTA.render_verbose(document)
-    for limit in document["services"]["antigravity"]["limits"][2:]:
+    limits = [limit for limit in document["services"]["antigravity"]["limits"]
+              if limit["bucket"]["id"] == "3p"]
+    self.assertCountEqual([limit["window"]["label"] for limit in limits],
+                          ["weekly", "5h"])
+    for limit in limits:
       label = limit["window"]["label"]
       with self.subTest(window=label):
         observation = limit["last_observation"]
+        self.assertEqual(observation["remaining_percent"], 100)
+        self.assertIs(observation["window_not_started"], True)
         self.assertIsNone(observation["reset_at"])
         self.assertIsNone(limit["pace"]["reset_in_seconds"])
         self.assertEqual(limit["pace"]["state"], "unknown")
@@ -378,6 +384,72 @@ class AntigravityQuotaTests(unittest.TestCase):
     ))
     tmux = strip_tmux_styles(AGENT_STATUS.render_tmux(document, 160, now=NOW))
     self.assertIn("C/G·100%", tmux)
+
+  def test_cli_rejects_epoch_values_that_only_match_after_rounding(self):
+    for reset, fraction in (
+        (json.dumps(EPOCH), "0.99999999999999999"),
+        ('"1970-01-01T00:00:00.500Z"', "0.25"),
+        ('"1970-01-01T00:00:00.000000001Z"', "1"),
+        ("0.000000001", "1"),
+        ("0.99999999999999999", "0.25"),
+    ):
+      with self.subTest(reset=reset, fraction=fraction):
+        self.agy.write_text(reset + fraction, encoding="utf-8")
+        data = usage_data()
+        data["groups"][1]["buckets"][0].update(
+          reset_time="fixture-reset", remaining_fraction="fixture-fraction",
+        )
+        response = command_result("usage", data).replace(
+          '"fixture-reset"', reset,
+        ).replace('"fixture-fraction"', fraction)
+        with self.cli(response) as run:
+          service = AGENT_QUOTA.get_antigravity(now=NOW)
+        self.assertEqual(service["data_status"], "unavailable")
+        self.assertEqual(service["limits"], [])
+        self.assert_commands(run, "/usage")
+
+  def test_statusline_checks_epoch_before_normalizing_the_capture(self):
+    def record(reset, fraction):
+      payload = {
+        "product": "antigravity", "email": "fixture@example.test",
+        "quota": {"3p-weekly": {
+          "reset_time": reset, "remaining_fraction": "fixture-fraction",
+        }},
+      }
+      raw = json.dumps(payload).replace('"fixture-fraction"', fraction)
+      with patch.object(AGENT_QUOTA, "utc_now", return_value=NOW):
+        AGENT_QUOTA.record_antigravity_statusline(io.BytesIO(raw.encode("utf-8")))
+
+    path = AGENT_QUOTA.statusline_cache_path()
+    for reset, fraction in ((EPOCH, "0.99999999999999999"),
+                            ("1970-01-01T00:00:00.500Z", "0.25")):
+      with self.subTest(reset=reset, fraction=fraction):
+        record(reset, fraction)
+        self.assertFalse(path.exists())
+
+    record("1970-01-01T01:00:00.000+01:00", "1.0000000000000000000")
+    reading = AGENT_QUOTA.get_antigravity(now=NOW)
+    observation = reading["limits"][0]["last_observation"]
+    self.assertEqual(reading["source_mode"], "statusline")
+    self.assertIs(observation["window_not_started"], True)
+    self.assertEqual(observation["remaining_percent"], 100)
+    self.assertIsNone(observation["reset_at"])
+
+  def test_untouched_only_cli_report_exits_successfully(self):
+    data = {"groups": [{"buckets": [
+      bucket("3p-weekly", "weekly", 1, EPOCH),
+      bucket("3p-5h", "5h", 1, EPOCH),
+    ]}]}
+    with self.cli(command_result("usage", data)) as run, \
+        patch.object(AGENT_QUOTA, "utc_now", return_value=NOW):
+      for flags in ([], ["--cached"]):
+        with self.subTest(flags=flags), \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+          status = AGENT_QUOTA.main(["antigravity", "--compact", *flags])
+          service = json.loads(out.getvalue())["services"]["antigravity"]
+          self.assertEqual(len(service["limits"]), 2)
+          self.assertEqual(status, 0)
+    self.assert_commands(run, "/usage", "/credits")
 
   def test_used_epoch_window_is_refused_even_among_valid_buckets(self):
     data = usage_data()

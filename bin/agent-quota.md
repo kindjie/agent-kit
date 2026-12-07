@@ -888,9 +888,11 @@ five-hour window takes over when it is the immediate constraint or the
 only available window for that group. The CLI report shows both windows.
 Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
-The Unix-epoch reset sentinel with exactly 100% left identifies an
-allowance that has yet to start. The report shows 100% remaining with
-no reset or pace estimate. An epoch reset with a lower fraction is invalid.
+An exact Unix-epoch reset and a raw remaining fraction of exactly 1
+identify an allowance that has yet to start. The collector checks both
+before formatting timestamps or percentages. The report shows 100%
+remaining with no reset or pace estimate. A fractional reset in the epoch
+second or an exact epoch reset with any other remaining fraction is invalid.
 AI credits are shown separately from quota. Headless results supply no
 account identity, so both quota and credits show as unverified and carry
 no historical burn projections. A failed refresh cannot reuse an earlier
@@ -947,6 +949,7 @@ is not an object instead of failing the whole line.
 ## Exit status
 
 Normal execution succeeds when at least one requested service has a usable
-current-period observation. `--strict` additionally requires every requested
-service to be `complete`. Historical-only or unavailable reports fail even
-though their observations remain in the output for diagnosis.
+current-period observation or Antigravity reports an untouched allowance.
+`--strict` additionally requires every requested service to be `complete`.
+Historical-only or unavailable reports fail even though their observations
+remain in the output for diagnosis.

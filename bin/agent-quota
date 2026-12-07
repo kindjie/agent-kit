@@ -1857,6 +1857,13 @@ def has_usable_current_value(service: dict[str, Any]) -> bool:
       and finite_percentage(observation.get("remaining_percent")) is not None
     ):
       return True
+    if (
+      service.get("service_id") == "antigravity"
+      and observation.get("window_not_started") is True
+      and observation.get("remaining_percent") == 100
+      and observation.get("reset_at") is None
+    ):
+      return True
   return False
 
 

@@ -361,8 +361,11 @@ windows, byte-bounded stdout, and independent retry deadlines by executable
 identity. Deadline fixtures cover expiry, replacement, contention, eviction,
 and cache write failure. Rendering coverage includes extreme resets in a
 non-UTC zone, untouched windows without a reset, automatic source selection,
-overrides, status-line fallback age, and the tmux C/G cutoff. Collector
-fixtures use synthetic responses. The stdout tests launch Python children.
+overrides, status-line fallback age, and the tmux C/G cutoff. Epoch fixtures
+cover raw fractional inputs for both collectors, both window lengths, and
+successful exit with only untouched buckets in live and cached reports.
+Collector fixtures use synthetic responses. The stdout tests launch Python
+children.
 
 `test_agent_quota.py` covers schema-v3 normalization, strict value and
 timestamp handling, stale/reset state, scoped buckets, last-good retention,
