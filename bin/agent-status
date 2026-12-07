@@ -692,11 +692,10 @@ def main(argv: list[str] | None = None) -> int:
     services = report["services"]
     antigravity = services.get("antigravity")
     source = os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
-    if source is None:
-      sidecar = cache.with_name("antigravity-statusline-v1.json")
-      source = "statusline" if sidecar.is_file() else "cli"
-    if isinstance(antigravity, dict) and antigravity.get("source_mode") != source:
-      services.pop("antigravity")
+    if isinstance(antigravity, dict):
+      mode = antigravity.get("source_mode")
+      if mode not in ("cli", "statusline") or source not in (None, mode):
+        services.pop("antigravity")
 
   if args.mode == "claude":
     try:

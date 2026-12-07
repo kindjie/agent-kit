@@ -356,10 +356,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_quota
 
 The Antigravity collector and rendering fixtures run with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_quota_antigravity`.
-They cover the print-mode registry and model-turn guard, unavailable CLI,
-unbound quota and zero credits, stale account-bound status-line captures,
-and tmux's weekly, urgent five-hour and partial-window display. The fixture
-suite covers the optional tmux C/G cutoff and starts no Antigravity subprocesses.
+They cover direct print-mode quota validation, rejection and retry
+suppression by executable identity, optional credit validation, automatic
+source selection, source overrides, and the original observation time on
+status-line fallback. Tmux coverage includes CLI readings with a status-line
+capture present, weekly and urgent five-hour windows, stale and partial
+display, and the optional C/G cutoff. The suite starts no Antigravity
+subprocesses.
 
 `test_agent_quota.py` covers schema-v3 normalization, strict value and
 timestamp handling, stale/reset state, scoped buckets, last-good retention,

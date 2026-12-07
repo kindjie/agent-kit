@@ -860,20 +860,22 @@ tmux refreshes where `agy` is available. Set
 PATH. Set `AGENT_QUOTA_ANTIGRAVITY_SOURCE=off` to disable collection and
 hide cached Antigravity readings.
 
-The headless collector uses the installed CLI's read-only
-[`/usage`](https://antigravity.google/docs/cli/commands/usage) and
-[`/credits`](https://antigravity.google/docs/cli/commands/credits)
-commands. It probes only verified `agy` versions 1.5.17 and 1.5.18. The
-[print-mode interface](https://antigravity.google/docs/cli/headless/)
-can send unrecognized slash commands to a model, including the registry
-probe itself if the CLI stops recognizing it. On verified versions the
-collector checks the local registry before dispatch and validates zero
-turns and tokens. It uses a temporary hard link to keep the executable
-stable during the query and disables [self-updates](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures)
-for its subprocesses. If it cannot hard-link the executable, it skips the
-query. The nested command data shape is observed in the CLI.
-An unrecognized result makes its reading unavailable. The status-line
-source below follows the documented payload across CLI upgrades.
+The headless collector calls the installed CLI's
+[`/usage`](https://antigravity.google/docs/cli/commands/usage) directly.
+It requires a successful local command result with zero model turns,
+zero tokens, and valid quota buckets. After that succeeds, it tries
+[`/credits`](https://antigravity.google/docs/cli/commands/credits) and
+requires its own successful local result and a valid credit balance.
+The result shapes come from observed CLI output.
+
+[Print mode](https://antigravity.google/docs/cli/headless/) can send an
+unrecognized slash command to a model. After a failed `/usage` probe,
+the collector skips that executable for one hour. The private probe cache
+tracks recent failures by executable file identity, so an updated binary
+can be tried immediately. The collector uses a temporary hard link to hold
+the executable stable during the query and skips collection if it cannot
+create the link. Its subprocesses disable
+[self-updates](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures).
 
 Gemini and Claude/GPT each have separate weekly and five-hour windows.
 In tmux, `Agy` shows one whole percentage per group. When both appear,
@@ -904,14 +906,18 @@ in the CLI's settings:
 }
 ```
 
-The first usable capture enables this source for aggregate and tmux
-refreshes using the same cache directory. An explicit source setting takes
-precedence. Set `AGENT_QUOTA_ANTIGRAVITY_SOURCE=statusline` to select it before
-the first capture. The hook keeps a mode 0600 snapshot of the quota, session
-identity and observation time. It ignores unrelated fields and preserves the
-timestamps of recently seen snapshots when sessions alternate. The report
-and tmux reevaluate freshness on every read. The snapshot identifies the
-session that supplied it, with no assertion about the current login. It
+The first usable capture enables Antigravity for aggregate and tmux
+refreshes using the same cache directory. By default, a capture less than
+five minutes old takes precedence. At five minutes, refreshes prefer a
+successful headless reading and fall back to the capture with its original
+timestamp if the headless query is unavailable. Set
+`AGENT_QUOTA_ANTIGRAVITY_SOURCE=statusline` to use only the capture at any age,
+or `cli` to use only the headless collector. The hook keeps a mode 0600
+snapshot of the quota, session identity and observation time. It ignores
+unrelated fields and preserves the timestamps of recently seen snapshots
+when sessions alternate. The report and tmux reevaluate freshness on every
+read. The snapshot identifies the session that supplied it, with no
+assertion about the current login. It
 carries no credits or history from the headless source. Tmux and desktop
 notifications omit the email. Remove the hook to stop writing new captures.
 

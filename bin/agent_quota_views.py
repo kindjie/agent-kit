@@ -1263,7 +1263,7 @@ def live_document(args: argparse.Namespace, cache_path: Path,
   source_changed = (
     (args.provider == "antigravity" or (
       args.provider == "all" and antigravity_enabled(services)))
-    and antigravity_source() in ("cli", "statusline")
+    and antigravity_source() in (None, "cli", "statusline")
     and not antigravity_source_matches(services.get("antigravity"))
   )
   if not args.cached and (

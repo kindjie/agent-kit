@@ -2,7 +2,8 @@
 
 AGY_FRESH_SECONDS = 300
 AGY_MAX_INPUT = 128 * 1024
-AGY_VERIFIED_VERSIONS = {"1.5.17", "1.5.18"}
+AGY_USAGE_RETRY = timedelta(hours=1)
+AGY_RECENT_FAILURES = 16
 AGY_RECENT_SNAPSHOTS = 32
 AGY_GROUPS = {"gemini": "Gemini", "3p": "Claude/GPT"}
 AGY_WINDOWS = {"weekly": 7 * 86400, "5h": 5 * 3600}
@@ -12,16 +13,13 @@ def agy_executable() -> str:
   return os.environ.get("AGY_BIN", "agy")
 
 
-def antigravity_source() -> str:
-  configured = os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
-  if configured is not None:
-    return configured
-  return "statusline" if statusline_cache_path().is_file() else "cli"
+def antigravity_source() -> str | None:
+  return os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
 
 
 def antigravity_source_matches(service: Any) -> bool:
-  return (isinstance(service, dict)
-          and service.get("source_mode") == antigravity_source())
+  mode = service.get("source_mode") if isinstance(service, dict) else None
+  return mode in ("cli", "statusline") and antigravity_source() in (None, mode)
 
 
 def visible_antigravity(document: dict[str, Any], provider: str) -> dict[str, Any]:
@@ -38,11 +36,11 @@ def visible_antigravity(document: dict[str, Any], provider: str) -> dict[str, An
 
 
 def antigravity_enabled(previous_services: dict[str, Any]) -> bool:
-  if antigravity_source() == "statusline":
-    return True
-  source = os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
+  source = antigravity_source()
   if source is not None:
-    return source == "cli"
+    return source in ("cli", "statusline")
+  if statusline_cache_path().is_file():
+    return True
   previous = previous_services.get("antigravity")
   return (isinstance(previous, dict) and previous.get("source_mode") == "cli"
           and shutil.which(agy_executable()) is not None)
@@ -63,9 +61,9 @@ def agy_run(executable: str, arguments: list[str], timeout: int) -> str:
 
 @contextmanager
 def pinned_agy(executable: str) -> Iterator[str]:
-  # An atomic update at the installed pathname must not change the executable
-  # between the version check and the local slash commands. A private hard
-  # link pins it without copying the binary. Try HOME for tmpfs installations.
+  # Use the same executable for its identity check and both slash commands,
+  # even if an update replaces the installed pathname during collection.
+  # Try HOME if the temporary directory is on a different filesystem.
   installed = Path(executable).resolve(strict=True)
   for parent in (tempfile.gettempdir(), str(Path.home())):
     try:
@@ -97,20 +95,6 @@ def agy_command(executable: str, command: str) -> dict[str, Any]:
       or not isinstance(response.get("data"), dict)):
     raise ValueError("Unexpected Antigravity CLI response")
   return response["data"]
-
-
-def agy_commands(executable: str) -> set[str]:
-  # Print mode can send an unrecognized slash command to a model. Only probe
-  # versions verified to handle /help locally, then require its registry to
-  # advertise each requested handler.
-  version = agy_run(executable, ["--version"], 5).strip()
-  if version not in AGY_VERIFIED_VERSIONS:
-    return set()
-  commands = agy_command(executable, "help").get("commands")
-  if not isinstance(commands, list):
-    return set()
-  return {item["name"] for item in commands
-          if isinstance(item, dict) and isinstance(item.get("name"), str)}
 
 
 def agy_buckets(records: list[tuple[Any, Any]]) -> tuple[list[dict], bool]:
@@ -255,7 +239,7 @@ def agy_statusline(payload: Any) -> dict[str, Any] | None:
   }
 
 
-def read_statusline(path: Path) -> dict[str, Any] | None:
+def read_agy_cache(path: Path) -> dict[str, Any] | None:
   try:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
@@ -286,7 +270,7 @@ def record_antigravity_statusline(stream: Any) -> None:
   path = statusline_cache_path()
   with cache_lock(path) as acquired:
     if acquired:
-      previous = read_statusline(path) or {}
+      previous = read_agy_cache(path) or {}
       if previous.get("observation") == observed:
         return
       raw_seen = previous.get("recent_snapshots")
@@ -306,10 +290,33 @@ def record_antigravity_statusline(stream: Any) -> None:
       })
 
 
+def agy_statusline_service(started: datetime) -> dict[str, Any] | None:
+  saved = read_agy_cache(statusline_cache_path()) or {}
+  observation = agy_statusline(saved.get("observation"))
+  observed = parse_timestamp(saved.get("observed_at"))
+  if observation is None or observed is None or observed > started:
+    return None
+  buckets, invalid = agy_buckets(list(observation["quota"].items()))
+  service = agy_service(
+    buckets, observation["partial"] or invalid, "agy.statusLine", observed,
+    started,
+  )
+  email = observation["email"]
+  key = hashlib.sha256(("antigravity:" + email.casefold()).encode()).hexdigest()
+  service["account"] = {
+    "key": key, "label": email, "plan": observation["plan_tier"] or "unknown",
+    "source": "agy.statusLine", "observed_at": iso_utc(observed),
+  }
+  service["identity_status"] = "last_observed"
+  service["refresh"] = refresh_record("not_needed", None, observed)
+  return service
+
+
 def get_antigravity(*, now: datetime | None = None,
                     executable: str | None = None) -> dict[str, Any]:
   started = now or utc_now()
   source = antigravity_source()
+  mode = "cli" if source is None else source
 
   def unavailable(code: str, message: str) -> dict[str, Any]:
     service = unavailable_service(
@@ -317,34 +324,30 @@ def get_antigravity(*, now: datetime | None = None,
     )
     service["account"] = None
     service["identity_status"] = "unverified"
-    service["source_mode"] = source if source in ("cli", "statusline") else None
+    service["source_mode"] = mode if mode in ("cli", "statusline") else None
     return service
 
-  if source not in ("cli", "statusline"):
+  if mode not in ("cli", "statusline"):
     return unavailable("antigravity_source_disabled",
                        "Antigravity quota source is disabled or invalid")
+  statusline = agy_statusline_service(started) if source != "cli" else None
   if source == "statusline":
-    saved = read_statusline(statusline_cache_path()) or {}
-    observation = agy_statusline(saved.get("observation"))
-    observed = parse_timestamp(saved.get("observed_at"))
-    if observation is None or observed is None or observed > started:
-      return unavailable("antigravity_statusline_missing",
-                         "No usable Antigravity statusLine observation")
-    buckets, invalid = agy_buckets(list(observation["quota"].items()))
-    service = agy_service(
-      buckets, observation["partial"] or invalid, "agy.statusLine", observed,
-      started,
+    return statusline or unavailable(
+      "antigravity_statusline_missing", "No usable Antigravity statusLine observation",
     )
-    email = observation["email"]
-    key = hashlib.sha256(("antigravity:" + email.casefold()).encode()).hexdigest()
-    service["account"] = {
-      "key": key, "label": email, "plan": observation["plan_tier"] or "unknown",
-      "source": "agy.statusLine", "observed_at": iso_utc(observed),
-    }
-    service["identity_status"] = "last_observed"
-    service["refresh"] = refresh_record("not_needed", None, observed)
-    return service
+  if statusline:
+    observation = statusline["limits"][0]["last_observation"]
+    if observation["freshness"] == "fresh":
+      return statusline
 
+  service = get_headless_agy(executable, started, now, unavailable)
+  if statusline and not service["limits"]:
+    statusline["warnings"].append(service["refresh"]["error"])
+    return statusline
+  return service
+
+
+def get_headless_agy(executable, started, now, unavailable) -> dict[str, Any]:
   executable = executable if executable is not None else agy_executable()
   located = shutil.which(executable)
   if located is None:
@@ -359,28 +362,47 @@ def get_antigravity(*, now: datetime | None = None,
 
 def collect_headless_agy(executable: str, started: datetime, now: datetime | None,
                          unavailable) -> dict[str, Any]:
+  path = default_cache_path().with_name("antigravity-usage-failures-v1.json")
+  binary = os.stat(executable)
+  identity = ":".join(map(str, (binary.st_dev, binary.st_ino, binary.st_size,
+                               binary.st_mtime_ns)))
+  # An unrecognized slash command can reach a model. Share the failed probe
+  # across refreshes and hold the lock until its result has been recorded.
   try:
-    commands = agy_commands(executable)
-  except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-    return unavailable("antigravity_registry_failed",
-                       "Antigravity CLI command registry query failed")
-  service = unavailable("antigravity_usage_unsupported",
-                        "Antigravity CLI does not provide a supported quota command")
-  if "usage" in commands:
-    try:
-      buckets, partial = agy_usage(agy_command(executable, "usage"))
-      observed = now or utc_now()
-      service = agy_service(buckets, partial, "agy.print.usage", observed, started)
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-      service = unavailable("antigravity_usage_failed",
-                            "Antigravity quota query failed")
+    with cache_lock(path) as acquired:
+      if not acquired:
+        return unavailable("antigravity_usage_busy",
+                           "Antigravity quota query is already running")
+      failures = read_agy_cache(path) or {}
+      failed_at = parse_timestamp(failures.pop(identity, None))
+      if failed_at is not None:
+        age = (now or utc_now()) - failed_at
+        if timedelta(0) <= age < AGY_USAGE_RETRY:
+          return unavailable(
+            "antigravity_usage_failed",
+            "Antigravity quota query skipped after a failed probe",
+          )
+      try:
+        buckets, partial = agy_usage(agy_command(executable, "usage"))
+        if not buckets or partial:
+          raise ValueError("Unexpected Antigravity quota windows")
+      except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        failures[identity] = iso_utc(now or utc_now())
+        write_cache(path, dict(list(failures.items())[-AGY_RECENT_FAILURES:]))
+        return unavailable("antigravity_usage_failed",
+                           "Antigravity quota query failed")
+  except OSError:
+    return unavailable("antigravity_usage_cache_failed",
+                       "Unable to use the Antigravity quota probe cache")
+
+  observed = now or utc_now()
+  service = agy_service(buckets, False, "agy.print.usage", observed, started)
   service["credits"] = []
-  if "credits" in commands:
-    try:
-      data = agy_command(executable, "credits")
-      credit = agy_credit(data, now or utc_now())
-      if credit is not None:
-        service["credits"].append(credit)
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-      pass
+  try:
+    data = agy_command(executable, "credits")
+    credit = agy_credit(data, now or utc_now())
+    if credit is not None:
+      service["credits"].append(credit)
+  except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+    pass
   return service
