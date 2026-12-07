@@ -28,11 +28,10 @@ the thread's original provider; the dashboard disables summaries by default.
 
 With a Codex homes inventory, the quota reader uses only the account labels,
 roles and launch flags. Tmux shows those labels. Brief and JSON reports use
-the CLI's account identity as before. A live lane check briefly uses a
-local access credential in a private, disposable Codex home for the quota
-RPCs. The report cache contains observations and account identity fields.
-The access credential stays out of the report and its cache. [Registered
-Codex homes](../bin/agent-quota.md#registered-codex-homes)
+the CLI's account identity as before. A live lane check runs the app-server
+in the registered home under a shared lock. The app-server handles its
+credentials. Quota caches store observations and account identity fields.
+[Registered Codex homes](../bin/agent-quota.md#registered-codex-homes)
 
 Antigravity quota is optional. Headless collection asks the signed-in
 `agy` CLI for quota and credits without submitting a model prompt.

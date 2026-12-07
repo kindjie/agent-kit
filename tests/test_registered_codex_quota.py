@@ -6,12 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 import unittest
 
 
@@ -29,7 +27,7 @@ mod = runpy.run_path(script)
 entry = mod['main']
 entry.__globals__['utc_now'] = lambda: datetime.fromisoformat(clock)
 if script.endswith('agent-status'):
-  entry.__globals__['trigger_refresh'] = lambda path: None
+  entry.__globals__['trigger_refresh'] = lambda *paths: None
 sys.exit(entry(args))
 """
 
@@ -39,43 +37,25 @@ import json
 import os
 from pathlib import Path
 import sys
-import time
 
 fixtures = Path(__file__).parent
+assert sys.argv[1:] == ['app-server']
 settings = json.loads((fixtures / 'fixture.json').read_text())
 home = Path(os.environ['CODEX_HOME'])
-desktop = home == fixtures / 'home' / '.codex' or settings.get('legacy')
-key = 'desktop-demo' if desktop else 'lane-one'
-auth_path = home / 'auth.json'
-auth = json.loads(auth_path.read_text()) if auth_path.is_file() else {}
-tokens = auth.get('tokens', {})
-if not desktop:
-  lane = fixtures / 'home' / '.codex-accounts' / 'lane-one'
-  assert home != lane
-  assert home.parent == fixtures / 'cache' / 'agent-quota'
-  assert home.stat().st_mode & 0o777 == 0o700
-  assert auth_path.stat().st_mode & 0o777 == 0o600
-  assert not tokens.get('refresh_token')
-  assert tokens['access_token'] == 'fixture-access'
-  assert not os.environ.get('CODEX_SQLITE_HOME')
-  assert not os.environ.get('CODEX_ACCESS_TOKEN')
-  # Assert that sign-in can acquire its exclusive lock during the RPC.
-  # This check is omitted in the case that simulates a running lane.
-  if not settings.get('shared'):
-    with (lane / '.agent-kit.lock').open('rb') as lock:
-      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-  if settings.get('replace'):
-    auth = lane / 'auth.json'
-    changed = lane / 'auth-new.json'
-    changed.write_bytes(auth.read_bytes())
-    changed.chmod(0o600)
-    changed.replace(auth)
-  (home / 'test-state').touch()
+desktop = fixtures / 'home' / '.codex'
+lane = fixtures / 'home' / '.codex-accounts' / 'lane-one'
+assert home in (desktop, lane)
+key = 'desktop-demo' if home == desktop else 'lane-one'
 with (fixtures / 'calls').open('a') as calls:
   calls.write(key + '\\n')
-if not desktop and settings.get('hang'):
-  (fixtures / 'lane-started').touch()
-  time.sleep(30)
+if home == lane and not settings.get('custom'):
+  with (lane / '.agent-kit.lock').open('rb') as lock:
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      pass
+    else:
+      raise AssertionError('lane probe must hold the launcher lock')
 
 address = settings.get(key + '-email', key + '@example.test')
 for line in sys.stdin:
@@ -93,12 +73,16 @@ for line in sys.stdin:
   if method == 'account/rateLimits/read':
     if settings.get('offline') == key:
       response = {'id': request['id'], 'error': {'message': address}}
+    elif settings.get('empty') == key:
+      response['result'] = {
+        'accountId': settings.get(key + '-id', 'workspace-' + key),
+      }
     else:
       response['result'] = {
         'accountId': settings.get(key + '-id', 'workspace-' + key),
         'rateLimits': {
           'limitId': 'codex',
-          'primary': {'usedPercent': settings.get(key, 25 if desktop else 4),
+          'primary': {'usedPercent': settings.get(key, 25 if home == desktop else 4),
                       'windowDurationMins': 10080, 'resetsAt': 1787434200},
           'credits': {'hasCredits': True, 'unlimited': False,
                       'balance': str(settings.get(key + '-credits', 90))},
@@ -123,13 +107,6 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.desktop.mkdir(parents=True, mode=0o700)
     self.lane.parent.mkdir(mode=0o700)
     self.lane.mkdir(mode=0o700)
-    self.auth = self.lane / "auth.json"
-    self.auth.write_text(json.dumps({"auth_mode": "chatgpt",
-                                     "last_refresh": self.clock, "tokens": {
-      "access_token": "fixture-access", "id_token": "fixture-id",
-      "account_id": "fixture-routing", "refresh_token": "fixture-refresh",
-    }}))
-    self.auth.chmod(0o600)
     self.lock = self.lane / ".agent-kit.lock"
     self.lock.touch(mode=0o600)
     self.fake = self.root / "fake-codex"
@@ -138,6 +115,8 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.config = self.root / "config" / "agent-kit" / "codex-accounts.json"
     self.config.parent.mkdir(parents=True)
     self.cache = self.root / "cache" / "agent-quota" / "report-v3.json"
+    self.registered_cache = self.cache.with_name(
+      self.cache.name + ".codex-homes-v1.json")
     self.env = {
       "PATH": os.environ["PATH"], "HOME": str(self.home),
       "TZ": "UTC", "LANG": "en_US.UTF-8", "PYTHONUTF8": "1",
@@ -210,16 +189,14 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
                        rendered)
     for output in (json.dumps(doc), brief, self.cache.read_text()):
       self.assertNotIn("private-", output)
-      self.assertNotIn("fixture-access", output)
       self.assertNotIn("workspace-", output)
     self.assertNotIn("Token lookup failed: lane-one@example.test", brief)
     self.assertEqual(self.calls(), ["desktop-demo", "lane-one"])
-    self.assertEqual(list(self.cache.parent.glob(".codex-quota-*")), [])
 
   def test_shared_lane_is_read_without_mutation_and_exclusive_is_skipped(self):
     self.inventory()
-    self.settings(shared=True)
-    original = self.auth.read_bytes()
+    doc = self.document()
+    self.assertEqual(doc["codex_homes"]["lane-one"]["data_status"], "complete")
     with self.lock.open("rb") as lock:
       fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
       doc = self.document()
@@ -231,18 +208,10 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
       self.assertEqual(lane["limits"][0]["last_observation"]["freshness"], "stale")
       self.assertTrue(lane["last_known"])
       self.assertEqual(lane["data_status"], "unavailable")
-    self.assertEqual(self.auth.read_bytes(), original)
     self.assertEqual(sorted(p.name for p in self.lane.iterdir()),
-                     [".agent-kit.lock", "auth.json"])
-    self.assertEqual(self.calls(), ["desktop-demo", "lane-one", "desktop-demo"])
-
-  def test_replaced_credentials_discard_in_flight_reading(self):
-    self.inventory()
-    self.settings(replace=True)
-    doc = self.document()
-    lane = doc["codex_homes"]["lane-one"]
-    self.assertEqual(lane["refresh"]["error"]["code"], "codex_home_changed")
-    self.assertEqual(lane["limits"], [])
+                     [".agent-kit.lock"])
+    self.assertEqual(self.calls(), ["desktop-demo", "lane-one",
+                                   "desktop-demo", "lane-one", "desktop-demo"])
 
   def test_per_home_history_recovers_after_failure_and_rejects_identity_change(self):
     self.inventory(run=True)
@@ -275,6 +244,107 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     lane = doc["codex_homes"]["lane-one"]
     self.assertEqual(len(lane["limits"][0]["history"]), 1)
 
+  def test_changed_login_with_same_quota_id_starts_new_history(self):
+    self.inventory()
+    self.document()
+    self.settings(**{"lane-one-email": "replacement@example.test",
+                     "lane-one": 93, "lane-one-credits": 4})
+    doc = self.document(clock="2026-08-19T22:00:00+00:00")
+    lane = doc["codex_homes"]["lane-one"]
+    self.assertEqual(lane["account"]["label"], "replacement@example.test")
+    self.assertEqual([point["used_percent"]
+                      for point in lane["limits"][0]["history"]], [93])
+    self.assertIsNone(lane["limits"][0]["burn"]["rate_percent_per_hour"])
+    self.assertIsNone(lane["credits"][0]["pace"]["rate_credits_per_hour"])
+    self.settings(**{"lane-one": 9})
+    doc = self.document(clock="2026-08-19T22:20:00+00:00")
+    self.assertEqual(len(doc["codex_homes"]["lane-one"]["limits"][0]["history"]),
+                     1)
+
+  def test_legacy_migration_requires_the_live_login_to_match(self):
+    self.document()
+    self.inventory()
+    self.settings(**{"desktop-demo-email": "replacement@example.test"})
+    doc = self.document(clock="2026-08-19T22:00:00+00:00")
+    desktop = doc["services"]["codex"]
+    self.assertEqual(desktop["account"]["label"], "replacement@example.test")
+    self.assertEqual(len(desktop["limits"][0]["history"]), 1)
+
+  def test_empty_reading_with_same_quota_id_is_stale_and_has_no_pace(self):
+    self.inventory()
+    self.document()
+    self.settings(empty="lane-one")
+    clock = "2026-08-19T21:30:30+00:00"
+    live = self.document(clock=clock)
+    cached = self.document("--cached", clock=clock)
+    for report in (live, cached):
+      lane = report["codex_homes"]["lane-one"]
+      self.assertEqual(lane["data_status"], "unavailable")
+      self.assertEqual(lane["refresh"]["status"], "failed")
+      limit = lane["limits"][0]
+      self.assertEqual(limit["last_observation"]["freshness"], "stale")
+      self.assertEqual(limit["pace"]["state"], "unknown")
+      self.assertIsNone(limit["burn"]["rate_percent_per_hour"])
+      self.assertIsNone(lane["credits"][0]["pace"]["rate_credits_per_hour"])
+
+  def test_disabled_credit_row_names_the_off_account(self):
+    self.inventory()
+    result = self.cli("codex", "--brief")
+    self.assertEqual(result.returncode, 0, result.stderr.decode())
+    self.assertRegex(result.stdout.decode(), r"Codex lane-one \[OFF\] +90\.00")
+
+  def test_tmux_hide_above_99_applies_to_each_registered_account(self):
+    self.inventory()
+    self.settings(**{"desktop-demo": 1, "lane-one": 0})
+    self.document()
+    for width, prefix in (("120", "Codex"), ("80", "Cx")):
+      output = self.cli("tmux", "fixture", width, "--hide-cg-above-99",
+                        script="agent-status")
+      self.assertEqual(output.returncode, 0, output.stderr.decode())
+      self.assertEqual(re.sub(r"#\[[^]]*\]", "", output.stdout.decode()),
+                       f"{prefix} desktop-demo▲99% │ ")
+
+  def test_mixed_version_reports_and_rewrites_preserve_lane_history(self):
+    baseline = self.baseline()
+    self.inventory()
+    raw_before = self.cli("codex", "--compact", source=baseline)
+    self.assertEqual(raw_before.returncode, 0, raw_before.stderr.decode())
+    expected_legacy = self.cache.read_bytes()
+    expected_cached = self.cli("codex", "--cached", "--compact", source=baseline)
+    self.document()
+    self.assertEqual(self.cache.read_bytes(), expected_legacy)
+    registered_before = self.registered_cache.read_bytes()
+    old_cached = self.cli("codex", "--cached", "--compact", source=baseline)
+    self.assertEqual(old_cached.stdout, expected_cached.stdout)
+    old_status = self.cli("tmux", "fixture", "120", script="agent-status",
+                          source=baseline)
+    self.assertEqual(re.sub(r"#\[[^]]*\]", "", old_status.stdout.decode()),
+                     "Codex ▲75% │ ")
+
+    clock = "2026-08-19T22:00:00+00:00"
+    self.settings(**{"desktop-demo": 30, "lane-one": 9})
+    old_refresh = self.cli("codex", "--compact", source=baseline, clock=clock)
+    self.assertEqual(old_refresh.returncode, 0, old_refresh.stderr.decode())
+    expected_legacy = self.cache.read_bytes()
+    self.assertEqual(self.registered_cache.read_bytes(), registered_before)
+    still_registered = self.document("--cached", clock=clock)
+    lane = still_registered["codex_homes"]["lane-one"]
+    self.assertEqual(lane["limits"][0]["last_observation"]["remaining_percent"],
+                     96)
+    doc = self.document(clock=clock)
+    self.assertEqual(self.cache.read_bytes(), expected_legacy)
+    lane = doc["codex_homes"]["lane-one"]
+    self.assertEqual([point["used_percent"]
+                      for point in lane["limits"][0]["history"]], [4, 9])
+    self.settings(offline="desktop-demo")
+    failed = self.document(clock=clock)
+    self.assertTrue(failed["services"]["codex"]["last_known"])
+    old_cached = self.cli("codex", "--cached", "--compact", source=baseline,
+                          clock=clock)
+    old_desktop = json.loads(old_cached.stdout)["services"]["codex"]
+    self.assertEqual(old_desktop["limits"], [])
+    self.assertNotIn("last_known", old_desktop)
+
   def test_old_cache_waits_for_identity_match_and_applies_inventory_edits(self):
     self.document()
     old_cache = self.cache.read_bytes()
@@ -304,15 +374,18 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
 
   def test_narrow_tmux_shortens_common_label_prefix(self):
     inventory = self.inventory()
-    doc = self.document()
+    self.document()
+    sidecar = json.loads(self.registered_cache.read_bytes())
+    homes = sidecar["homes"]
     accounts = inventory["accounts"]
     accounts["demo-desktop"] = accounts.pop("desktop-demo")
     accounts["demo-lane"] = accounts.pop("lane-one")
     self.config.write_text(json.dumps(inventory))
-    doc["services"]["codex"]["registration"]["label"] = "demo-desktop"
-    lane = doc["codex_homes"]["demo-lane"] = doc["codex_homes"].pop("lane-one")
-    lane["registration"]["label"] = "demo-lane"
-    self.cache.write_text(json.dumps(doc))
+    homes["demo-desktop"] = homes.pop("desktop-demo")
+    homes["demo-desktop"]["registration"]["label"] = "demo-desktop"
+    homes["demo-lane"] = homes.pop("lane-one")
+    homes["demo-lane"]["registration"]["label"] = "demo-lane"
+    self.registered_cache.write_text(json.dumps(sidecar))
     for width, names in (("120", ("Codex demo-desktop", "demo-lane off")),
                          ("80", ("Cx desktop", "lane off"))):
       result = self.cli("tmux", "fixture", width, script="agent-status")
@@ -328,54 +401,23 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.assertFalse(self.lock.exists())
     self.assertEqual(self.calls(), ["desktop-demo"])
 
-  def test_explicit_custom_home_keeps_single_home_contract(self):
+  def test_explicit_custom_home_matches_baseline_and_probes_that_home(self):
+    baseline = self.baseline()
     self.inventory()
-    self.settings(legacy=True)
+    self.settings(custom=True)
     self.env["CODEX_HOME"] = str(self.lane)
-    self.config.unlink()
-    before = self.cli("codex", "--compact", "--no-cache")
-    self.inventory()
-    after = self.cli("codex", "--compact", "--no-cache")
+    args = ("codex", "--compact", "--no-cache")
+    before = self.cli(*args, source=baseline)
+    after = self.cli(*args)
     self.assertEqual((after.returncode, after.stdout, after.stderr),
                      (before.returncode, before.stdout, before.stderr))
     self.assertEqual(after.returncode, 0)
     self.assertNotIn(b"codex_homes", after.stdout)
-    self.assertEqual(self.calls(), ["desktop-demo", "desktop-demo"])
+    self.assertEqual(self.calls(), ["lane-one", "lane-one"])
+    self.assertEqual(json.loads(after.stdout)["services"]["codex"]["account"]
+                     ["label"], "lane-one@example.test")
 
-  def test_probe_timeout_removes_credentials(self):
-    self.inventory()
-    self.settings(hang=True)
-    doc = self.document("--timeout", "1")
-    self.assertEqual(doc["codex_homes"]["lane-one"]["data_status"],
-                     "unavailable")
-    self.assertTrue((self.root / "lane-started").exists())
-    self.assertEqual(list(self.cache.parent.glob(".codex-quota-*")), [])
-
-  def test_sigterm_cleans_up_the_running_probe_and_credentials(self):
-    self.inventory()
-    self.settings(hang=True)
-    with subprocess.Popen(
-        [sys.executable, str(ROOT / "bin" / "agent-quota"), "codex"],
-        cwd=self.root, env=self.env, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE) as proc:
-      try:
-        deadline = time.monotonic() + 15
-        started = self.root / "lane-started"
-        while not started.exists() and proc.poll() is None:
-          self.assertLess(time.monotonic(), deadline, "lane probe did not start")
-          time.sleep(0.02)
-        self.assertTrue(started.exists(), "lane probe did not start")
-        sandbox, = self.cache.parent.glob(".codex-quota-*")
-        self.assertTrue((sandbox / "auth.json").exists())
-        proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=10)
-        self.assertIn(proc.returncode, (128 + signal.SIGTERM, -signal.SIGTERM))
-        self.assertFalse(sandbox.exists())
-      finally:
-        if proc.poll() is None:
-          proc.kill()
-
-  def test_no_inventory_bytes_match_baseline(self):
+  def baseline(self):
     try:
       archive = subprocess.run(
         ["git", "archive", BASELINE, "bin"], cwd=ROOT, env=self.env,
@@ -393,6 +435,10 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
         if item.isfile():
           with tar.extractfile(item) as stream:
             (baseline / "bin" / Path(item.name).name).write_bytes(stream.read())
+    return baseline
+
+  def test_no_inventory_bytes_match_baseline(self):
+    baseline = self.baseline()
 
     def run_modes(source):
       results = []

@@ -334,13 +334,15 @@ alternate-ready or alternate-reset hints at either display width.
 `tests.test_registered_codex_quota` runs the quota and status commands with
 disposable HOME and XDG paths and a fake app-server. It covers live and
 cached enrollment, inventory privacy, disabled and unreachable accounts,
-shared and exclusive lane locks, credential replacement and probe cleanup
-on failure, timeout and SIGTERM. It checks per-home history even when two
-homes return the same quota ID, old cache migration, explicit custom-home
-behavior, and the rendered brief, timeline and two tmux widths.
-With the `ca18091` Git object available, it also compares no-inventory
-CLI output and cache bytes with that revision under the same fixtures and
-clock.
+in-place collection under shared and exclusive lane locks, and stale
+display after empty or failed reads. It checks per-home history even when
+two homes return the same quota ID, history reset after a login change,
+and desktop cache migration after an identity match. Display cases cover
+OFF credit rows, timeline labels, tmux widths, and the above-99 filter.
+With the `ca18091` Git object available, it compares no-inventory CLI output
+and cache bytes, checks the actual home of an explicit custom-home probe,
+and runs old and new readers and writers against the same cache with a
+fixed clock.
 
 ## Agent Quota
 

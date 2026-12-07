@@ -19,7 +19,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_quota_accounts import (
   alternate_accounts, codex_home_registration, codex_inventory,
-  codex_lane_services, reconcile_codex_homes,
+  codex_lane_services, load_registered_cache, reconcile_codex_homes,
+  registered_cache_path,
 )
 
 
@@ -526,10 +527,12 @@ def tmux_service_group(
     if item["window"].get("label") == "5h":
       label += " 5h" if spaced else "5h"
     observation = item.get("last_observation")
-    if (antigravity and hide_cg_above_99 and bucket_id == "3p"
-        and isinstance(observation, dict)):
-      raw = observation.get("remaining_percent")
-      if percentage(raw) is not None and float(raw) > 99:
+    if hide_cg_above_99 and isinstance(observation, dict):
+      remaining = percentage(observation.get("remaining_percent"))
+      hideable = (antigravity and bucket_id == "3p") or (
+        bool(home_label) and not observation.get("last_known")
+        and observation_state(observation, now) == ("fresh", "current"))
+      if hideable and remaining is not None and remaining > 99:
         return ""
     value = format_tmux_observation(
       observation,
@@ -553,8 +556,11 @@ def tmux_service_group(
     rendered = item_text(primary)
   else:
     rendered = home_label or SERVICE_LABELS[service_id][0 if wide else 1]
-  for item in specials:
-    rendered += f" ({item_text(item)})"
+  special_entries = [value for item in specials if (value := item_text(item))]
+  if home_label and not rendered and special_entries:
+    rendered = home_label
+  for value in special_entries:
+    rendered += f" ({value})"
   if home_label:
     return rendered
   reset = inactive_reset(report, service_id, now=now)
@@ -572,7 +578,7 @@ def tmux_service_group(
   return rendered
 
 
-def tmux_codex_homes(report, now, wide):
+def tmux_codex_homes(report, now, wide, hide_cg_above_99):
   desktop = report["services"].get("codex")
   homes = [(service, codex_home_registration(service))
            for service in (desktop, *codex_lane_services(report))
@@ -586,13 +592,17 @@ def tmux_codex_homes(report, now, wide):
   shortened = [label[len(prefix):] for label in labels]
   if all(shortened) and len(set(shortened)) == len(labels):
     labels = shortened
-  entries = [SERVICE_LABELS["codex"][0 if wide else 1]]
+  entries = []
   for (service, registration), label in zip(homes, labels):
     if registration.get("run") is False:
       label += " off"
-    entries.append(tmux_service_group(
-      report, "codex", now=now, wide=wide, home_service=service, home_label=label))
-  return " ".join(entries)
+    entry = tmux_service_group(
+      report, "codex", now=now, wide=wide, home_service=service,
+      home_label=label, hide_cg_above_99=hide_cg_above_99)
+    if entry:
+      entries.append(entry)
+  return " ".join([SERVICE_LABELS["codex"][0 if wide else 1], *entries]
+                  ) if entries else ""
 
 
 def render_tmux(
@@ -605,7 +615,7 @@ def render_tmux(
   observed_now = now or utc_now()
   wide = width >= 120
   groups = [
-    (tmux_codex_homes(report, observed_now, wide)
+    (tmux_codex_homes(report, observed_now, wide, hide_cg_above_99)
      if service_id == "codex" and valid_report(report) and "codex_homes" in report
      else tmux_service_group(
        report, service_id, now=observed_now, wide=wide,
@@ -640,9 +650,9 @@ def refresh_running(path: Path) -> bool:
   return False
 
 
-def trigger_refresh(path: Path) -> None:
+def trigger_refresh(path: Path, reading_path: Path | None = None) -> None:
   try:
-    age = time_now() - path.stat().st_mtime
+    age = time_now() - (reading_path or path).stat().st_mtime
     if age < REFRESH_AFTER_SECONDS:
       return
   except OSError:
@@ -671,7 +681,11 @@ def main(argv: list[str] | None = None) -> int:
                       help="hide the tmux C/G entry above 99%% remaining")
   args = parser.parse_args(argv)
   cache = default_cache_path()
-  trigger_refresh(cache)
+  inventory = codex_inventory() if args.mode == "tmux" and args.window else None
+  if inventory:
+    trigger_refresh(cache, registered_cache_path(cache))
+  else:
+    trigger_refresh(cache)
   report = load_report(cache)
 
   if report is not None:
@@ -696,10 +710,10 @@ def main(argv: list[str] | None = None) -> int:
 
   if not args.window:
     return 0
-  inventory = codex_inventory()
-  if inventory is not None or (report and "codex_homes" in report):
+  if inventory is not None:
     report = reconcile_codex_homes(
-      report or {"schema_version": SCHEMA_VERSION, "services": {}}, inventory)
+      report or {"schema_version": SCHEMA_VERSION, "services": {}},
+      inventory, load_registered_cache(cache) if inventory else {})
   rendered = render_tmux(
     report,
     args.width,

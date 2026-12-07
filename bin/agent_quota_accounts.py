@@ -76,11 +76,25 @@ def unavailable_codex_home(code, message, attempted=None):
   }
 
 
-def cached_codex_home(document, home):
-  source = document.get("services" if home.role == "legacy-desktop"
-                        else "codex_homes")
-  key = "codex" if home.role == "legacy-desktop" else home.label
-  service = source.get(key) if isinstance(source, dict) else None
+def registered_cache_path(report_path):
+  return report_path.with_name(report_path.name + ".codex-homes-v1.json")
+
+
+def load_registered_cache(report_path):
+  try:
+    document = json.loads(registered_cache_path(report_path).read_text(
+      encoding="utf-8"))
+  except (OSError, ValueError):
+    return {}
+  if (not isinstance(document, dict) or document.get("schema_version") != 1
+      or not isinstance(document.get("homes"), dict)):
+    return {}
+  return {label: service for label, service in document["homes"].items()
+          if isinstance(service, dict)}
+
+
+def cached_codex_home(homes, home):
+  service = homes.get(home.label)
   if isinstance(service, dict):
     registration = codex_home_registration(service)
     if (registration.get("label"), registration.get("role")) == (
@@ -89,30 +103,19 @@ def cached_codex_home(document, home):
   return None
 
 
-def reconcile_codex_homes(document, inventory):
+def reconcile_codex_homes(document, inventory, homes):
   """Project current registrations over cached observations."""
-  services = document["services"]
   if inventory is None:
-    if "codex_homes" in document:
-      services.pop("codex", None)
-      document.pop("codex_homes", None)
-      document.pop("codex_home_history", None)
     return document
 
-  saved = {home.label: cached_codex_home(document, home) for home in inventory}
+  services = document.setdefault("services", {})
   document["codex_homes"] = lanes = {}
   document["codex_accounts"] = {}
-  history = document.get("codex_home_history")
-  if isinstance(history, dict):
-    document["codex_home_history"] = {
-      home.label: history[home.label] for home in inventory
-      if home.label in history and saved[home.label] is not None
-    }
   if not inventory:
     services["codex"] = unavailable_codex_home(
       "codex_inventory_invalid", "Codex account inventory is invalid or unreadable")
   for home in inventory:
-    service = saved[home.label] or unavailable_codex_home(
+    service = cached_codex_home(homes, home) or unavailable_codex_home(
       "codex_home_unchecked", "This Codex home has no cached reading")
     service = {**service, "registration": home.registration()}
     if home.role == "legacy-desktop":

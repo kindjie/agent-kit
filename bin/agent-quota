@@ -36,7 +36,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_quota_accounts import (
   alternate_accounts, cached_codex_home, codex_home_registration, codex_inventory,
-  codex_lane_services, reconcile_codex_homes, unavailable_codex_home,
+  codex_lane_services, load_registered_cache, reconcile_codex_homes,
+  registered_cache_path, unavailable_codex_home,
 )
 
 
@@ -1110,17 +1111,15 @@ def codex_rpc(
   snapshot: bool = False,
   include_usage: bool = True,
   home: Path | None = None,
-  isolated: bool = False,
 ) -> dict[str, Any]:
   if shutil.which(codex_bin) is None and os.path.sep not in codex_bin:
     raise RuntimeError(f"'{codex_bin}' not found on PATH")
 
-  command, env, cwd = codex_probe_command(codex_bin, home, isolated)
+  env = None if home is None else {**os.environ, "CODEX_HOME": str(home)}
   try:
     proc = subprocess.Popen(
-      command,
+      [codex_bin, "app-server"],
       env=env,
-      cwd=cwd,
       stdin=subprocess.PIPE,
       stdout=subprocess.PIPE,
       stderr=subprocess.PIPE,
@@ -1692,11 +1691,10 @@ def get_codex(
   now: datetime | None = None,
   *,
   home: Path | None = None,
-  isolated: bool = False,
 ) -> dict[str, Any]:
   account = None
   try:
-    options = {"home": home, "isolated": isolated} if home is not None else {}
+    options = {"home": home} if home is not None else {}
     snapshot = codex_rpc(timeout=timeout, codex_bin=codex_bin, snapshot=True,
                          **options)
     checked = now or utc_now()
@@ -1716,14 +1714,13 @@ def get_codex(
     if "error" in usage:
       service["token_usage"] = {
         "status": "unavailable",
-        "error": "Codex token activity unavailable" if home else usage["error"],
+        "error": usage["error"],
       }
     else:
       service["token_usage"] = parse_token_usage(usage.get("result", {}), checked)
   except Exception as exc:
     service = unavailable_service(
-      "openai", "codex", "Codex", "codex_refresh_failed",
-      "Codex quota unavailable" if home else str(exc),
+      "openai", "codex", "Codex", "codex_refresh_failed", str(exc),
       now or utc_now(),
     )
   service["account"] = account
@@ -2150,17 +2147,15 @@ def build_document(
   codex_timeout: float,
   previous: dict[str, Any] | None,
   now: datetime | None = None,
+  *,
+  codex_reading: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   started = now or utc_now()
-  inventory = codex_inventory()
-  if inventory is None and previous and "codex_homes" in previous:
-    previous = reconcile_codex_homes(copy.deepcopy(previous), None)
   previous_services = (
     previous.get("services", {}) if isinstance(previous, dict) else {}
   )
   services: dict[str, Any] = {}
-  accounts = (account_cache(previous, "codex", "codex_accounts")
-              if inventory is None else {})
+  accounts = account_cache(previous, "codex", "codex_accounts")
   claude_accounts = account_cache(previous, "claude_code", "claude_accounts")
 
   if provider in {"all", "claude"}:
@@ -2178,8 +2173,9 @@ def build_document(
     if account.get("key") and claude.get("limits"):
       claude_accounts[account["key"]] = copy.deepcopy(claude)
 
-  if provider in {"all", "codex"} and inventory is None:
-    codex = get_codex(codex_timeout, codex_bin, now=now)
+  if provider in {"all", "codex"}:
+    codex = (get_codex(codex_timeout, codex_bin, now=now)
+             if codex_reading is None else copy.deepcopy(codex_reading))
     codex = merge_codex_snapshot(codex, accounts, started, now or utc_now())
     account = codex.get("account") or {}
     services["codex"] = codex
@@ -2202,7 +2198,7 @@ def build_document(
     if isinstance(service, dict):
       services[service_id] = reevaluate_service(service, generated)
 
-  document = {
+  return {
     "schema_version": SCHEMA_VERSION,
     "generated_at": iso_utc(generated),
     "services": services,
@@ -2213,16 +2209,6 @@ def build_document(
     )[:8]),
     "codex_accounts": bounded_codex_archive(accounts),
   }
-  if inventory is not None and (
-      "codex" in services or provider in {"all", "codex"}):
-    if previous and "codex_homes" in previous:
-      document["codex_homes"] = previous["codex_homes"]
-    reconcile_codex_homes(document, inventory)
-    collect_registered_codex(
-      document, inventory, previous, codex_timeout, codex_bin, now,
-      refresh=provider in {"all", "codex"})
-    document["generated_at"] = iso_utc(now or utc_now())
-  return document
 
 
 def reevaluate_document(
@@ -2244,12 +2230,6 @@ def reevaluate_document(
     for key, service in list(cache.items()):
       if isinstance(service, dict):
         cache[key] = reevaluate_service(service, generated)
-  inventory = codex_inventory()
-  if inventory is not None or "codex_homes" in result:
-    result.setdefault("services", {})
-    reconcile_codex_homes(result, inventory)
-    for key, service in result.get("codex_homes", {}).items():
-      result["codex_homes"][key] = reevaluate_service(service, generated)
   return result
 
 
@@ -2314,7 +2294,6 @@ def select_services(
       selected[cache_name] = {}
   if "codex" not in allowed:
     selected.pop("codex_homes", None)
-    selected.pop("codex_home_history", None)
   return selected
 
 
@@ -2620,37 +2599,20 @@ def main(argv: list[str] | None = None) -> int:
     if previous is None:
       parser.error("no compatible agent-quota cache is available")
     document = select_services(
-      reevaluate_document(previous),
+      cached_quota_report(cache_path, previous),
       args.provider,
     )
   elif args.no_cache:
-    document = build_document(
-      args.provider,
-      Path(args.claude_file).expanduser(),
-      args.claude_bin,
-      args.claude_timeout,
-      args.codex_bin,
-      args.timeout,
-      None,
-    )
+    document = refresh_quota_report(args)
   else:
     with cache_lock(cache_path) as acquired:
       if not acquired:
         if previous is None:
           parser.error("quota refresh is already running and no cache exists")
-        document = reevaluate_document(previous)
+        document = cached_quota_report(cache_path, previous)
       else:
         previous = load_cache(cache_path)
-        document = build_document(
-          args.provider,
-          Path(args.claude_file).expanduser(),
-          args.claude_bin,
-          args.claude_timeout,
-          args.codex_bin,
-          args.timeout,
-          previous,
-        )
-        write_cache(cache_path, document)
+        document = refresh_quota_report(args, cache_path, previous)
 
   if args.provider == "antigravity":
     document = select_services(document, args.provider)

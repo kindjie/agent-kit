@@ -262,32 +262,32 @@ The desktop stays under `services.codex`. Lane observations are under
 `codex_homes.<label>`, with the same service fields. Each registered
 service has a `registration` object containing its `label`, `role` and
 `run`. Quota, pace, recent burn and credits are calculated independently
-for each home. `run: false` marks a home as `[OFF]` in brief output and
-`off` in tmux. It remains eligible for a quota read when signed in.
+for each home. `run: false` marks a home as `[OFF]` in the brief quota and
+credit tables and `off` in tmux. It remains eligible for a read when signed in.
 Tmux keeps all registered labels inside one Codex segment, abbreviating
 their common prefix at narrow widths when each label remains distinct.
+`--hide-cg-above-99` also hides fresh registered Codex readings above
+99% after tmux selects the window to display.
 The Codex switch hint and archived-account timeline entries are replaced
 by labelled reset and burn events for the registered homes. Registered
 Codex timeline events omit transcript-based consumer shares.
 
-A lane observation takes a nonblocking shared lock on the home's existing
-`.agent-kit.lock` just long enough to snapshot its private `auth.json`.
-Headless work can hold the same shared lock. An exclusive lock held for
-sign-in or interactive use makes the home temporarily unavailable. The
-app-server runs with isolated state in a private temporary directory
-under the quota cache, using the snapshot's access credential without
-the refresh token. Its scratch files are removed on completion. A changed
-credential file or exclusive lock on recheck discards the reading.
-An expired or rejected access credential leaves the home unavailable
-until its source login has usable credentials again. The last reading
-remains visible as stale when available.
+A lane observation uses the ordinary app-server with `CODEX_HOME` set to
+the lane's home. The reader holds a nonblocking shared lock on the existing
+`.agent-kit.lock` through the bounded RPC. Headless work can share the
+lock. An exclusive lock held for sign-in or interactive use skips the
+probe. The running app-server handles its own state and credentials in
+that home. Quota collection itself keeps only observations.
 
-The schema-v3 cache stores each registered home's current result in the
-same fields as the JSON report. `codex_home_history` holds up to eight
-identity snapshots per label for that home's quota and credit histories.
-The pre-inventory cache can seed desktop history after a live quota-ID and
-plan match. A cache-only read before that match lists unchecked homes
-without assigning the old reading to a label. `--cached` applies current
+The schema-v3 report cache retains the single-home format. The companion
+`report-v3.json.codex-homes-v1.json` stores registered observations and
+their per-home histories. With `--cache-file`, the companion uses the
+selected report filename plus `.codex-homes-v1.json`. An older reader or
+writer can use the original report independently. Within each registered
+home a changed provider identity starts a new history. The single-home
+cache can seed the desktop history after a live login, quota ID, and plan
+match. A cache-only read before that match lists the homes as unchecked.
+`--cached` applies current
 inventory membership and `run` flags without contacting any provider.
 A failed read can display the same home's last-known readings with their
 original timestamps. It contributes neither usable quota nor a current

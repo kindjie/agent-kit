@@ -26,9 +26,13 @@ def quota_service_name(service, default):
 
 
 def quota_credit_name(credit, service):
-  name = credit["bucket"]["name"]
+  name = credit["bucket"]["name"] if credit else service.get("display_name", "Codex")
   registration = codex_home_registration(service)
-  return f"{name} {registration['label']}" if registration else name
+  if registration:
+    name += " " + registration["label"]
+    if registration.get("run") is False:
+      name += " [OFF]"
+  return name
 
 
 def service_label(limit: dict[str, Any], service_name: str) -> str:
@@ -195,7 +199,7 @@ def brief_credits(service: dict[str, Any]) -> list[str]:
   credits = service.get("credits", [])
   if not credits:
     return [
-      f"{service.get('display_name', 'Codex')} credits: UNKNOWN (not reported)."
+      f"{quota_credit_name(None, service)} credits: UNKNOWN (not reported)."
     ]
   lines = []
   for credit in credits:
@@ -538,7 +542,7 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
       ])
     if service_id == "codex":
       if not service.get("credits"):
-        credit_rows.append([name, "UNKNOWN", "—", "—"])
+        credit_rows.append([quota_credit_name(None, service), "UNKNOWN", "—", "—"])
       usage = service.get("token_usage") or {}
       tokens.append(brief_tokens(usage, name).replace(" [FRESH]", ""))
       if usage.get("error"):
@@ -1242,19 +1246,16 @@ def keys_unbuffered():
 def live_document(args: argparse.Namespace, cache_path: Path,
                   now: float) -> dict[str, Any]:
   """The quota document for one live frame, refreshed only when stale."""
-  def build(previous):
-    return build_document(
-      args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
-      args.claude_timeout, args.codex_bin, args.timeout, previous)
-
   def selected(document):
     return visible_antigravity(select_services(document, args.provider),
                                args.provider)
 
   if args.no_cache:
-    return selected(build(None))
+    return selected(refresh_quota_report(args))
+  inventory = codex_inventory() if args.provider in {"all", "codex"} else None
+  reading_path = registered_cache_path(cache_path) if inventory else cache_path
   try:
-    age = now - cache_path.stat().st_mtime
+    age = now - reading_path.stat().st_mtime
   except OSError:
     age = float("inf")
   previous = load_cache(cache_path)
@@ -1269,12 +1270,10 @@ def live_document(args: argparse.Namespace, cache_path: Path,
       previous is None or age > LIVE_QUOTA_REFRESH or source_changed):
     with cache_lock(cache_path) as acquired:
       if acquired:
-        document = build(load_cache(cache_path))
-        write_cache(cache_path, document)
-        return selected(document)
+        return selected(refresh_quota_report(args, cache_path, load_cache(cache_path)))
   if previous is None:
     return {"generated_at": iso_utc(), "services": {}}
-  return selected(reevaluate_document(previous))
+  return selected(cached_quota_report(cache_path, previous))
 
 
 def notify(message: str, title: str = "agent-quota") -> None:
