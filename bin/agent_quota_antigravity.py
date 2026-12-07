@@ -1,12 +1,16 @@
 """Antigravity observations. Included by agent-quota, like its views."""
 
+import selectors
+from collections.abc import Callable
+
 AGY_FRESH_SECONDS = 300
 AGY_MAX_INPUT = 128 * 1024
-AGY_USAGE_RETRY = timedelta(hours=1)
-AGY_RECENT_FAILURES = 16
+AGY_PROBE_RETRY = timedelta(hours=1)
+AGY_PROBE_CACHE_ENTRIES = 16
 AGY_RECENT_SNAPSHOTS = 32
 AGY_GROUPS = {"gemini": "Gemini", "3p": "Claude/GPT"}
 AGY_WINDOWS = {"weekly": 7 * 86400, "5h": 5 * 3600}
+AGY_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def agy_executable() -> str:
@@ -47,16 +51,33 @@ def antigravity_enabled(previous_services: dict[str, Any]) -> bool:
 
 
 def agy_run(executable: str, arguments: list[str], timeout: int) -> str:
-  result = subprocess.run(
-    [executable, *arguments], stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    text=True, encoding="utf-8", timeout=timeout, check=False,
-    cwd=tempfile.gettempdir(),
+  argv = [executable, *arguments]
+  deadline = time.monotonic() + timeout
+  output = bytearray()
+  with subprocess.Popen(
+    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL, cwd=tempfile.gettempdir(),
     env=dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true"),
-  )
-  if result.returncode != 0 or len(result.stdout) > AGY_MAX_INPUT:
-    raise ValueError("Antigravity CLI failed")
-  return result.stdout
+  ) as process:
+    try:
+      with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+          remaining = deadline - time.monotonic()
+          if remaining <= 0 or not selector.select(remaining):
+            raise subprocess.TimeoutExpired(argv, timeout)
+          chunk = os.read(process.stdout.fileno(), AGY_MAX_INPUT + 1 - len(output))
+          if not chunk:
+            break
+          output.extend(chunk)
+          if len(output) > AGY_MAX_INPUT:
+            raise ValueError("Antigravity CLI output exceeded the limit")
+      if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+        raise ValueError("Antigravity CLI failed")
+    finally:
+      if process.returncode is None:
+        process.kill()
+  return output.decode("utf-8")
 
 
 @contextmanager
@@ -97,7 +118,9 @@ def agy_command(executable: str, command: str) -> dict[str, Any]:
   return response["data"]
 
 
-def agy_buckets(records: list[tuple[Any, Any]]) -> tuple[list[dict], bool]:
+def agy_buckets(
+  records: list[tuple[Any, Any]], *, require_window: bool = False,
+) -> tuple[list[dict], bool]:
   """Keep only the measured fields for the recognized model group windows."""
   buckets = {}
   seen = set()
@@ -115,19 +138,22 @@ def agy_buckets(records: list[tuple[Any, Any]]) -> tuple[list[dict], bool]:
       partial = True
       continue
     seen.add(native_id)
+    if record.get("window", None if require_window else window) != window:
+      partial = True
+      continue
     if record.get("disabled") is True:
       continue
     fraction = record.get("remaining_fraction")
-    if (type(fraction) not in (int, float) or not 0 <= fraction <= 1
-        or record.get("window", window) != window):
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
       partial = True
       continue
     raw_reset = record.get("reset_time")
     reset = parse_timestamp(raw_reset)
     if raw_reset is not None and reset is None:
       partial = True
-    if reset == datetime.fromtimestamp(0, timezone.utc):
-      reset = None
+    if reset == AGY_EPOCH and fraction != 1:
+      partial = True
+      continue
     buckets[native_id] = {
       "group": group, "window": window,
       "remaining_fraction": float(fraction) + 0.0,
@@ -150,8 +176,13 @@ def agy_usage(data: dict[str, Any]) -> tuple[list[dict], bool]:
     for item in buckets:
       records.append((item.get("id"), item) if isinstance(item, dict)
                      else (None, None))
-  result, invalid = agy_buckets(records)
+  result, invalid = agy_buckets(records, require_window=True)
   return result, partial or invalid
+
+
+def agy_usage_result(data: dict[str, Any]) -> list[dict] | None:
+  buckets, partial = agy_usage(data)
+  return buckets if buckets and not partial else None
 
 
 def agy_service(buckets: list[dict], partial: bool, source: str,
@@ -173,6 +204,16 @@ def agy_service(buckets: list[dict], partial: bool, source: str,
       "antigravity_invalid_window", "Some Antigravity quota windows were ignored"))
   for item in buckets:
     group, window = item["group"], item["window"]
+    reset = parse_timestamp(item["reset_time"])
+    not_started = reset == AGY_EPOCH
+    observation = make_observation(
+      (1 - item["remaining_fraction"]) * 100,
+      observed, None if not_started else reset, AGY_FRESH_SECONDS,
+      source, "documented" if source == "agy.statusLine" else "undocumented",
+      now,
+    )
+    if not_started:
+      observation["window_not_started"] = True
     service["limits"].append({
       "limit_id": f"antigravity:{group}:{window}",
       "bucket": {
@@ -180,12 +221,7 @@ def agy_service(buckets: list[dict], partial: bool, source: str,
       },
       "window": {"label": window, "duration_seconds": AGY_WINDOWS[window]},
       "non_additive": True, "availability": None,
-      "last_observation": make_observation(
-        (1 - item["remaining_fraction"]) * 100,
-        observed, parse_timestamp(item["reset_time"]), AGY_FRESH_SECONDS,
-        source, "documented" if source == "agy.statusLine" else "undocumented",
-        now,
-      ),
+      "last_observation": observation,
     })
   return service
 
@@ -362,47 +398,68 @@ def get_headless_agy(executable, started, now, unavailable) -> dict[str, Any]:
 
 def collect_headless_agy(executable: str, started: datetime, now: datetime | None,
                          unavailable) -> dict[str, Any]:
-  path = default_cache_path().with_name("antigravity-usage-failures-v1.json")
+  path = default_cache_path().with_name("antigravity-probe-deadlines-v1.json")
   binary = os.stat(executable)
   identity = ":".join(map(str, (binary.st_dev, binary.st_ino, binary.st_size,
                                binary.st_mtime_ns)))
-  # An unrecognized slash command can reach a model. Share the failed probe
-  # across refreshes and hold the lock until its result has been recorded.
   try:
     with cache_lock(path) as acquired:
       if not acquired:
         return unavailable("antigravity_usage_busy",
                            "Antigravity quota query is already running")
-      failures = read_agy_cache(path) or {}
-      failed_at = parse_timestamp(failures.pop(identity, None))
-      if failed_at is not None:
-        age = (now or utc_now()) - failed_at
-        if timedelta(0) <= age < AGY_USAGE_RETRY:
-          return unavailable(
-            "antigravity_usage_failed",
-            "Antigravity quota query skipped after a failed probe",
-          )
+      buckets, problem = agy_probe(
+        path, identity, executable, "usage", agy_usage_result, now,
+      )
+      if problem is not None:
+        return unavailable(problem["code"], problem["message"])
+      observed = now or utc_now()
+      service = agy_service(buckets, False, "agy.print.usage", observed, started)
+      service["credits"] = []
       try:
-        buckets, partial = agy_usage(agy_command(executable, "usage"))
-        if not buckets or partial:
-          raise ValueError("Unexpected Antigravity quota windows")
-      except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-        failures[identity] = iso_utc(now or utc_now())
-        write_cache(path, dict(list(failures.items())[-AGY_RECENT_FAILURES:]))
-        return unavailable("antigravity_usage_failed",
-                           "Antigravity quota query failed")
+        credit, _ = agy_probe(
+          path, identity, executable, "credits",
+          lambda data: agy_credit(data, now or utc_now()), now,
+        )
+        if credit is not None:
+          service["credits"].append(credit)
+      except OSError:
+        pass  # A credit probe cache failure leaves the quota usable.
+      return service
   except OSError:
     return unavailable("antigravity_usage_cache_failed",
                        "Unable to use the Antigravity quota probe cache")
 
-  observed = now or utc_now()
-  service = agy_service(buckets, False, "agy.print.usage", observed, started)
-  service["credits"] = []
+
+def agy_probe(
+  path: Path, identity: str, executable: str, command: str,
+  validate: Callable[[dict[str, Any]], Any], now: datetime | None,
+) -> tuple[Any, dict[str, str] | None]:
+  checked = now or utc_now()
+  key = f"{command}:{identity}"
+  deadlines = read_agy_cache(path) or {}
+  retry_at = parse_timestamp(deadlines.pop(key, None))
+  next_retry = checked + AGY_PROBE_RETRY
+  if retry_at is not None and checked < retry_at <= next_retry:
+    return None, warning(
+      f"antigravity_{command}_failed",
+      f"Antigravity /{command} skipped after a previous probe",
+    )
+
+  # Print mode can send unknown commands to a model. Persist the cooldown
+  # before launch so a crash or failed cache replacement leaves it in force.
+  pending = dict(deadlines)
+  pending[key] = iso_utc(next_retry)
+  write_cache(path, dict(list(pending.items())[-AGY_PROBE_CACHE_ENTRIES:]))
   try:
-    data = agy_command(executable, "credits")
-    credit = agy_credit(data, now or utc_now())
-    if credit is not None:
-      service["credits"].append(credit)
+    result = validate(agy_command(executable, command))
   except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-    pass
-  return service
+    result = None
+  if result is None:
+    return None, warning(f"antigravity_{command}_failed",
+                         f"Antigravity /{command} query failed")
+
+  try:
+    write_cache(path, deadlines)
+  except OSError:
+    pass  # Keep the valid result and let the recorded deadline expire.
+  return result, None

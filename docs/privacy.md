@@ -36,9 +36,9 @@ credentials. Quota caches store observations and account identity fields.
 Antigravity quota is optional. Headless collection asks the signed-in
 `agy` CLI for quota and, after a valid quota result, credits. Print mode
 can send an unrecognized slash command to a model. The collector accepts
-only local results with zero model turns and zero tokens. A private
-cache stores executable file identities and failed quota probe times
-for retry suppression.
+only local results with zero model turns and zero tokens. Before either
+command runs, a private cache stores a retry deadline keyed by the command
+and the executable file identity.
 The optional status-line hook stores a private snapshot of the signed-in
 session's email, plan if present, quota windows and observation time.
 It discards unrelated fields such as transcript paths and conversation titles.

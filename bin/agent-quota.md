@@ -168,7 +168,9 @@ marked stale. An ended observation is historical evidence only: current
 remaining usage is unknown. When the reset is unknown, consumers must not
 claim that the observation describes the current period. Cache consumers
 recompute both states from the timestamps rather than trusting stored derived
-labels indefinitely.
+labels indefinitely. A provider can identify a full allowance with no
+scheduled reset using `window_not_started`. These allowances can show 100%
+remaining without a reset or pace estimate.
 
 Availability is separate from utilization. A blocked event must not fabricate
 `100% used` or overwrite a measured percentage.
@@ -863,18 +865,19 @@ hide cached Antigravity readings.
 The headless collector calls the installed CLI's
 [`/usage`](https://antigravity.google/docs/cli/commands/usage) directly.
 It requires a successful local command result with zero model turns,
-zero tokens, and valid quota buckets. After that succeeds, it tries
-[`/credits`](https://antigravity.google/docs/cli/commands/credits) and
+zero tokens, and valid quota buckets with explicit window labels. It then
+tries [`/credits`](https://antigravity.google/docs/cli/commands/credits) and
 requires its own successful local result and a valid credit balance.
 The result shapes come from observed CLI output.
 
 [Print mode](https://antigravity.google/docs/cli/headless/) can send an
-unrecognized slash command to a model. After a failed `/usage` probe,
-the collector skips that executable for one hour. The private probe cache
-tracks recent failures by executable file identity, so an updated binary
-can be tried immediately. The collector uses a temporary hard link to hold
-the executable stable during the query and skips collection if it cannot
-create the link. Its subprocesses disable
+unrecognized slash command to a model. The collector writes a one-hour
+retry deadline before launching either command and clears it after
+validation succeeds. Each command has its own deadline by executable
+file identity, so an updated binary can be tried immediately. The
+collector dispatches only after it can save the deadline. It holds the
+executable stable with a temporary hard link and reads at most 128 KiB of
+stdout plus one byte to detect overflow. Its subprocesses disable
 [self-updates](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures).
 
 Gemini and Claude/GPT each have separate weekly and five-hour windows.
@@ -885,7 +888,9 @@ five-hour window takes over when it is the immediate constraint or the
 only available window for that group. The CLI report shows both windows.
 Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
-The Unix-epoch reset sentinel indicates that the reset time is unknown.
+The Unix-epoch reset sentinel with exactly 100% left identifies an
+allowance that has yet to start. The report shows 100% remaining with
+no reset or pace estimate. An epoch reset with a lower fraction is invalid.
 AI credits are shown separately from quota. Headless results supply no
 account identity, so both quota and credits show as unverified and carry
 no historical burn projections. A failed refresh cannot reuse an earlier

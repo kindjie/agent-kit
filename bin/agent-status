@@ -117,7 +117,10 @@ def observation_state(
     freshness = "stale"
 
   if reset is None:
-    relation = "unknown"
+    relation = (
+      "not_started" if observation.get("window_not_started") is True
+      else "unknown"
+    )
   elif now < reset:
     relation = "current"
   else:
@@ -144,8 +147,11 @@ def reset_text(
   now: datetime,
   local_tz: tzinfo | None,
 ) -> str:
-  local_reset = reset.astimezone(local_tz) if local_tz else reset.astimezone()
-  local_now = now.astimezone(local_tz) if local_tz else now.astimezone()
+  try:
+    local_reset = reset.astimezone(local_tz)
+  except (OverflowError, ValueError):
+    return reset.strftime("%b%d %H:%M UTC")
+  local_now = now.astimezone(local_tz)
   if local_reset.date() == local_now.date():
     return local_reset.strftime("%H:%M")
   if local_reset - local_now < timedelta(days=7):
@@ -372,7 +378,7 @@ def format_tmux_observation(
   if remaining is None:
     return tmux_style(rendered, "fg=yellow,nodim")
   freshness, relation = observation_state(observation, now)
-  if relation != "current" or observation.get("last_known"):
+  if relation not in ("current", "not_started") or observation.get("last_known"):
     return tmux_style(rendered, "fg=yellow,nodim")
 
   if freshness != "fresh" and rendered.startswith("~"):
