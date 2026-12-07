@@ -26,6 +26,13 @@ flowchart LR
 Quota refreshes contact provider services. The model provider can differ from
 the thread's original provider; the dashboard disables summaries by default.
 
+With a Codex homes inventory, the quota reader uses only the account labels,
+roles and launch flags. Tmux shows those labels. Brief and JSON reports use
+the CLI's account identity as before. A live lane check runs the app-server
+in the registered home under a shared lock. The app-server handles its
+credentials. Quota caches store observations and account identity fields.
+[Registered Codex homes](../bin/agent-quota.md#registered-codex-homes)
+
 Antigravity quota is optional. Headless collection asks the signed-in
 `agy` CLI for quota and credits without submitting a model prompt.
 The optional status-line hook stores a private snapshot of the signed-in

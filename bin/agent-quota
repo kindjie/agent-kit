@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import importlib.util
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -34,7 +34,11 @@ from types import SimpleNamespace
 
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_quota_accounts import alternate_accounts
+from agent_quota_accounts import (
+  alternate_accounts, cached_codex_home, codex_home_registration, codex_inventory,
+  codex_lane_services, load_registered_cache, reconcile_codex_homes,
+  registered_cache_path, unavailable_codex_home,
+)
 
 
 SCHEMA_VERSION = 3
@@ -216,7 +220,8 @@ def observation_freshness(
 
   if observed is None or observed > now:
     observation["freshness"] = "unknown"
-  elif fresh_until is not None and now < fresh_until:
+  elif (not observation.get("last_known") and fresh_until is not None
+        and now < fresh_until):
     observation["freshness"] = "fresh"
   else:
     observation["freshness"] = "stale"
@@ -265,6 +270,8 @@ def limit_pace(limit: dict[str, Any], now: datetime) -> dict[str, Any]:
   reset_in = max(0, int((reset - now).total_seconds()))
   pace["reset_in_seconds"] = reset_in
   pace["reset_soon"] = reset_in <= RESET_SOON_SECONDS
+  if observation.get("last_known"):
+    return pace
 
   duration = window.get("duration_seconds")
   if (
@@ -379,7 +386,8 @@ def limit_burn(limit: dict[str, Any], now: datetime) -> dict[str, Any]:
   history = limit.get("history")
   if not isinstance(observation, dict) or not isinstance(history, list):
     return burn
-  if observation.get("period_relation") != "current":
+  if (observation.get("period_relation") != "current"
+      or observation.get("last_known")):
     return burn
   reset = parse_timestamp(observation.get("reset_at"))
   if reset is None:
@@ -1102,13 +1110,16 @@ def codex_rpc(
   *,
   snapshot: bool = False,
   include_usage: bool = True,
+  home: Path | None = None,
 ) -> dict[str, Any]:
   if shutil.which(codex_bin) is None and os.path.sep not in codex_bin:
     raise RuntimeError(f"'{codex_bin}' not found on PATH")
 
+  env = None if home is None else {**os.environ, "CODEX_HOME": str(home)}
   try:
     proc = subprocess.Popen(
       [codex_bin, "app-server"],
+      env=env,
       stdin=subprocess.PIPE,
       stdout=subprocess.PIPE,
       stderr=subprocess.PIPE,
@@ -1316,9 +1327,8 @@ def credit_pace(credit: dict[str, Any], now: datetime) -> dict[str, Any]:
     "rate_credits_per_hour": None, "span_seconds": None,
     "exhausts_at": None, "seconds_until_empty": None,
   }
-  if credit.get("unlimited") is True or credit_balance(
-    credit.get("balance")
-  ) is None:
+  if (credit.get("last_known") or credit.get("unlimited") is True
+      or credit_balance(credit.get("balance")) is None):
     return pace
   cutoff = now - timedelta(seconds=BURN_RECENT_SECONDS)
   points = []
@@ -1659,11 +1669,17 @@ def codex_snapshot_account(snapshot: dict[str, Any],
 def account_line(service: dict[str, Any]) -> str:
   account = service.get("account")
   name = service.get("display_name", "Codex")
+  heading = f"{name} account"
+  registration = codex_home_registration(service)
+  if registration:
+    heading += " " + registration["label"]
+    if not registration.get("run"):
+      heading += " [OFF]"
   if not isinstance(account, dict):
-    return f"{name} account: UNKNOWN (identity not verified)."
+    return f"{heading}: UNKNOWN (identity not verified)."
   ident = account["key"][:8] if account.get("key") else "workspace unknown"
   return (
-    f"{name} account (last checked): {account['label']} "
+    f"{heading} (last checked): {account['label']} "
     f"[{ident}] ({account['plan']}); "
     f"{account['observed_at']}."
   )
@@ -1673,10 +1689,16 @@ def get_codex(
   timeout: float,
   codex_bin: str,
   now: datetime | None = None,
+  *,
+  home: Path | None = None,
+  snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   account = None
   try:
-    snapshot = codex_rpc(timeout=timeout, codex_bin=codex_bin, snapshot=True)
+    if snapshot is None:
+      options = {"home": home} if home is not None else {}
+      snapshot = codex_rpc(timeout=timeout, codex_bin=codex_bin, snapshot=True,
+                           **options)
     checked = now or utc_now()
     account = codex_snapshot_account(snapshot, checked)
     limits = snapshot.get("limits", {})
@@ -1693,7 +1715,8 @@ def get_codex(
     usage = snapshot.get("usage", {})
     if "error" in usage:
       service["token_usage"] = {
-        "status": "unavailable", "error": usage["error"],
+        "status": "unavailable",
+        "error": usage["error"],
       }
     else:
       service["token_usage"] = parse_token_usage(usage.get("result", {}), checked)
@@ -1908,6 +1931,8 @@ def cache_lock(path: Path) -> Iterator[bool]:
 # them in this module's namespace, as if written inline.
 _AGY = Path(__file__).resolve().with_name("agent_quota_antigravity.py")
 exec(compile(_AGY.read_text(), str(_AGY), "exec"), globals())
+_CODEX_HOMES = Path(__file__).resolve().with_name("agent_quota_codex_homes.py")
+exec(compile(_CODEX_HOMES.read_text(), str(_CODEX_HOMES), "exec"), globals())
 _VIEWS = Path(__file__).resolve().with_name("agent_quota_views.py")
 exec(compile(_VIEWS.read_text(), str(_VIEWS), "exec"), globals())
 
@@ -2124,6 +2149,8 @@ def build_document(
   codex_timeout: float,
   previous: dict[str, Any] | None,
   now: datetime | None = None,
+  *,
+  codex_reading: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   started = now or utc_now()
   previous_services = (
@@ -2149,40 +2176,10 @@ def build_document(
       claude_accounts[account["key"]] = copy.deepcopy(claude)
 
   if provider in {"all", "codex"}:
-    codex = get_codex(codex_timeout, codex_bin, now=now)
+    codex = (get_codex(codex_timeout, codex_bin, now=now)
+             if codex_reading is None else copy.deepcopy(codex_reading))
+    codex = merge_codex_snapshot(codex, accounts, started, now or utc_now())
     account = codex.get("account") or {}
-    # Once retained evidence identifies this login by a quota-bound ID,
-    # downgrading to an email key must not resurrect its legacy history.
-    if account.get("key") and account.get("source") == "codex.account/read":
-      label = account["label"].strip().casefold()
-      provider_known = any(
-        isinstance(saved.get("account"), dict)
-        and saved["account"].get("key") == key
-        and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
-        and saved["account"].get("source") == "codex.account/rateLimits/read"
-        and str(saved["account"].get("label", "")).strip().casefold() == label
-        for key, saved in accounts.items())
-      if provider_known:
-        account["key"] = None
-        if codex.get("limits"):
-          codex["data_status"] = "partial"
-        codex["warnings"].append(warning(
-          "codex_identity_downgrade",
-          "Quota-bound identity was observed for this login; current "
-          "identity is incomplete, so history reuse is disabled.",
-        ))
-    prior = accounts.get(account.get("key"))
-    if prior and (prior.get("account") or {}).get("plan") != account.get("plan"):
-      prior = None
-    codex = merge_history(codex, prior, started)
-    codex = merge_credit_history(
-      codex, prior, now or utc_now(),
-    )
-    codex = retain_last_good(
-      codex,
-      prior,
-      now=now or utc_now(),
-    )
     services["codex"] = codex
     if account.get("key") and codex.get("limits"):
       accounts[account["key"]] = copy.deepcopy(codex)
@@ -2212,11 +2209,7 @@ def build_document(
       key=lambda item: item[1]["account"].get("observed_at", ""),
       reverse=True,
     )[:8]),
-    "codex_accounts": dict(sorted(
-      accounts.items(),
-      key=lambda item: item[1]["account"].get("observed_at", ""),
-      reverse=True,
-    )[:8]),
+    "codex_accounts": bounded_codex_archive(accounts),
   }
 
 
@@ -2270,10 +2263,14 @@ def exit_status(
   requested = [
     item for item in requested_values if isinstance(item, dict)
   ]
-  if not any(has_usable_current_value(item) for item in requested):
+  missing = len(requested) != len(requested_ids)
+  if "codex" in requested_ids:
+    requested.extend(codex_lane_services(document))
+  if not any(not item.get("last_known") and has_usable_current_value(item)
+             for item in requested):
     return 1
   if strict:
-    if len(requested) != len(requested_ids):
+    if missing:
       return 1
     if any(item.get("data_status") != "complete" for item in requested):
       return 1
@@ -2297,6 +2294,8 @@ def select_services(
   for service_id, cache_name in ACCOUNT_ARCHIVES.items():
     if service_id not in allowed and cache_name in selected:
       selected[cache_name] = {}
+  if "codex" not in allowed:
+    selected.pop("codex_homes", None)
   return selected
 
 
@@ -2367,7 +2366,7 @@ def validate_flags(parser: argparse.ArgumentParser, args: argparse.Namespace,
   if args.live:
     if not (args.timeline or args.agents):
       parser.error("--live requires --timeline or --agents")
-    for dest in ("compact", "brief", "models"):
+    for dest in ("compact", "brief", "json", "models"):
       if dest in given:
         parser.error(f"--live cannot be used with {given[dest]}")
   for dest in ("interval", "notify"):
@@ -2402,6 +2401,7 @@ def main(argv: list[str] | None = None) -> int:
     action="store_true",
     help="one-line canonical JSON",
   )
+  output.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
   parser.add_argument(
     "--color",
@@ -2557,7 +2557,7 @@ def main(argv: list[str] | None = None) -> int:
     record_antigravity_statusline(sys.stdin.buffer)
     return 0
   text_view = (args.brief or args.verbose or args.agents and not args.compact
-               or args.timeline and not args.compact
+               or args.timeline and not (args.compact or args.json)
                or args.models and args.brief)
   if args.color is not None and not text_view:
     parser.error("--color needs a text view (--brief, --verbose, --timeline, "
@@ -2573,6 +2573,8 @@ def main(argv: list[str] | None = None) -> int:
     return agents_module().main(
       args, SimpleNamespace(**globals()), Path(__file__).resolve(),
     )
+  if args.json and (args.verbose or args.agents):
+    parser.error("--json requires a quota or model report")
 
   if args.models:
     lineup = build_models_document(
@@ -2599,37 +2601,20 @@ def main(argv: list[str] | None = None) -> int:
     if previous is None:
       parser.error("no compatible agent-quota cache is available")
     document = select_services(
-      reevaluate_document(previous),
+      cached_quota_report(cache_path, previous),
       args.provider,
     )
   elif args.no_cache:
-    document = build_document(
-      args.provider,
-      Path(args.claude_file).expanduser(),
-      args.claude_bin,
-      args.claude_timeout,
-      args.codex_bin,
-      args.timeout,
-      None,
-    )
+    document = refresh_quota_report(args)
   else:
     with cache_lock(cache_path) as acquired:
       if not acquired:
         if previous is None:
           parser.error("quota refresh is already running and no cache exists")
-        document = reevaluate_document(previous)
+        document = cached_quota_report(cache_path, previous)
       else:
         previous = load_cache(cache_path)
-        document = build_document(
-          args.provider,
-          Path(args.claude_file).expanduser(),
-          args.claude_bin,
-          args.claude_timeout,
-          args.codex_bin,
-          args.timeout,
-          previous,
-        )
-        write_cache(cache_path, document)
+        document = refresh_quota_report(args, cache_path, previous)
 
   if args.provider == "antigravity":
     document = select_services(document, args.provider)
@@ -2647,9 +2632,10 @@ def main(argv: list[str] | None = None) -> int:
   status = exit_status(document, args.provider, args.strict)
   if args.verbose:
     print(render_verbose(document, args.color_on))
-  elif args.timeline and args.compact:
-    print(json.dumps(timeline_document(document), separators=(",", ":"),
-                     ensure_ascii=False))
+  elif args.timeline and (args.compact or args.json):
+    formatting = {"separators": (",", ":")} if args.compact else {"indent": 2}
+    print(json.dumps(timeline_document(document), ensure_ascii=False,
+                     **formatting))
   elif args.timeline:
     print(render_timeline(
       document, color=args.color_on,

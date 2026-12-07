@@ -17,7 +17,11 @@ from typing import Any
 
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_quota_accounts import alternate_accounts
+from agent_quota_accounts import (
+  alternate_accounts, codex_home_registration, codex_inventory,
+  codex_lane_services, load_registered_cache, reconcile_codex_homes,
+  registered_cache_path,
+)
 
 
 SCHEMA_VERSION = 3
@@ -167,7 +171,7 @@ def format_observation(
   freshness, relation = observation_state(observation, now)
   if relation == "ended":
     return f"?was{percent}" if compact else f"? (was {percent})"
-  if relation == "unknown":
+  if relation == "unknown" or observation.get("last_known"):
     return f"?last{percent}" if compact else f"? (last {percent})"
 
   marker = "" if freshness == "fresh" else "~"
@@ -368,7 +372,7 @@ def format_tmux_observation(
   if remaining is None:
     return tmux_style(rendered, "fg=yellow,nodim")
   freshness, relation = observation_state(observation, now)
-  if relation != "current":
+  if relation != "current" or observation.get("last_known"):
     return tmux_style(rendered, "fg=yellow,nodim")
 
   if freshness != "fresh" and rendered.startswith("~"):
@@ -479,34 +483,39 @@ def tmux_service_group(
   now: datetime,
   wide: bool,
   hide_cg_above_99: bool = False,
+  home_service: dict[str, Any] | None = None,
+  home_label: str = "",
 ) -> str:
   antigravity = service_id == "antigravity"
-  spaced = wide and not antigravity
-  items = weekly_limits(report, service_id)
+  spaced = wide and not antigravity and not home_label
+  limits = (service_limits(report, service_id) if home_service is None
+            else limits_of(home_service))
+  items = [item for item in limits if item["window"].get("label") == "weekly"]
   sessions = {
     item["bucket"].get("id"): item
-    for item in service_limits(report, service_id)
+    for item in limits
     if item["window"].get("label") == "5h"
   }
-  if antigravity:
+  if antigravity or home_label:
     weekly_ids = {item["bucket"].get("id") for item in items}
     items.extend(item for bucket_id, item in sessions.items()
                  if bucket_id not in weekly_ids)
   if not items:
     # A service whose refresh failed has no limits to show; mark it unknown
     # rather than letting it vanish from the line.
-    if not valid_report(report) or not isinstance(
-      report["services"].get(service_id), dict
-    ):
+    if home_service is None and (not valid_report(report) or not isinstance(
+        report["services"].get(service_id), dict)):
       return ""
-    name = SERVICE_LABELS[service_id][0 if wide else 1]
+    name = home_label or SERVICE_LABELS[service_id][0 if wide else 1]
     unknown = tmux_style("?", "fg=yellow,nodim")
-    return f"{name}{' ' if wide else ''}{unknown}"
+    return f"{name}{' ' if wide and not home_label else ''}{unknown}"
 
   def item_text(item: dict[str, Any]) -> str:
     bucket_id = item["bucket"].get("id")
     if antigravity:
       label = ANTIGRAVITY_BUCKET_LABELS.get(bucket_id, "?")
+    elif home_label and item["bucket"].get("scope_kind") == "account":
+      label = home_label
     elif wide:
       label = wide_label(service_id, item)
     else:
@@ -518,10 +527,12 @@ def tmux_service_group(
     if item["window"].get("label") == "5h":
       label += " 5h" if spaced else "5h"
     observation = item.get("last_observation")
-    if (antigravity and hide_cg_above_99 and bucket_id == "3p"
-        and isinstance(observation, dict)):
+    if hide_cg_above_99 and isinstance(observation, dict):
       raw = observation.get("remaining_percent")
-      if percentage(raw) is not None and float(raw) > 99:
+      hideable = (antigravity and bucket_id == "3p") or (
+        bool(home_label) and not observation.get("last_known")
+        and observation_state(observation, now) == ("fresh", "current"))
+      if hideable and percentage(raw) is not None and float(raw) > 99:
         return ""
     value = format_tmux_observation(
       observation,
@@ -544,9 +555,14 @@ def tmux_service_group(
   if primary is not None:
     rendered = item_text(primary)
   else:
-    rendered = SERVICE_LABELS[service_id][0 if wide else 1]
-  for item in specials:
-    rendered += f" ({item_text(item)})"
+    rendered = home_label or SERVICE_LABELS[service_id][0 if wide else 1]
+  special_entries = [value for item in specials if (value := item_text(item))]
+  if home_label and not rendered and special_entries:
+    rendered = home_label
+  for value in special_entries:
+    rendered += f" ({value})"
+  if home_label:
+    return rendered
   reset = inactive_reset(report, service_id, now=now)
   if inactive_ready(report, service_id, now=now):
     rendered += tmux_style(
@@ -562,6 +578,33 @@ def tmux_service_group(
   return rendered
 
 
+def tmux_codex_homes(report, now, wide, hide_cg_above_99):
+  desktop = report["services"].get("codex")
+  homes = [(service, codex_home_registration(service))
+           for service in (desktop, *codex_lane_services(report))
+           if isinstance(service, dict)]
+  homes = [(service, registration) for service, registration in homes
+           if registration]
+  if not homes:
+    return tmux_service_group(report, "codex", now=now, wide=wide)
+  labels = [registration["label"] for _, registration in homes]
+  prefix = os.path.commonprefix(labels) if not wide and len(labels) > 1 else ""
+  shortened = [label[len(prefix):] for label in labels]
+  if all(shortened) and len(set(shortened)) == len(labels):
+    labels = shortened
+  entries = []
+  for (service, registration), label in zip(homes, labels):
+    if registration.get("run") is False:
+      label += " off"
+    entry = tmux_service_group(
+      report, "codex", now=now, wide=wide, home_service=service,
+      home_label=label, hide_cg_above_99=hide_cg_above_99)
+    if entry:
+      entries.append(entry)
+  return " ".join([SERVICE_LABELS["codex"][0 if wide else 1], *entries]
+                  ) if entries else ""
+
+
 def render_tmux(
   report: dict[str, Any] | None,
   width: int,
@@ -572,13 +615,11 @@ def render_tmux(
   observed_now = now or utc_now()
   wide = width >= 120
   groups = [
-    tmux_service_group(
-      report,
-      service_id,
-      now=observed_now,
-      wide=wide,
-      hide_cg_above_99=hide_cg_above_99,
-    )
+    (tmux_codex_homes(report, observed_now, wide, hide_cg_above_99)
+     if service_id == "codex" and valid_report(report) and "codex_homes" in report
+     else tmux_service_group(
+       report, service_id, now=observed_now, wide=wide,
+       hide_cg_above_99=hide_cg_above_99))
     for service_id in SERVICE_LABELS
   ]
   groups = [group for group in groups if group]
@@ -609,9 +650,9 @@ def refresh_running(path: Path) -> bool:
   return False
 
 
-def trigger_refresh(path: Path) -> None:
+def trigger_refresh(path: Path, reading_path: Path | None = None) -> None:
   try:
-    age = time_now() - path.stat().st_mtime
+    age = time_now() - (reading_path or path).stat().st_mtime
     if age < REFRESH_AFTER_SECONDS:
       return
   except OSError:
@@ -640,7 +681,11 @@ def main(argv: list[str] | None = None) -> int:
                       help="hide the tmux C/G entry above 99%% remaining")
   args = parser.parse_args(argv)
   cache = default_cache_path()
-  trigger_refresh(cache)
+  inventory = codex_inventory() if args.mode == "tmux" and args.window else None
+  if inventory:
+    trigger_refresh(cache, registered_cache_path(cache))
+  else:
+    trigger_refresh(cache)
   report = load_report(cache)
 
   if report is not None:
@@ -665,6 +710,10 @@ def main(argv: list[str] | None = None) -> int:
 
   if not args.window:
     return 0
+  if inventory is not None:
+    report = reconcile_codex_homes(
+      report or {"schema_version": SCHEMA_VERSION, "services": {}},
+      inventory, load_registered_cache(cache) if inventory else {})
   rendered = render_tmux(
     report,
     args.width,
