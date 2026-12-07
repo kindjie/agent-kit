@@ -119,10 +119,19 @@ def registered_codex_reading(reading, previous, now):
     return reevaluate_service(current, now)
 
   prior = previous if identity and identity == prior_identity else None
-  if (identity and identity[-1] == "codex.account/read" and prior_identity
-      and prior_identity[-1] == "codex.account/rateLimits/read"
-      and identity[1:3] == prior_identity[1:3]):
+  # A downgraded reading drops its key, so carry the quota-bound identity
+  # forward; otherwise the next ID-less read would rejoin email history.
+  bound = None
+  if prior_identity and prior_identity[-1] == "codex.account/rateLimits/read":
+    bound = prior_identity
+  elif previous and isinstance(previous.get("account"), dict):
+    sticky = previous["account"].get("quota_bound_identity")
+    bound = tuple(sticky) if isinstance(sticky, list) else None
+  if (identity and identity[-1] == "codex.account/read" and bound
+      and identity[1:3] == bound[1:3]):
+    prior = None
     current["account"]["key"] = None
+    current["account"]["quota_bound_identity"] = list(bound)
     current["data_status"] = "partial"
     current["warnings"].append(warning(
       "codex_identity_downgrade",

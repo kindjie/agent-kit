@@ -256,6 +256,18 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     lane = doc["codex_homes"]["lane-one"]
     self.assertEqual(len(lane["limits"][0]["history"]), 1)
 
+  def test_repeated_id_less_reads_keep_identity_downgrade(self):
+    self.inventory()
+    self.document()
+    for minute in ("22:00", "22:20", "22:40"):
+      self.settings(**{"lane-one-id": None, "lane-one": 30})
+      doc = self.document(clock="2026-08-19T%s:00+00:00" % minute)
+      lane = doc["codex_homes"]["lane-one"]
+      codes = [w["code"] for w in lane["warnings"]]
+      self.assertIn("codex_identity_downgrade", codes, minute)
+      self.assertIsNone(lane["account"]["key"], minute)
+      self.assertEqual(len(lane["limits"][0]["history"]), 1, minute)
+
   def test_changed_login_with_same_quota_id_starts_new_history(self):
     self.inventory()
     self.document()
