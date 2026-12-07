@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -510,6 +513,92 @@ class HookInboxTest(InboxBase):
     context = self.hook("agent-task --agent lane-2 show " + task)
     self.assertIn("for lane two", context)
 
+  def test_parallel_hook_preserves_ids_and_seen_state_learned_during_delivery(self):
+    task = self.task()
+    self.send(task, "lane-1", "first delivery")
+    self.send(task, "lane-1", "concurrent delivery")
+    self.age(task, "concurrent delivery", hours=1)
+    messages, = json.loads(self.as_agent("lane-1", "unread", "--peek",
+                                         "--json"))["messages"]
+    concurrent = next(line for line in messages["lines"]
+                      if "concurrent delivery" in line)
+    key = f"lane-1\0{task}\0{concurrent}".encode()
+    digest = hashlib.sha256(key).hexdigest()[:16]
+    self.send(task, "lane-2", "second lane")
+    state = HOOK.session_state(self.session, "claude")
+    HOOK.write_state(state, {"seen": {"lane-1": ["no longer unread"]}})
+    ready, release = self.base / "ready", self.base / "release"
+    worker = """\
+import importlib.machinery, importlib.util, sys, time
+from pathlib import Path
+
+script, ready, release = map(Path, sys.argv[1:])
+loader = importlib.machinery.SourceFileLoader('hook', str(script))
+spec = importlib.util.spec_from_loader('hook', loader)
+hook = importlib.util.module_from_spec(spec)
+loader.exec_module(hook)
+emit = hook.emit
+hook.INBOX_LINES = 1
+
+def pause(event, context):
+  ready.touch()
+  deadline = time.monotonic() + 6
+  while not release.exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+  return emit(event, context)
+
+hook.emit = pause
+sys.exit(hook.main(['post-tool']))
+"""
+    payload = self.base / "hook.json"
+    payload.write_text(json.dumps({"session_id": self.session, "tool_input": {
+      "command": "agent-task --agent lane-1 show " + task}}))
+    with payload.open() as stdin, subprocess.Popen(
+        [sys.executable, "-c", worker, str(SCRIPT), str(ready), str(release)],
+        cwd=self.base, env=self.env, stdin=stdin, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True) as first:
+      try:
+        deadline = time.monotonic() + 6
+        while not ready.exists():
+          self.assertIsNone(first.poll())
+          self.assertLess(time.monotonic(), deadline)
+          time.sleep(.01)
+        # The first hook is still delivering. Only one check is due.
+        self.assertEqual(self.hook("agent-task --agent lane-2 show " + task), "")
+        current = json.loads(state.read_text())
+        self.assertEqual(current["ids"], ["lane-1", "lane-2"])
+        # Simulate newer seen state arriving before the paused delivery save.
+        current["seen"]["lane-1"].append(digest)
+        current["seen"]["lane-2"] = ["unqueried digest"]
+        HOOK.write_state(state, current)
+      finally:
+        release.touch()
+      output, stderr = first.communicate(timeout=8)
+      self.assertEqual(first.returncode, 0, stderr)
+    self.assertIn("first delivery", output)
+    saved = json.loads(state.read_text())
+    self.assertEqual(saved["ids"], ["lane-1", "lane-2"])
+    self.assertEqual(saved["seen"]["lane-2"], ["unqueried digest"])
+    self.assertIn(digest, saved["seen"]["lane-1"])
+    self.assertNotIn("no longer unread", saved["seen"]["lane-1"])
+    self.expire_rate_limit()
+    self.assertIn("second lane", self.hook())
+
+  def test_hook_lock_contention_keeps_reminders_and_bounds_wait(self):
+    task = self.task()
+    self.send(task, self.me, "for this session")
+    state = HOOK.session_state(self.session, "claude")
+    HOOK.write_state(state, {"checked": 0})
+    with state.with_suffix(".lock").open("w") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      start = time.monotonic()
+      context = self.hook("git stash")
+      self.assertLess(time.monotonic() - start, 2)
+    self.assertIn("--kind stash", context)
+    self.assertNotIn("for this session", context)
+    self.assertEqual(json.loads(state.read_text()), {"checked": 0})
+    self.assertIn("for this session", self.hook())
+
   def test_hook_check_stops_within_its_time_budget(self):
     clock = [1000.0]
     calls = []
@@ -521,6 +610,7 @@ class HookInboxTest(InboxBase):
     state = HOOK.session_state(self.session, "claude")
     HOOK.write_state(state, {"checked": 0, "ids": ["lane-1", "lane-2"]})
     with patch.object(HOOK.time, "time", side_effect=lambda: clock[0]), \
+         patch.object(HOOK.time, "monotonic", side_effect=lambda: clock[0]), \
          patch.object(HOOK.subprocess, "run", side_effect=run):
       self.assertEqual(self.hook(), "")
     self.assertEqual(calls, [4, 2])
@@ -600,6 +690,25 @@ class HookInboxTest(InboxBase):
     self.assertTrue(recent.exists())
     self.assertTrue(HOOK.session_state(self.session, "claude").exists())
 
+  def test_prune_removes_stale_session_locks_except_when_held(self):
+    inbox = self.base / "agent-kit" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    held = inbox / "session-0000000000000000.json"
+    stale = inbox / "session-1111111111111111.json"
+    orphan = inbox / "session-2222222222222222.lock"
+    cutoff = time.time() - 8 * 86400
+    for path in (held, stale, orphan, held.with_suffix(".lock"),
+                 stale.with_suffix(".lock")):
+      path.write_text("{}")
+      os.utime(path, (cutoff, cutoff))
+    with held.with_suffix(".lock").open("r+") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      self.hook()
+      self.assertTrue(held.exists())
+      self.assertTrue(held.with_suffix(".lock").exists())
+    self.assertFalse(stale.exists())
+    self.assertFalse(stale.with_suffix(".lock").exists())
+    self.assertFalse(orphan.exists())
 
   def test_hook_pages_a_backlog_once_and_forgets_read_lines(self):
     task = self.task()
