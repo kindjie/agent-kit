@@ -538,10 +538,11 @@ ask for someone at the device. For world shots and timed runs, do this:
 2. Wrap it in a nested headless compositor:
    `gamescope --backend headless -w W -h H -W W -H H -- <exe> <args>`.
    A native window is clamped to the display size.
-3. Start from a clean environment, under a timeout:
+3. Start from a clean environment, under a timeout. Run this on the device
+   as the desktop user, so `$HOME` and `$USER` are that user's:
 
    ```sh
-   env -i HOME=/home/deck USER=deck PATH=/usr/bin:/bin LANG=C.UTF-8 \
+   env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin LANG=C.UTF-8 \
      DISPLAY=:0 SDL_VIDEODRIVER=x11 STEAM_RUNTIME=1 \
      XDG_RUNTIME_DIR=/run/user/1000 XDG_CONFIG_HOME="$run/config" \
      SDL_AUDIODRIVER=dummy ENABLE_GAMESCOPE_WSI=0 \
