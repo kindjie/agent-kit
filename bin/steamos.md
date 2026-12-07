@@ -526,6 +526,44 @@ lock is refused, and cleanup preserves a replacement lock. An uncatchable
 interruption may leave a temp file: inspect before removing it; never
 remove another capture's files or run broad gamescope cleanup.
 
+## Unattended timed runs
+
+Game Mode's session gamescope keeps Steam focused. A title started through
+a Steam shortcut or `steamos title launch` may run behind it, so
+`steamos capture` shows only the black Steam frame. That is not a reason to
+ask for someone at the device. For world shots and timed runs, do this:
+
+1. Under your device lease, launch the binary directly over ssh, not through
+   a Steam shortcut or `title launch`.
+2. Wrap it in a nested headless compositor:
+   `gamescope --backend headless -w W -h H -W W -H H -- <exe> <args>`.
+   A native window is clamped to the display size.
+3. Start from a clean environment, under a timeout. Run this on the device
+   as the desktop user, so `$HOME` and `$USER` are that user's:
+
+   ```sh
+   env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+     DISPLAY=:0 SDL_VIDEODRIVER=x11 STEAM_RUNTIME=1 \
+     XDG_RUNTIME_DIR=/run/user/1000 XDG_CONFIG_HOME="$run/config" \
+     SDL_AUDIODRIVER=dummy ENABLE_GAMESCOPE_WSI=0 \
+     MESA_VK_WSI_PRESENT_MODE=immediate \
+     timeout --kill-after=10s 10m gamescope --backend headless \
+       -w W -h H -W W -H H -- "$exe" "$@" > "$run/run.log" 2>&1
+   ```
+
+4. Take the visibility proof and timings from the title's own capture and
+   logs. `steamos capture` reads the session compositor, not the nested
+   one.
+5. Before trusting a run, check three things: the requested and effective
+   window or output size match, the exit status is 0, and you have looked
+   at one crop of the title's capture.
+
+This measures uncapped CPU step times and callback intervals: there is no
+MangoHud, and the present mode is immediate. It does not measure Game Mode
+frame pacing. A player-facing Game Mode frametime still needs the title
+focused by a person at the device; no focus-forcing option has been
+verified.
+
 ## Frametimes
 
 `frametimes start` and `frametimes stop` require your active device lease.
