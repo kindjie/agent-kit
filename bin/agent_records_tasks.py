@@ -340,14 +340,19 @@ def put_task(fields, order, body):
   return render_document(fields, keys, body)
 
 
-def log_lines(body):
+def split_task_log(body):
   match = re.search(r"(?m)^## Log\s*$", body)
   if not match:
     raise RecordsError("task has no Log section", 2)
   # Records end lines with \n only; splitlines() would also split on
   # U+2028 and similar inside a line, letting text forge another entry.
-  return [line.removesuffix("\r") for line in body[match.end():].split("\n")
-          if line.startswith("- ")]
+  lines = [line.removesuffix("\r") for line in body[match.end():].split("\n")
+           if line.startswith("- ")]
+  return body[:match.start()], lines
+
+
+def log_lines(body):
+  return split_task_log(body)[1]
 
 
 def append_log(body, actor, text, to=None):
@@ -1193,7 +1198,8 @@ def task_read(root, changes, args, authoritative=True):
     fields, _, body = read_task(path)
     related = associations(changes, args.task) if command == "show" else []
     if command == "show":
-      lines = log_lines(body)
+      preamble, lines = split_task_log(body)
+      current = cursor(lines)
       if args.after:
         if not re.fullmatch(r"\d+:[0-9a-f]{16}", args.after):
           raise bad_cursor(args.after, args.task)
@@ -1203,13 +1209,10 @@ def task_read(root, changes, args, authoritative=True):
             "log rewritten since cursor " + args.after + "; earlier "
             "entries changed, so re-read with agent-task show " + args.task +
             " --full and use the cursor it prints", 5)
-        if args.no_messages:
-          body = body[:body.index("## Log")]
-        else:
-          body = (body[:body.index("## Log")] + "## Log\n" +
-                  "\n".join(lines[n:]) + "\n")
-      elif args.no_messages:
-        body = body[:body.index("## Log")]
+        lines = lines[n:]
+        body = preamble + "## Log\n" + "\n".join(lines) + "\n"
+      if args.no_messages:
+        body, lines = preamble, []
       compact = not (args.json or args.after or args.no_messages or
                      getattr(args, "full", False))
       notes = []
@@ -1217,7 +1220,7 @@ def task_read(root, changes, args, authoritative=True):
         tail = max(0, getattr(args, "tail", SHOW_TAIL))
         older = max(0, len(lines) - tail)
         if older:
-          body = (body[:body.index("## Log")] + "## Log\n" +
+          body = (preamble + "## Log\n" +
                   "\n".join(lines[older:]) + "\n")
           notes.append(f"({older} earlier log entries omitted; --full "
                        "prints all, --after CURSOR prints newer ones)")
@@ -1227,11 +1230,11 @@ def task_read(root, changes, args, authoritative=True):
           related = sorted(related, key=lambda r: r[0].name)[
             -SHOW_ASSOCIATIONS:]
       if args.json:
-        print(json.dumps({"fields": fields, "body": body,
+        print(json.dumps({"fields": fields, "body": body, "log": lines,
                           "changes": [{"path": str(p.relative_to(changes)),
                                        "status": f.get("status")}
                                       for p, f in related],
-                          "cursor": cursor(lines),
+                          "cursor": current,
                           "authoritative": authoritative}))
       else:
         prefix = "" if authoritative else "UNVERIFIED "
@@ -1239,7 +1242,7 @@ def task_read(root, changes, args, authoritative=True):
                      "\n" + "\n".join(str(p.relative_to(changes)) +
                      " " + f.get("status", "") for p, f in related) +
                      "".join("\n" + n for n in notes) +
-                     "\ncursor: " + cursor(lines)).splitlines():
+                     "\ncursor: " + current).splitlines():
           print(prefix + line)
     else:
       return fields, body

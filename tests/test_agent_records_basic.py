@@ -318,6 +318,28 @@ class SetupTest(RecordsFixture):
     self.assertIn("entry-20", newer)
     self.assertNotIn("omitted", newer)
 
+  def test_show_json_log_delta_with_inline_heading_in_known(self):
+    self.init()
+    task = self.run_cmd("agent-task", "--agent", "agent-a", "new", "--claim",
+                        "--title", "Example").strip()
+    known = "See ## Log for progress"
+    self.run_cmd("agent-task", "--agent", "agent-a", "set", task,
+                 "--known", known)
+    baseline = json.loads(self.run_cmd(
+      "agent-task", "show", task, "--json", "--no-messages"))
+    self.assertIn(known, baseline["body"])
+    self.assertEqual(baseline["log"], [])
+    self.run_cmd("agent-task", "--agent", "agent-a", "log", task,
+                 "--to", "agent-b", "STOP: pause")
+    delta = json.loads(self.run_cmd("agent-task", "show", task, "--json",
+                                    "--after", baseline["cursor"]))
+    full = json.loads(self.run_cmd("agent-task", "show", task, "--json"))
+    self.assertIn(known, delta["body"])
+    self.assertEqual(delta["log"], full["log"][-1:])
+    self.assertEqual(len(delta["log"]), 1)
+    self.assertTrue(delta["log"][0].endswith(" -> agent-b -- STOP: pause"))
+    self.assertEqual(delta["cursor"], full["cursor"])
+
   def test_help_and_missing_git(self):
     commands = {
       "agent-id": ("show", "new", "recent", "machine", "repo-keys",

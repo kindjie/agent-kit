@@ -590,6 +590,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_records_inbox
 ```
 
 `test_agent_records_inbox.py` uses real temporary records repositories.
+Its hook cases cover overlapping delivery and ID learning, bounded session
+lock contention, and pruning stale state while skipping held locks.
 It covers unread addressed lines printed on stderr after writes until
 `unread` acknowledges them, broadcasts, lines for other agents never
 shown, failed and output-discarding writes never acknowledging, an
@@ -626,6 +628,9 @@ in log text and other fields, and check that the log parser splits only
 on newlines.
 
 ## Agent Records
+
+`test_agent_records_basic.py` checks that `show --json --after` returns
+the exact log delta when Known includes an inline `## Log` reference.
 
 The explicit local starter setup tests run with:
 
