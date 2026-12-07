@@ -2,7 +2,8 @@
 
 ## Task channel
 
-- [Task ID, coordinator ID, and delegated records ID. Pass `--agent <id>` on every records write.]
+- [Task ID, coordinator ID, and delegate's records ID for every `--agent` write.]
+- [Stop target for the coordinator. Use the run UUID or the session-derived ID.]
 - [Read `agent-task show <task> --after <cursor>` at milestones and before long or irreversible steps. Addressed coordinator messages amend this brief with the same authority.]
 - [Keep `agent-task watch <task> --for <id> --until message` running if the tool can wake you from a background watch. Codex `exec` cannot.]
 
