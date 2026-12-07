@@ -168,6 +168,10 @@ the helpers another agent's title may be using.
 - A device woken over the network shows its lock screen; a title launched
   behind it may never be displayed. Ask the user to unlock it before
   visual or performance work, and check with `steamos capture`.
+- For unattended world shots and timed runs, do not rely on a Steam launch
+  plus `steamos capture`. Launch the binary over ssh inside a nested
+  headless gamescope, and take the proof from the title's own capture and
+  logs ("Unattended timed runs" in `bin/steamos.md`).
 - `steamos frametimes pull --out ./frametimes` needs no lease and copies the
   newest session from the device home, using either member's mtime. It pulls
   `mangoapp_<stamp>.csv` and its `_summary.csv` companion even when their mtimes
