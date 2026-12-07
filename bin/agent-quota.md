@@ -253,9 +253,9 @@ up to 24 characters. The labels `all`, `list`, `login`, `logout`,
 `status` and `use` are reserved. `run` is a boolean. The reader ignores
 all other fields, including the inventory email. The account identity in
 the quota report still comes from the app-server's account read. An
-invalid or unreadable inventory makes Codex unavailable and reports a
-generic error. With no inventory, or an explicit `CODEX_HOME` different
-from `~/.codex`, the single-home report and switch history apply.
+invalid or unreadable inventory uses the single-home report and emits
+one warning on stderr. The single-home report and switch history also
+apply with no inventory or an explicit `CODEX_HOME` different from `~/.codex`.
 `--models` uses its existing model sources.
 
 The desktop stays under `services.codex`. Lane observations are under
@@ -274,19 +274,21 @@ Codex timeline events omit transcript-based consumer shares.
 
 A lane observation uses the ordinary app-server with `CODEX_HOME` set to
 the lane's home. The reader holds a nonblocking shared lock on the existing
-`.agent-kit.lock` through the bounded RPC. Headless work can share the
-lock. An exclusive lock held for sign-in or interactive use skips the
-probe. The running app-server handles its own state and credentials in
-that home. Quota collection itself keeps only observations.
+`.agent-kit.lock` for at most `--timeout` seconds (6 by default, capped at
+30). This deadline covers the whole RPC, including process startup and pipe
+cleanup. At expiry, the reader kills the probe's process group and releases
+the lock. Headless work can share the lock. An exclusive lock held for
+sign-in or interactive use skips the probe. The app-server handles its
+own state and credentials in that home.
 
 The schema-v3 report cache retains the single-home format. The companion
 `report-v3.json.codex-homes-v1.json` stores registered observations and
 their per-home histories. With `--cache-file`, the companion uses the
 selected report filename plus `.codex-homes-v1.json`. An older reader or
-writer can use the original report independently. Within each registered
-home a changed provider identity starts a new history. The single-home
-cache can seed the desktop history after a live login, quota ID, and plan
-match. A cache-only read before that match lists the homes as unchecked.
+writer can use the original report independently. Each registered home
+starts its own history with its first reading. A changed provider identity
+starts a new history. A cache-only read before the first registered
+observation lists the home as unchecked.
 `--cached` applies current
 inventory membership and `run` flags without contacting any provider.
 A failed read can display the same home's last-known readings with their

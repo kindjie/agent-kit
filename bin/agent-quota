@@ -1691,12 +1691,14 @@ def get_codex(
   now: datetime | None = None,
   *,
   home: Path | None = None,
+  snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   account = None
   try:
-    options = {"home": home} if home is not None else {}
-    snapshot = codex_rpc(timeout=timeout, codex_bin=codex_bin, snapshot=True,
-                         **options)
+    if snapshot is None:
+      options = {"home": home} if home is not None else {}
+      snapshot = codex_rpc(timeout=timeout, codex_bin=codex_bin, snapshot=True,
+                           **options)
     checked = now or utc_now()
     account = codex_snapshot_account(snapshot, checked)
     limits = snapshot.get("limits", {})

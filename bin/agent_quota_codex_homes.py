@@ -1,6 +1,48 @@
 """Registered Codex collection, included by agent-quota."""
 
+import signal
 import stat
+
+
+LANE_RPC_WORKER = """
+import json
+import runpy
+import sys
+
+script, binary, timeout = sys.argv[1:]
+rpc = runpy.run_path(script)["codex_rpc"]
+print(json.dumps(rpc(float(timeout), binary, snapshot=True)))
+"""
+
+
+def read_lane_snapshot(home, timeout, codex_bin):
+  """Bound the entire RPC worker, including its app-server pipe cleanup."""
+  budget = min(timeout, 30.0) if timeout > 0 else 0.0
+  deadline = time.monotonic() + budget
+  command = [sys.executable, "-c", LANE_RPC_WORKER,
+             str(Path(__file__).resolve()), codex_bin, str(budget)]
+  worker = subprocess.Popen(
+    command, env={**os.environ, "CODEX_HOME": str(home.path)},
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    start_new_session=True)
+  try:
+    payload, _ = worker.communicate(timeout=max(0, deadline - time.monotonic()))
+    if time.monotonic() >= deadline:
+      raise subprocess.TimeoutExpired(command, budget)
+  except BaseException:
+    # The app-server and its children share the worker's process group.
+    # Signal the group even if the leader has already exited.
+    try:
+      os.killpg(worker.pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+    worker.poll()
+    raise
+  finally:
+    worker.stdout.close()
+  if worker.returncode:
+    raise RuntimeError("Codex lane RPC worker failed")
+  return payload
 
 
 def probe_registered_codex(home, timeout, codex_bin):
@@ -24,10 +66,20 @@ def probe_registered_codex(home, timeout, codex_bin):
       except BlockingIOError:
         return unavailable_codex_home(
           "codex_home_busy", "Codex home is locked", iso_utc())
-      return get_codex(timeout, codex_bin, home=home.path)
+      payload = read_lane_snapshot(home, timeout, codex_bin)
+    snapshot = json.loads(payload)
+    if not isinstance(snapshot, dict):
+      raise ValueError("Missing Codex snapshot")
+  except subprocess.TimeoutExpired:
+    return unavailable_codex_home(
+      "codex_home_timeout", "Codex lane reading exceeded its deadline", iso_utc())
   except OSError:
     return unavailable_codex_home(
       "codex_home_unavailable", "Codex lane home or lock unavailable", iso_utc())
+  except (RuntimeError, ValueError):
+    return unavailable_codex_home(
+      "codex_refresh_failed", "Codex quota unavailable", iso_utc())
+  return get_codex(timeout, codex_bin, snapshot=snapshot)
 
 
 def registered_identity(service):
@@ -37,7 +89,7 @@ def registered_identity(service):
   return (account["key"], *actual_login(account), account["source"])
 
 
-def registered_codex_reading(reading, previous, legacy, now):
+def registered_codex_reading(reading, previous, now):
   current = copy.deepcopy(reading)
   error = current["refresh"].get("error")
   if error and error["code"] == "codex_refresh_failed":
@@ -77,11 +129,6 @@ def registered_codex_reading(reading, previous, legacy, now):
       "Quota-bound identity was observed for this login; current "
       "identity is incomplete, so history reuse is disabled.",
     ))
-  if (previous is None and identity
-      and identity[-1] == "codex.account/rateLimits/read"):
-    candidate = legacy.get(identity[0])
-    if registered_identity(candidate) == identity:
-      prior = candidate
   current = merge_history(current, prior, now)
   current = merge_credit_history(current, prior, now)
   return reevaluate_service(current, now)
@@ -119,12 +166,8 @@ def refresh_quota_report(args, path=None, previous=None):
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
   if collecting:
-    if inventory:
-      desktop = inventory[0]
-      reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
-    else:
-      reading = unavailable_codex_home(
-        "codex_inventory_invalid", "Codex account inventory is invalid or unreadable")
+    desktop = inventory[0]
+    reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
     options["codex_reading"] = reading
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
@@ -132,15 +175,13 @@ def refresh_quota_report(args, path=None, previous=None):
   if path is not None:
     write_cache(path, legacy)
 
-  if collecting and inventory:
+  if collecting:
     old_homes, homes = homes, {}
-    legacy_accounts = account_cache(previous, "codex", "codex_accounts")
     for index, home in enumerate(inventory):
       current = reading if index == 0 else probe_registered_codex(
         home, args.timeout, args.codex_bin)
       service = registered_codex_reading(
-        current, cached_codex_home(old_homes, home),
-        legacy_accounts if index == 0 else {}, utc_now())
+        current, cached_codex_home(old_homes, home), utc_now())
       service["registration"] = home.registration()
       homes[home.label] = service
     if path is not None:

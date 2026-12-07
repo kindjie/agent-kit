@@ -528,11 +528,11 @@ def tmux_service_group(
       label += " 5h" if spaced else "5h"
     observation = item.get("last_observation")
     if hide_cg_above_99 and isinstance(observation, dict):
-      remaining = percentage(observation.get("remaining_percent"))
+      raw = observation.get("remaining_percent")
       hideable = (antigravity and bucket_id == "3p") or (
         bool(home_label) and not observation.get("last_known")
         and observation_state(observation, now) == ("fresh", "current"))
-      if hideable and remaining is not None and remaining > 99:
+      if hideable and percentage(raw) is not None and float(raw) > 99:
         return ""
     value = format_tmux_observation(
       observation,

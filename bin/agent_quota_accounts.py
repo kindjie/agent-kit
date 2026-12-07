@@ -1,10 +1,12 @@
 """Account registration and eligible alternate snapshots for quota readers."""
 from datetime import datetime, timezone
+from functools import cache
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import NamedTuple
 
 
@@ -19,7 +21,21 @@ class CodexHome(NamedTuple):
 
 
 def codex_inventory():
-  """Return desktop first, None for legacy mode, or () if invalid."""
+  """Return desktop first, or None for legacy mode."""
+  accounts = _read_codex_inventory()
+  if accounts == ():
+    _warn_invalid_inventory()
+    return None
+  return accounts
+
+
+@cache
+def _warn_invalid_inventory():
+  print("Warning: codex-accounts.json is invalid or unreadable. "
+        "Using single-home Codex quota.", file=sys.stderr)
+
+
+def _read_codex_inventory():
   home = Path.home()
   desktop = home / ".codex"
   override = os.environ.get("CODEX_HOME")
@@ -38,7 +54,7 @@ def codex_inventory():
         return ()
       data = json.load(stream)
   except (FileNotFoundError, NotADirectoryError):
-    return None
+    return () if path.is_symlink() else None
   except (OSError, ValueError, RecursionError):
     return ()
   if (not isinstance(data, dict) or type(data.get("version")) is not int
@@ -67,8 +83,7 @@ def unavailable_codex_home(code, message, attempted=None):
   return {
     "provider_id": "openai", "service_id": "codex", "display_name": "Codex",
     "refresh": {
-      "status": "failed" if attempted or code == "codex_inventory_invalid"
-      else "not_attempted",
+      "status": "failed" if attempted else "not_attempted",
       "attempted_at": attempted, "last_success_at": None,
       "error": {"code": code, "message": message},
     },
@@ -111,9 +126,6 @@ def reconcile_codex_homes(document, inventory, homes):
   services = document.setdefault("services", {})
   document["codex_homes"] = lanes = {}
   document["codex_accounts"] = {}
-  if not inventory:
-    services["codex"] = unavailable_codex_home(
-      "codex_inventory_invalid", "Codex account inventory is invalid or unreadable")
   for home in inventory:
     service = cached_codex_home(homes, home) or unavailable_codex_home(
       "codex_home_unchecked", "This Codex home has no cached reading")

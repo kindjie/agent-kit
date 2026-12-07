@@ -335,10 +335,12 @@ alternate-ready or alternate-reset hints at either display width.
 disposable HOME and XDG paths and a fake app-server. It covers live and
 cached enrollment, inventory privacy, disabled and unreachable accounts,
 in-place collection under shared and exclusive lane locks, and stale
-display after empty or failed reads. It checks per-home history even when
-two homes return the same quota ID, history reset after a login change,
-and desktop cache migration after an identity match. Display cases cover
-OFF credit rows, timeline labels, tmux widths, and the above-99 filter.
+display after empty or failed reads. The lane deadline fixture exercises
+slow successive RPCs and a descendant that keeps a pipe open. History
+tests cover separate homes with identical quota IDs, login changes and
+fresh enrollment with legacy history present. Display cases cover OFF
+credit rows, timeline labels, tmux widths, and the raw above-99 threshold
+for registered homes and Antigravity.
 With the `ca18091` Git object available, it compares no-inventory CLI output
 and cache bytes, checks the actual home of an explicit custom-home probe,
 and runs old and new readers and writers against the same cache with a

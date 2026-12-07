@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -36,7 +37,9 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 fixtures = Path(__file__).parent
 assert sys.argv[1:] == ['app-server']
@@ -57,6 +60,13 @@ if home == lane and not settings.get('custom'):
     else:
       raise AssertionError('lane probe must hold the launcher lock')
 
+if home == lane and settings.get('keep_pipe_open'):
+  with (fixtures / 'pipe-child.lock').open('wb') as guard:
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    subprocess.Popen(
+      [sys.executable, '-c', 'import time; time.sleep(5)'],
+      stdin=subprocess.DEVNULL, pass_fds=(guard.fileno(),))
+
 address = settings.get(key + '-email', key + '@example.test')
 for line in sys.stdin:
   request = json.loads(line)
@@ -65,6 +75,8 @@ for line in sys.stdin:
     continue
   if method == 'account/read':
     assert request['params'] == {'refreshToken': False}
+  if home == lane and request['id'] > 1:
+    time.sleep(settings.get('rpc_delay', 0))
   response = {'id': request['id'], 'result': {}}
   if method == 'account/read':
     response['result'] = {
@@ -261,14 +273,23 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.assertEqual(len(doc["codex_homes"]["lane-one"]["limits"][0]["history"]),
                      1)
 
-  def test_legacy_migration_requires_the_live_login_to_match(self):
+  def test_registered_desktop_does_not_inherit_legacy_history(self):
+    self.settings(**{"desktop-demo": 4})
     self.document()
+    replacement = {"desktop-demo-email": "replacement@example.test"}
+    self.settings(**replacement, **{"desktop-demo": 93})
+    self.document(clock="2026-08-19T21:50:00+00:00")
     self.inventory()
-    self.settings(**{"desktop-demo-email": "replacement@example.test"})
+    self.settings(**replacement, **{"desktop-demo": 94})
     doc = self.document(clock="2026-08-19T22:00:00+00:00")
     desktop = doc["services"]["codex"]
     self.assertEqual(desktop["account"]["label"], "replacement@example.test")
-    self.assertEqual(len(desktop["limits"][0]["history"]), 1)
+    self.assertEqual([point["used_percent"]
+                      for point in desktop["limits"][0]["history"]], [94])
+    self.assertIsNone(desktop["limits"][0]["burn"]["rate_percent_per_hour"])
+    legacy = json.loads(self.cache.read_bytes())["services"]["codex"]
+    self.assertEqual([point["used_percent"]
+                      for point in legacy["limits"][0]["history"]], [4, 93, 94])
 
   def test_empty_reading_with_same_quota_id_is_stale_and_has_no_pace(self):
     self.inventory()
@@ -297,12 +318,32 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.inventory()
     self.settings(**{"desktop-demo": 1, "lane-one": 0})
     self.document()
+    sidecar = json.loads(self.registered_cache.read_bytes())
+    lane = sidecar["homes"]["lane-one"]
+    lane["limits"][0]["last_observation"]["remaining_percent"] = 99.0004
+    self.registered_cache.write_text(json.dumps(sidecar))
     for width, prefix in (("120", "Codex"), ("80", "Cx")):
       output = self.cli("tmux", "fixture", width, "--hide-cg-above-99",
                         script="agent-status")
       self.assertEqual(output.returncode, 0, output.stderr.decode())
       self.assertEqual(re.sub(r"#\[[^]]*\]", "", output.stdout.decode()),
                        f"{prefix} desktop-demo▲99% │ ")
+
+  def test_antigravity_hide_above_99_matches_legacy_raw_threshold(self):
+    baseline = self.baseline()
+    self.document()
+    report = json.loads(self.cache.read_bytes())
+    limit, = report["services"]["codex"]["limits"]
+    limit["bucket"]["id"] = "3p"
+    limit["last_observation"]["remaining_percent"] = 99.0004
+    report["services"] = {"antigravity": {"source_mode": "cli", "limits": [limit]}}
+    self.cache.write_text(json.dumps(report))
+    args = ("tmux", "fixture", "120", "--hide-cg-above-99")
+    previous = self.cli(*args, script="agent-status", source=baseline)
+    current = self.cli(*args, script="agent-status")
+    self.assertEqual(previous.stdout, b"")
+    self.assertEqual((current.returncode, current.stdout),
+                     (previous.returncode, previous.stdout))
 
   def test_mixed_version_reports_and_rewrites_preserve_lane_history(self):
     baseline = self.baseline()
@@ -345,7 +386,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.assertEqual(old_desktop["limits"], [])
     self.assertNotIn("last_known", old_desktop)
 
-  def test_old_cache_waits_for_identity_match_and_applies_inventory_edits(self):
+  def test_legacy_cache_lists_unchecked_homes_and_applies_inventory_edits(self):
     self.document()
     old_cache = self.cache.read_bytes()
     self.inventory()
@@ -355,7 +396,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.assertNotIn("@example.test", json.dumps(doc))
     self.assertEqual(self.cache.read_bytes(), old_cache)
     doc = self.document(clock="2026-08-19T21:50:00+00:00")
-    self.assertEqual(len(doc["services"]["codex"]["limits"][0]["history"]), 2)
+    self.assertEqual(len(doc["services"]["codex"]["limits"][0]["history"]), 1)
     self.assertEqual(len(doc["codex_homes"]["lane-one"]["limits"][0]["history"]), 1)
     changed = self.inventory(run=True)
     self.assertTrue(self.document("--cached")["codex_homes"]["lane-one"]
@@ -364,13 +405,53 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.config.write_text(json.dumps(changed))
     self.assertEqual(self.document("--cached")["codex_homes"], {})
 
-  def test_invalid_inventory_does_not_emit_input_or_probe(self):
+  def test_invalid_inventory_keeps_legacy_output_and_report_bytes(self):
+    commands = [
+      ("agent-quota", ("codex", "--compact")),
+      ("agent-quota", ("codex", "--cached", "--brief")),
+      ("agent-status", ("tmux", "fixture", "120")),
+    ]
+    expected = [self.cli(*args, script=script) for script, args in commands]
+    cache = self.cache.read_bytes()
+
+    def compare():
+      for (script, args), before in zip(commands, expected):
+        with self.subTest(script=script, args=args):
+          after = self.cli(*args, script=script)
+          self.assertEqual(after.returncode, before.returncode)
+          self.assertEqual(after.stdout, before.stdout)
+          self.assertEqual(len(after.stderr.splitlines()), 1)
+          self.assertIn(b"codex-accounts.json", after.stderr)
+          self.assertNotIn(b"bad@example.test", after.stderr)
+      self.assertEqual(self.cache.read_bytes(), cache)
+      self.assertFalse(self.registered_cache.exists())
+
     self.config.write_text('{"version": 1, "accounts": {"bad@example.test": {}}}')
-    doc = self.document(status=1)
-    self.assertEqual(doc["services"]["codex"]["refresh"]["error"]["code"],
-                     "codex_inventory_invalid")
-    self.assertNotIn("@example.test", json.dumps(doc))
-    self.assertEqual(self.calls(), [])
+    with self.subTest(inventory="malformed"):
+      compare()
+    self.config.unlink()
+    self.config.mkdir()
+    with self.subTest(inventory="unreadable"):
+      compare()
+
+  def test_lane_deadline_includes_rpc_time_and_pipe_cleanup(self):
+    self.inventory()
+    self.document()
+    for settings in ({"rpc_delay": 0.45}, {"keep_pipe_open": True}):
+      with self.subTest(settings=settings):
+        self.settings(**settings)
+        started = time.monotonic()
+        doc = self.document("--timeout", "1.5")
+        self.assertLess(time.monotonic() - started, 4)
+        lane = doc["codex_homes"]["lane-one"]
+        self.assertEqual(lane["data_status"], "unavailable")
+        self.assertTrue(lane["last_known"])
+        self.assertEqual(lane["refresh"]["error"]["code"], "codex_home_timeout")
+        with self.lock.open("rb") as lock:
+          fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if "keep_pipe_open" in settings:
+          with (self.root / "pipe-child.lock").open("rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
   def test_narrow_tmux_shortens_common_label_prefix(self):
     inventory = self.inventory()
