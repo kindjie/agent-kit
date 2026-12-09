@@ -168,7 +168,9 @@ marked stale. An ended observation is historical evidence only: current
 remaining usage is unknown. When the reset is unknown, consumers must not
 claim that the observation describes the current period. Cache consumers
 recompute both states from the timestamps rather than trusting stored derived
-labels indefinitely.
+labels indefinitely. A provider can identify a full allowance with no
+scheduled reset using `window_not_started`. These allowances can show 100%
+remaining without a reset or pace estimate.
 
 Availability is separate from utilization. A blocked event must not fabricate
 `100% used` or overwrite a measured percentage.
@@ -860,20 +862,23 @@ tmux refreshes where `agy` is available. Set
 PATH. Set `AGENT_QUOTA_ANTIGRAVITY_SOURCE=off` to disable collection and
 hide cached Antigravity readings.
 
-The headless collector uses the installed CLI's read-only
-[`/usage`](https://antigravity.google/docs/cli/commands/usage) and
-[`/credits`](https://antigravity.google/docs/cli/commands/credits)
-commands. It probes only verified `agy` versions 1.5.17 and 1.5.18. The
-[print-mode interface](https://antigravity.google/docs/cli/headless/)
-can send unrecognized slash commands to a model, including the registry
-probe itself if the CLI stops recognizing it. On verified versions the
-collector checks the local registry before dispatch and validates zero
-turns and tokens. It uses a temporary hard link to keep the executable
-stable during the query and disables [self-updates](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures)
-for its subprocesses. If it cannot hard-link the executable, it skips the
-query. The nested command data shape is observed in the CLI.
-An unrecognized result makes its reading unavailable. The status-line
-source below follows the documented payload across CLI upgrades.
+The headless collector calls the installed CLI's
+[`/usage`](https://antigravity.google/docs/cli/commands/usage) directly.
+It requires a successful local command result with zero model turns,
+zero tokens, and valid quota buckets with explicit window labels. It then
+tries [`/credits`](https://antigravity.google/docs/cli/commands/credits) and
+requires its own successful local result and a valid credit balance.
+The result shapes come from observed CLI output.
+
+[Print mode](https://antigravity.google/docs/cli/headless/) can send an
+unrecognized slash command to a model. The collector writes a one-hour
+retry deadline before launching either command and clears it after
+validation succeeds. Each command has its own deadline by executable
+file identity, so an updated binary can be tried immediately. The
+collector dispatches only after it can save the deadline. It holds the
+executable stable with a temporary hard link and reads at most 128 KiB of
+stdout plus one byte to detect overflow. Its subprocesses disable
+[self-updates](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures).
 
 Gemini and Claude/GPT each have separate weekly and five-hour windows.
 In tmux, `Agy` shows one whole percentage per group. When both appear,
@@ -883,7 +888,11 @@ five-hour window takes over when it is the immediate constraint or the
 only available window for that group. The CLI report shows both windows.
 Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
-The Unix-epoch reset sentinel indicates that the reset time is unknown.
+An exact Unix-epoch reset and a raw remaining fraction of exactly 1
+identify an allowance that has yet to start. The collector checks both
+before formatting timestamps or percentages. The report shows 100%
+remaining with no reset or pace estimate. A fractional reset in the epoch
+second or an exact epoch reset with any other remaining fraction is invalid.
 AI credits are shown separately from quota. Headless results supply no
 account identity, so both quota and credits show as unverified and carry
 no historical burn projections. A failed refresh cannot reuse an earlier
@@ -904,14 +913,18 @@ in the CLI's settings:
 }
 ```
 
-The first usable capture enables this source for aggregate and tmux
-refreshes using the same cache directory. An explicit source setting takes
-precedence. Set `AGENT_QUOTA_ANTIGRAVITY_SOURCE=statusline` to select it before
-the first capture. The hook keeps a mode 0600 snapshot of the quota, session
-identity and observation time. It ignores unrelated fields and preserves the
-timestamps of recently seen snapshots when sessions alternate. The report
-and tmux reevaluate freshness on every read. The snapshot identifies the
-session that supplied it, with no assertion about the current login. It
+The first usable capture enables Antigravity for aggregate and tmux
+refreshes using the same cache directory. By default, a capture less than
+five minutes old takes precedence. At five minutes, refreshes prefer a
+successful headless reading and fall back to the capture with its original
+timestamp if the headless query is unavailable. Set
+`AGENT_QUOTA_ANTIGRAVITY_SOURCE=statusline` to use only the capture at any age,
+or `cli` to use only the headless collector. The hook keeps a mode 0600
+snapshot of the quota, session identity and observation time. It ignores
+unrelated fields and preserves the timestamps of recently seen snapshots
+when sessions alternate. The report and tmux reevaluate freshness on every
+read. The snapshot identifies the session that supplied it, with no
+assertion about the current login. It
 carries no credits or history from the headless source. Tmux and desktop
 notifications omit the email. Remove the hook to stop writing new captures.
 
@@ -936,6 +949,7 @@ is not an object instead of failing the whole line.
 ## Exit status
 
 Normal execution succeeds when at least one requested service has a usable
-current-period observation. `--strict` additionally requires every requested
-service to be `complete`. Historical-only or unavailable reports fail even
-though their observations remain in the output for diagnosis.
+current-period observation or Antigravity reports an untouched allowance.
+`--strict` additionally requires every requested service to be `complete`.
+Historical-only or unavailable reports fail even though their observations
+remain in the output for diagnosis.

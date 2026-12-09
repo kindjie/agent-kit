@@ -169,7 +169,12 @@ def brief_limit(limit: dict[str, Any], service_name: str) -> list[str]:
   relation = observation.get("period_relation")
   freshness = str(observation.get("freshness", "unknown")).upper()
 
-  if relation == "current":
+  if observation.get("window_not_started") is True:
+    lines = [
+      f"{label}: {remaining} remaining [NOT STARTED; {freshness}].",
+      f"Observed {observed}.",
+    ]
+  elif relation == "current":
     lines = [
       f"{label}: {remaining} remaining [CURRENT PERIOD; {freshness}].",
       f"Observed {observed}; resets {reset}.",
@@ -639,8 +644,18 @@ def paint(text: str, styles: tuple[str, ...], on: bool) -> str:
   return f"\033[{';'.join(SGR[style] for style in styles)}m{text}\033[0m"
 
 
+def timeline_local_time(moment: datetime, tz: Any) -> datetime | None:
+  try:
+    return moment.astimezone(tz)
+  except (OverflowError, ValueError):
+    return None
+
+
 def timeline_clock(moment: datetime, tz: Any = None) -> str:
-  return moment.astimezone(tz).strftime("%a %d %b %H:%M")
+  local = timeline_local_time(moment, tz)
+  if local is None:
+    return iso_utc(moment)
+  return local.strftime("%a %d %b %H:%M")
 
 
 def unblock_moment(service: dict[str, Any]) -> datetime | None:
@@ -962,10 +977,12 @@ def timeline_when(moment: datetime, now: datetime) -> str:
 
 
 def timeline_day(moment: datetime, now: datetime, tz: Any) -> str:
-  day = moment.astimezone(tz).date()
-  offset = (day - now.astimezone(tz).date()).days
+  local = timeline_local_time(moment, tz)
+  if local is None:
+    return moment.strftime("%a %d %b UTC")
+  offset = (local.date() - now.astimezone(tz).date()).days
   names = {-1: "Yesterday", 0: "Today", 1: "Tomorrow"}
-  return names.get(offset, moment.astimezone(tz).strftime("%a %d %b"))
+  return names.get(offset, local.strftime("%a %d %b"))
 
 
 def timeline_line(row: dict[str, Any], now: datetime, tz: Any,
@@ -1003,7 +1020,9 @@ def timeline_line(row: dict[str, Any], now: datetime, tz: Any,
   if changed:
     label_style = ("reverse", *label_style)
   when_width, label_width, quota_width, who_width = widths
-  time_of_day = row["moment"].astimezone(tz).strftime("%H:%M")
+  moment = row["moment"]
+  local = timeline_local_time(moment, tz)
+  time_of_day = (local or moment).strftime("%H:%M")
   cells = [
     (timeline_when(row["moment"], now), when_style, when_width),
     (time_of_day, quiet, 5),
@@ -1263,7 +1282,7 @@ def live_document(args: argparse.Namespace, cache_path: Path,
   source_changed = (
     (args.provider == "antigravity" or (
       args.provider == "all" and antigravity_enabled(services)))
-    and antigravity_source() in ("cli", "statusline")
+    and antigravity_source() in (None, "cli", "statusline")
     and not antigravity_source_matches(services.get("antigravity"))
   )
   if not args.cached and (

@@ -6,9 +6,10 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -24,6 +25,9 @@ def bucket(native_id, window, fraction, reset=RESET):
   }
 
 
+EPOCH = "1970-01-01T00:00:00Z"
+
+
 def usage_data():
   return {"groups": [
     {"name": "Gemini Models", "buckets": [
@@ -31,21 +35,17 @@ def usage_data():
       bucket("gemini-5h", "5h", 0.05, "2026-08-20T01:00:00Z"),
     ]},
     {"name": "Claude and GPT models", "buckets": [
-      bucket("3p-weekly", "weekly", 1, "1970-01-01T00:00:00Z"),
+      bucket("3p-weekly", "weekly", 1, EPOCH),
     ]},
   ]}
 
 
-def command_result(command, data, *, turns=0):
+def command_result(command, data, *, turns=0, tokens=0):
   return json.dumps({
-    "status": "SUCCESS", "num_turns": turns, "usage": {"total_tokens": 0},
+    "status": "SUCCESS", "num_turns": turns, "usage": {"total_tokens": tokens},
     "command": {"name": command, "data": data},
     "response": "excluded fixture diagnostic",
   })
-
-
-def registry(*commands):
-  return command_result("help", {"commands": [{"name": n} for n in commands]})
 
 
 class AntigravityQuotaTests(unittest.TestCase):
@@ -64,8 +64,42 @@ class AntigravityQuotaTests(unittest.TestCase):
     self.cache_root.start()
     self.addCleanup(self.cache_root.stop)
 
+  def record(self, at=NOW):
+    payload = {
+      "product": "antigravity", "email": "fixture@example.test",
+      "quota": {"gemini-weekly": {
+        "remaining_fraction": 0.42, "reset_time": RESET,
+      }},
+    }
+    with patch.object(AGENT_QUOTA, "utc_now", return_value=at):
+      AGENT_QUOTA.record_antigravity_statusline(io.BytesIO(
+        json.dumps(payload).encode("utf-8"),
+      ))
+
+  @contextlib.contextmanager
+  def cli(self, usage, credits=None, *, version="1.5.18"):
+    def run(executable, arguments, timeout):
+      if arguments == ["--version"]:
+        return version
+      return {
+        "/help": command_result("help", {"commands": [
+          {"name": "usage"}, {"name": "credits"},
+        ]}),
+        "/usage": usage,
+        "/credits": credits or command_result("credits", {"remaining_credits": 0}),
+      }[arguments[arguments.index("-p") + 1]]
+
+    with patch.object(AGENT_QUOTA.shutil, "which", return_value=str(self.agy)), \
+        patch.object(AGENT_QUOTA, "agy_run", side_effect=run) as probe:
+      yield probe
+
+  def assert_commands(self, run, *commands):
+    arguments = [call.args[1] for call in run.call_args_list]
+    self.assertEqual([args[args.index("-p") + 1] if "-p" in args else args[0]
+                      for args in arguments], list(commands))
+
   def test_missing_cli_is_unavailable(self):
-    with patch.object(AGENT_QUOTA.subprocess, "run") as run:
+    with patch.object(AGENT_QUOTA.subprocess, "Popen") as run:
       service = AGENT_QUOTA.get_antigravity(now=NOW, executable="")
     run.assert_not_called()
     self.assertEqual(service["service_id"], "antigravity")
@@ -73,15 +107,14 @@ class AntigravityQuotaTests(unittest.TestCase):
     self.assertIsNone(service["account"])
 
   def test_headless_query_is_unbound_and_renders_separate_buckets(self):
-    results = [
-      "1.5.18\n", registry("usage", "credits"),
+    with self.cli(
       command_result("usage", usage_data()),
       command_result("credits", {"remaining_credits": 0, "upgrade_uri": "discard"}),
-    ]
-    with patch.object(AGENT_QUOTA.shutil, "which", return_value=str(self.agy)), \
-        patch.object(AGENT_QUOTA, "agy_run", side_effect=results) as run:
+      version="1.5.25",
+    ) as run:
       service = AGENT_QUOTA.get_antigravity(now=NOW)
-    self.assertEqual(run.call_count, 4)
+    self.assertEqual(service["data_status"], "complete")
+    self.assert_commands(run, "/usage", "/credits")
     self.assertEqual(service["identity_status"], "unverified")
     self.assertIsNone(service["account"])
     self.assertEqual(service["credits"][0]["balance"], "0")
@@ -106,72 +139,325 @@ class AntigravityQuotaTests(unittest.TestCase):
     tmux = strip_tmux_styles(AGENT_STATUS.render_tmux(document, 160, now=NOW))
     self.assertIn("Agy G5h·5%", tmux)
 
-  def test_unsupported_version_never_invokes_print_mode(self):
-    with patch.object(AGENT_QUOTA.shutil, "which", return_value=str(self.agy)), \
-        patch.object(AGENT_QUOTA, "agy_run", return_value="1.5.23\n") as run:
-      service = AGENT_QUOTA.get_antigravity(now=NOW)
-    self.assertEqual(run.call_count, 1)
-    self.assertEqual(run.call_args.args[1:], (["--version"], 5))
-    self.assertEqual(service["refresh"]["error"]["code"],
-                     "antigravity_usage_unsupported")
-
-  def test_missing_handler_never_turns_usage_into_a_prompt(self):
-    results = ["1.5.17\n", registry()]
-    with patch.object(AGENT_QUOTA.shutil, "which", return_value=str(self.agy)), \
-        patch.object(AGENT_QUOTA, "agy_run", side_effect=results) as run:
-      service = AGENT_QUOTA.get_antigravity(now=NOW)
-    self.assertEqual(run.call_count, 2)
-    self.assertIn("/help", run.call_args.args[1])
-    self.assertEqual(service["data_status"], "unavailable")
-
-  def test_credits_are_independent_of_quota_results(self):
+  def test_invalid_usage_is_refused_and_skipped_on_next_refresh(self):
     malformed = usage_data()
-    malformed["groups"][0]["buckets"] = [
-      bucket("gemini-weekly", "weekly", 0.5, "0001-01-01T00:00:00+01:00"),
-    ]
-    results = [
-      "1.5.18\n", registry("usage", "credits"),
-      command_result("usage", malformed),
-      command_result("credits", {"remaining_credits": 0}),
-    ]
-    with patch.object(AGENT_QUOTA.shutil, "which", return_value=str(self.agy)), \
-        patch.object(AGENT_QUOTA, "agy_run", side_effect=results) as run:
-      service = AGENT_QUOTA.get_antigravity(now=NOW)
-    self.assertEqual(run.call_count, 4)
-    self.assertEqual(service["data_status"], "partial")
-    self.assertEqual(service["credits"][0]["balance"], "0")
+    malformed["groups"][0]["buckets"][0]["reset_time"] = (
+      "0001-01-01T00:00:00+01:00"
+    )
+    for label, response in {
+      "non-json": "{",
+      "missing groups": command_result("usage", {}),
+      "empty buckets": command_result("usage", {"groups": [{"buckets": []}]}),
+      "invalid bucket among valid ones": command_result("usage", malformed),
+      "nonzero turns": command_result("usage", usage_data(), turns=1),
+      "nonzero tokens": command_result("usage", usage_data(), tokens=1),
+      "wrong command": command_result("other", usage_data()),
+    }.items():
+      with self.subTest(label=label):
+        # Give each case a distinct executable to avoid an earlier refusal.
+        self.agy.write_text(label)
+        with self.cli(response) as run:
+          first = AGENT_QUOTA.get_antigravity(now=NOW)
+          second = AGENT_QUOTA.get_antigravity(now=NOW + timedelta(minutes=6))
+        for service in (first, second):
+          self.assertEqual(service["data_status"], "unavailable")
+          self.assertEqual(service["limits"], [])
+          self.assertEqual(service["refresh"]["error"]["code"],
+                           "antigravity_usage_failed")
+        self.assert_commands(run, "/usage")
 
-  def test_executable_replacement_does_not_bypass_version_gate(self):
+  def test_cli_requires_window_but_statusline_can_omit_it(self):
+    self.record()
+    self.assertEqual(AGENT_QUOTA.get_antigravity(now=NOW)["source_mode"],
+                     "statusline")
+    data = usage_data()
+    del data["groups"][0]["buckets"][0]["window"]
+    with self.cli(command_result("usage", data)) as run, \
+        patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "cli"}):
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    self.assertEqual(service["refresh"]["error"]["code"],
+                     "antigravity_usage_failed")
+    self.assert_commands(run, "/usage")
+
+  def test_failed_probe_can_retry_when_cooldown_expires(self):
+    with self.cli(command_result("usage", {})) as run:
+      AGENT_QUOTA.get_antigravity(now=NOW)
+      AGENT_QUOTA.get_antigravity(now=NOW + timedelta(hours=1))
+    self.assert_commands(run, "/usage", "/usage")
+
+  def test_credits_need_their_own_command_result_and_balance(self):
+    for result in (
+      command_result("other", {"remaining_credits": 2}),
+      command_result("credits", {"remaining_credits": 2}, tokens=1),
+      command_result("credits", {"remaining_credits": True}),
+      command_result("credits", {}),
+    ):
+      with self.subTest(result=result), \
+          self.cli(command_result("usage", usage_data()), result) as run:
+        self.agy.write_text(result, encoding="utf-8")
+        service = AGENT_QUOTA.get_antigravity(now=NOW)
+        self.assertEqual(service["data_status"], "complete")
+        self.assertEqual(service["credits"], [])
+        self.assert_commands(run, "/usage", "/credits")
+
+  def test_failed_credits_cool_down_independently_of_usage(self):
+    credits = command_result("credits", {"remaining_credits": 2}, turns=1)
+    with self.cli(command_result("usage", usage_data()), credits) as run:
+      for elapsed in (0, 5, 60):
+        service = AGENT_QUOTA.get_antigravity(
+          now=NOW + timedelta(minutes=elapsed),
+        )
+        self.assertEqual(service["data_status"], "complete")
+        self.assertEqual(service["credits"], [])
+    self.assert_commands(run, "/usage", "/credits", "/usage", "/usage", "/credits")
+
+  def test_probe_cache_write_failure_prevents_dispatch(self):
+    with self.cli(command_result("usage", {})) as run, \
+        patch.object(AGENT_QUOTA, "write_cache", side_effect=PermissionError):
+      for elapsed in (0, 5):
+        service = AGENT_QUOTA.get_antigravity(
+          now=NOW + timedelta(minutes=elapsed),
+        )
+        self.assertEqual(service["refresh"]["error"]["code"],
+                         "antigravity_usage_cache_failed")
+    run.assert_not_called()
+
+  def test_deadline_survives_failure_to_clear_after_success(self):
+    write = AGENT_QUOTA.write_cache
+    writes = 0
+
+    def write_once(path, data):
+      nonlocal writes
+      writes += 1
+      if writes > 1:
+        raise PermissionError
+      write(path, data)
+
+    with self.cli(command_result("usage", usage_data())) as run, \
+        patch.object(AGENT_QUOTA, "write_cache", side_effect=write_once):
+      first = AGENT_QUOTA.get_antigravity(now=NOW)
+      second = AGENT_QUOTA.get_antigravity(now=NOW + timedelta(minutes=5))
+    self.assertEqual(first["data_status"], "complete")
+    self.assertEqual(second["data_status"], "unavailable")
+    self.assert_commands(run, "/usage")
+
+  def test_concurrent_refresh_cannot_probe_during_credits(self):
+    overlapping = []
+
+    def respond(executable, arguments, timeout):
+      if "/usage" in arguments:
+        return command_result("usage", usage_data())
+      if not overlapping:
+        overlapping.append(None)
+        overlapping[0] = AGENT_QUOTA.get_antigravity(
+          now=NOW, executable=str(self.agy),
+        )
+      return command_result("credits", {}, tokens=1)
+
+    with patch.object(AGENT_QUOTA, "agy_run", side_effect=respond) as run:
+      service = AGENT_QUOTA.get_antigravity(now=NOW, executable=str(self.agy))
+    self.assertEqual(service["data_status"], "complete")
+    self.assertEqual(overlapping[0]["refresh"]["error"]["code"],
+                     "antigravity_usage_busy")
+    self.assert_commands(run, "/usage", "/credits")
+
+  def test_probe_cache_evicts_oldest_of_seventeen_failures(self):
+    def respond(executable, arguments, timeout):
+      if "/usage" in arguments:
+        return command_result("usage", usage_data())
+      return command_result("credits", {})
+
+    binaries = [self.agy.with_name(f"agy-{index}") for index in range(17)]
+    with patch.object(AGENT_QUOTA, "agy_run", side_effect=respond) as run:
+      for executable in binaries:
+        executable.touch(mode=0o700)
+        AGENT_QUOTA.get_antigravity(now=NOW, executable=str(executable))
+      run.reset_mock()
+      for executable in (binaries[1], binaries[0]):
+        AGENT_QUOTA.get_antigravity(now=NOW, executable=str(executable))
+    self.assert_commands(run, "/usage", "/usage", "/credits")
+
+  def test_executable_replacement_retries_after_failed_probe(self):
     original = self.agy
     replacement = original.with_suffix(".next")
-    replacement.write_text("unverified executable", encoding="utf-8")
-    original.write_text("verified executable", encoding="utf-8")
+    replacement.write_text("new executable", encoding="utf-8")
+    replacement.chmod(0o700)
+    original.write_text("old executable", encoding="utf-8")
 
     def run(executable, arguments, timeout):
-      self.assertEqual(Path(executable).read_text(), "verified executable")
-      if arguments == ["--version"]:
+      if Path(executable).read_text() == "old executable":
+        self.assertIn("/usage", arguments)
         replacement.replace(original)
-        return "1.5.18\n"
-      self.assertIn("/help", arguments)
-      return registry()
+        self.assertEqual(Path(executable).read_text(), "old executable")
+        return command_result("usage", {})
+      if "/usage" in arguments:
+        return command_result("usage", usage_data())
+      self.assertIn("/credits", arguments)
+      return command_result("credits", {"remaining_credits": 0})
 
     with patch.object(AGENT_QUOTA, "agy_run", side_effect=run) as fake:
-      AGENT_QUOTA.get_antigravity(now=NOW, executable=str(original))
-    self.assertEqual(fake.call_count, 2)
-    self.assertEqual(original.read_text(), "unverified executable")
+      first = AGENT_QUOTA.get_antigravity(now=NOW, executable=str(original))
+      second = AGENT_QUOTA.get_antigravity(now=NOW, executable=str(original))
+    self.assertEqual(first["data_status"], "unavailable")
+    self.assertEqual(second["data_status"], "complete")
+    self.assert_commands(fake, "/usage", "/usage", "/credits")
 
   def test_command_validates_zero_turns_and_ignores_diagnostics(self):
     with patch.object(AGENT_QUOTA, "agy_run",
                       return_value=command_result("usage", usage_data(), turns=1)):
       with self.assertRaisesRegex(ValueError, "Unexpected Antigravity"):
         AGENT_QUOTA.agy_command("agy", "usage")
-    with patch.object(AGENT_QUOTA.subprocess, "run",
-                      return_value=subprocess.CompletedProcess([], 0, "ok")) as run:
-      self.assertEqual(AGENT_QUOTA.agy_run("agy", ["--version"], 5), "ok")
+    script = ("import sys; assert not sys.stdin.buffer.read(); "
+              "print('ignored', file=sys.stderr); sys.stdout.write('ok')")
+    with patch.object(AGENT_QUOTA.subprocess, "Popen",
+                      wraps=subprocess.Popen) as run:
+      self.assertEqual(AGENT_QUOTA.agy_run(sys.executable, ["-c", script], 5), "ok")
     self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
     self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
     self.assertEqual(run.call_args.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"],
                      "true")
+
+  def test_output_limit_counts_utf8_bytes(self):
+    script = "import os; os.write(1, 'é'.encode() * 16)"
+    with patch.object(AGENT_QUOTA, "AGY_MAX_INPUT", 32):
+      self.assertEqual(
+        AGENT_QUOTA.agy_run(sys.executable, ["-c", script], 5), "é" * 16,
+      )
+    with patch.object(AGENT_QUOTA, "AGY_MAX_INPUT", 31):
+      with self.assertRaises(ValueError):
+        AGENT_QUOTA.agy_run(sys.executable, ["-c", script], 5)
+
+  def test_output_over_limit_is_rejected_before_subprocess_exits(self):
+    script = "import os, time; os.write(1, b'x' * 4096); time.sleep(30)"
+    with patch.object(AGENT_QUOTA, "AGY_MAX_INPUT", 128):
+      with self.assertRaises(ValueError):
+        AGENT_QUOTA.agy_run(sys.executable, ["-c", script], 2)
+
+  def test_extreme_reset_can_be_rendered_in_positive_time_zone(self):
+    data = usage_data()
+    first = data["groups"][0]["buckets"][0]
+    first.update(remaining_fraction=0.05, reset_time="9999-12-31T23:59:59Z")
+    with self.cli(command_result("usage", data)):
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    document = {"schema_version": 3, "generated_at": AGENT_QUOTA.iso_utc(NOW),
+                "services": {"antigravity": service}}
+    zone = timezone(timedelta(hours=1))
+    with self.subTest(view="timeline"):
+      rendered = AGENT_QUOTA.render_timeline(document, tz=zone)
+      self.assertIn("Fri 31 Dec UTC", rendered)
+      self.assertIn("23:59", rendered)
+    with self.subTest(view="status"):
+      observation = service["limits"][0]["last_observation"]
+      rendered = AGENT_STATUS.format_observation(
+        observation, now=NOW, local_tz=zone, compact=True,
+      )
+      self.assertEqual(rendered, "5%↻Dec31 23:59 UTC")
+
+  def test_untouched_epoch_windows_show_full_without_a_reset_or_pace(self):
+    data = usage_data()
+    data["groups"][1]["buckets"].append(bucket("3p-5h", "5h", 1, EPOCH))
+    with self.cli(command_result("usage", data)):
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    document = AGENT_QUOTA.reevaluate_document(
+      {"schema_version": 3, "services": {"antigravity": service}}, NOW,
+    )
+    brief = AGENT_QUOTA.render_brief(document)
+    verbose = AGENT_QUOTA.render_verbose(document)
+    limits = [limit for limit in document["services"]["antigravity"]["limits"]
+              if limit["bucket"]["id"] == "3p"]
+    self.assertCountEqual([limit["window"]["label"] for limit in limits],
+                          ["weekly", "5h"])
+    for limit in limits:
+      label = limit["window"]["label"]
+      with self.subTest(window=label):
+        observation = limit["last_observation"]
+        self.assertEqual(observation["remaining_percent"], 100)
+        self.assertIs(observation["window_not_started"], True)
+        self.assertIsNone(observation["reset_at"])
+        self.assertIsNone(limit["pace"]["reset_in_seconds"])
+        self.assertEqual(limit["pace"]["state"], "unknown")
+        self.assertRegex(brief, rf"Claude/GPT {label} +100% +— +Not started")
+        self.assertIn(f"Claude/GPT {label}: 100% remaining", verbose)
+    self.assertFalse(any(
+      "Claude/GPT" in event["quota"]
+      for event in AGENT_QUOTA.timeline_document(document)["events"]
+    ))
+    tmux = strip_tmux_styles(AGENT_STATUS.render_tmux(document, 160, now=NOW))
+    self.assertIn("C/G·100%", tmux)
+
+  def test_cli_rejects_epoch_values_that_only_match_after_rounding(self):
+    for reset, fraction in (
+        (json.dumps(EPOCH), "0.99999999999999999"),
+        ('"1970-01-01T00:00:00.500Z"', "0.25"),
+        ('"1970-01-01T00:00:00.000000001Z"', "1"),
+        ("0.000000001", "1"),
+        ("0.99999999999999999", "0.25"),
+    ):
+      with self.subTest(reset=reset, fraction=fraction):
+        self.agy.write_text(reset + fraction, encoding="utf-8")
+        data = usage_data()
+        data["groups"][1]["buckets"][0].update(
+          reset_time="fixture-reset", remaining_fraction="fixture-fraction",
+        )
+        response = command_result("usage", data).replace(
+          '"fixture-reset"', reset,
+        ).replace('"fixture-fraction"', fraction)
+        with self.cli(response) as run:
+          service = AGENT_QUOTA.get_antigravity(now=NOW)
+        self.assertEqual(service["data_status"], "unavailable")
+        self.assertEqual(service["limits"], [])
+        self.assert_commands(run, "/usage")
+
+  def test_statusline_checks_epoch_before_normalizing_the_capture(self):
+    def record(reset, fraction):
+      payload = {
+        "product": "antigravity", "email": "fixture@example.test",
+        "quota": {"3p-weekly": {
+          "reset_time": reset, "remaining_fraction": "fixture-fraction",
+        }},
+      }
+      raw = json.dumps(payload).replace('"fixture-fraction"', fraction)
+      with patch.object(AGENT_QUOTA, "utc_now", return_value=NOW):
+        AGENT_QUOTA.record_antigravity_statusline(io.BytesIO(raw.encode("utf-8")))
+
+    path = AGENT_QUOTA.statusline_cache_path()
+    for reset, fraction in ((EPOCH, "0.99999999999999999"),
+                            ("1970-01-01T00:00:00.500Z", "0.25")):
+      with self.subTest(reset=reset, fraction=fraction):
+        record(reset, fraction)
+        self.assertFalse(path.exists())
+
+    record("1970-01-01T01:00:00.000+01:00", "1.0000000000000000000")
+    reading = AGENT_QUOTA.get_antigravity(now=NOW)
+    observation = reading["limits"][0]["last_observation"]
+    self.assertEqual(reading["source_mode"], "statusline")
+    self.assertIs(observation["window_not_started"], True)
+    self.assertEqual(observation["remaining_percent"], 100)
+    self.assertIsNone(observation["reset_at"])
+
+  def test_untouched_only_cli_report_exits_successfully(self):
+    data = {"groups": [{"buckets": [
+      bucket("3p-weekly", "weekly", 1, EPOCH),
+      bucket("3p-5h", "5h", 1, EPOCH),
+    ]}]}
+    with self.cli(command_result("usage", data)) as run, \
+        patch.object(AGENT_QUOTA, "utc_now", return_value=NOW):
+      for flags in ([], ["--cached"]):
+        with self.subTest(flags=flags), \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+          status = AGENT_QUOTA.main(["antigravity", "--compact", *flags])
+          service = json.loads(out.getvalue())["services"]["antigravity"]
+          self.assertEqual(len(service["limits"]), 2)
+          self.assertEqual(status, 0)
+    self.assert_commands(run, "/usage", "/credits")
+
+  def test_used_epoch_window_is_refused_even_among_valid_buckets(self):
+    data = usage_data()
+    data["groups"][1]["buckets"][0]["remaining_fraction"] = 0.999
+    with self.cli(command_result("usage", data)) as run:
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    self.assertEqual(service["data_status"], "unavailable")
+    self.assert_commands(run, "/usage")
 
   def test_invalid_disabled_and_duplicate_windows(self):
     rows = usage_data()
@@ -186,6 +472,74 @@ class AntigravityQuotaTests(unittest.TestCase):
                      [("gemini", "5h")])
     self.assertIsNone(AGENT_QUOTA.agy_credit({"remaining_credits": False}, NOW))
     self.assertIsNone(AGENT_QUOTA.agy_credit({"remaining_credits": -1}, NOW))
+
+  def test_auto_prefers_fresh_statusline_then_cli_at_freshness_limit(self):
+    self.record()
+    stale_at = NOW + timedelta(seconds=AGENT_QUOTA.AGY_FRESH_SECONDS)
+    with self.cli(command_result("usage", usage_data())) as run:
+      fresh = AGENT_QUOTA.get_antigravity(now=stale_at - timedelta(seconds=1))
+      self.assertEqual(fresh["source_mode"], "statusline")
+      run.assert_not_called()
+      with patch.object(AGENT_QUOTA, "utc_now", return_value=stale_at), \
+          contextlib.redirect_stdout(io.StringIO()) as out:
+        self.assertEqual(AGENT_QUOTA.main(["antigravity", "--compact"]), 0)
+    self.assert_commands(run, "/usage", "/credits")
+    document = json.loads(out.getvalue())
+    current = document["services"]["antigravity"]
+    self.assertEqual(current["source_mode"], "cli")
+    self.assertIsNone(current["account"])
+    observed = current["limits"][0]["last_observation"]
+    self.assertEqual(observed["observed_at"], AGENT_QUOTA.iso_utc(stale_at))
+    self.assertEqual(observed["freshness"], "fresh")
+    self.assertEqual(observed["remaining_percent"], 65)
+    for source, visible in ((None, True), ("cli", True),
+                            ("statusline", False), ("off", False)):
+      env = {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": source} if source else {}
+      with self.subTest(source=source), patch.dict(os.environ, env), \
+          patch.object(AGENT_STATUS, "default_cache_path", return_value=self.cache), \
+          patch.object(AGENT_STATUS, "trigger_refresh"), \
+          patch.object(AGENT_STATUS, "render_tmux", return_value="") as render:
+        AGENT_STATUS.main(["tmux", "fixture"])
+        self.assertEqual(
+          "antigravity" in render.call_args.args[0]["services"], visible,
+        )
+
+  def test_auto_keeps_stale_statusline_when_cli_is_missing_or_refused(self):
+    self.record()
+    later = NOW + timedelta(minutes=6)
+    missing = AGENT_QUOTA.get_antigravity(now=later, executable="")
+    with self.cli(command_result("usage", {}, turns=1)) as run:
+      refused = AGENT_QUOTA.get_antigravity(now=later)
+      skipped = AGENT_QUOTA.get_antigravity(now=later + timedelta(minutes=1))
+    self.assert_commands(run, "/usage")
+    for service in (missing, refused, skipped):
+      self.assertEqual(service["source_mode"], "statusline")
+      observation = service["limits"][0]["last_observation"]
+      self.assertEqual(observation["observed_at"], AGENT_QUOTA.iso_utc(NOW))
+      self.assertEqual(observation["freshness"], "stale")
+      self.assertEqual(observation["remaining_percent"], 42)
+    self.assertEqual(skipped["warnings"][0]["code"], "antigravity_usage_failed")
+
+  def test_explicit_source_selects_only_the_requested_collector(self):
+    self.record()
+    later = NOW + timedelta(minutes=6)
+    with self.cli(command_result("usage", usage_data())) as run:
+      with patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "statusline"}):
+        statusline = AGENT_QUOTA.get_antigravity(now=later)
+      with patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "off"}):
+        disabled = AGENT_QUOTA.get_antigravity(now=later)
+      run.assert_not_called()
+      with patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "cli"}):
+        cli = AGENT_QUOTA.get_antigravity(now=NOW)
+        with patch.object(AGENT_QUOTA.shutil, "which", return_value=None):
+          missing_cli = AGENT_QUOTA.get_antigravity(now=NOW)
+    self.assertEqual(statusline["source_mode"], "statusline")
+    self.assertEqual(disabled["refresh"]["error"]["code"],
+                     "antigravity_source_disabled")
+    self.assertEqual(cli["source_mode"], "cli")
+    self.assertEqual(missing_cli["refresh"]["error"]["code"],
+                     "antigravity_cli_missing")
+    self.assert_commands(run, "/usage", "/credits")
 
   def test_statusline_binds_only_same_observation_and_keeps_timestamp(self):
     payload = {
@@ -211,8 +565,8 @@ class AntigravityQuotaTests(unittest.TestCase):
     self.assertNotIn("transcript.jsonl", path.read_text())
     self.assertNotIn("fixture raw input", path.read_text())
     self.assertTrue(AGENT_QUOTA.antigravity_enabled({}))
-    self.assertEqual(AGENT_QUOTA.antigravity_source(), "statusline")
-    with patch.object(AGENT_QUOTA.subprocess, "run") as run:
+    with patch.object(AGENT_QUOTA.shutil, "which", return_value=None), \
+        patch.object(AGENT_QUOTA.subprocess, "Popen") as run:
       service = AGENT_QUOTA.get_antigravity(now=later)
       self.assertEqual(service["account"]["observed_at"], AGENT_QUOTA.iso_utc(NOW))
       self.assertEqual(service["account"]["plan"], "unknown")
@@ -273,14 +627,14 @@ class AntigravityQuotaTests(unittest.TestCase):
       },
     })
     with patch.object(AGENT_QUOTA, "utc_now", return_value=NOW), \
-        patch.object(AGENT_QUOTA.subprocess, "run") as run, \
+        patch.object(AGENT_QUOTA.subprocess, "Popen") as run, \
         contextlib.redirect_stdout(io.StringIO()) as out:
       result = AGENT_QUOTA.main(["antigravity", "--cached", "--compact"])
     run.assert_not_called()
     self.assertEqual(result, 0)
     self.assertEqual(list(json.loads(out.getvalue())["services"]), ["antigravity"])
     with patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "off"}), \
-        patch.object(AGENT_QUOTA.subprocess, "run") as run, \
+        patch.object(AGENT_QUOTA.subprocess, "Popen") as run, \
         contextlib.redirect_stdout(io.StringIO()) as out:
       result = AGENT_QUOTA.main(["antigravity", "--cached", "--compact"])
     run.assert_not_called()
@@ -338,7 +692,7 @@ class AntigravityQuotaTests(unittest.TestCase):
     ]:
       data = {"groups": [{"buckets": [
         bucket("gemini-weekly", "weekly", 1),
-        bucket("3p-weekly", "weekly", fraction, "1970-01-01T00:00:00Z"),
+        bucket("3p-weekly", "weekly", fraction, EPOCH if fraction == 1 else RESET),
         bucket("3p-5h", "5h", short),
       ]}]}
       buckets, partial = AGENT_QUOTA.agy_usage(data)
@@ -367,7 +721,7 @@ class AntigravityQuotaTests(unittest.TestCase):
   def test_tmux_partial_five_hour_only_preserves_stale_and_unknown(self):
     data = {"groups": [{"buckets": [
       bucket("gemini-5h", "5h", 0.654, "2026-08-20T01:00:00Z"),
-      bucket("3p-5h", "5h", 0.064, "1970-01-01T00:00:00Z"),
+      bucket("3p-5h", "5h", 0.064, None),
     ]}]}
     buckets, partial = AGENT_QUOTA.agy_usage(data)
     service = AGENT_QUOTA.agy_service(buckets, partial, "agy.statusLine", NOW, NOW)
