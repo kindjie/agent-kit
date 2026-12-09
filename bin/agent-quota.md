@@ -266,8 +266,13 @@ service has a `registration` object containing its `label`, `role` and
 `run`. Quota, pace, recent burn and credits are calculated independently
 for each home. `run: false` marks a home as `[OFF]` in the brief quota and
 credit tables and `off` in tmux. It remains eligible for a read when signed in.
-Tmux keeps all registered labels inside one Codex segment, abbreviating
-their common prefix at narrow widths when each label remains distinct.
+Tmux keeps all registered homes inside one Codex segment. It names each
+home by the shortest abbreviation of its account identity that matches no
+other home, ignoring case: its start, `…`, and its end only when the start
+alone is shared, so `dev` and `dev2` show as `dev` and `d…2`. A name stays
+whole when no abbreviation is shorter. A home with no
+known identity, or one signed in to the same account as another, uses its
+label instead.
 `--hide-cg-above-99` also hides fresh registered Codex readings above
 99% after tmux selects the window to display.
 The Codex switch hint and archived-account timeline entries are replaced
@@ -888,6 +893,8 @@ five-hour window takes over when it is the immediate constraint or the
 only available window for that group. The CLI report shows both windows.
 Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
+Pass `--max-width COLUMNS` to switch to the compact form whenever the wide
+form would be longer than that; the default never switches.
 An exact Unix-epoch reset and a raw remaining fraction of exactly 1
 identify an allowance that has yet to start. The collector checks both
 before formatting timestamps or percentages. The report shows 100%

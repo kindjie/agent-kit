@@ -264,6 +264,34 @@ class AgentStatusTest(unittest.TestCase):
       "Cl·~70%@1h30m (Fab·~47%@1h30m) │ Cx·46% (Spa·100%) │ ",
     )
 
+  def test_tmux_max_width_falls_back_to_the_compact_form(self) -> None:
+    wide = strip_tmux_styles(AGENT_STATUS.render_tmux(report(), 160, now=NOW))
+    narrow = AGENT_STATUS.render_tmux(report(), 80, now=NOW)
+
+    for cap in (None, len(wide)):
+      self.assertEqual(strip_tmux_styles(AGENT_STATUS.render_tmux(
+        report(), 160, now=NOW, max_width=cap)), wide)
+    self.assertEqual(AGENT_STATUS.render_tmux(
+      report(), 160, now=NOW, max_width=len(wide) - 1), narrow)
+
+  def test_unique_abbreviations_shorten_any_number_of_names(self) -> None:
+    unique = AGENT_STATUS.unique_abbreviations
+    self.assertEqual(unique(["ada@example.test", "grace@example.com"]),
+                     ["a…", "g…"])
+    self.assertEqual(
+      unique(["ann@example.test", "ann@example.com", "bob@example.test",
+              "Bea@example.test"]),
+      ["a…t", "a…m", "bo…", "Be…"])
+    self.assertEqual(unique(["solo@example.test"]), ["s…"])
+    # A name another name starts with keeps its ending; "d…" would match
+    # both, and "d…v" saves nothing, so "dev" stays whole.
+    self.assertEqual(unique(["dev", "dev2", "ab", "ac"]),
+                     ["dev", "d…2", "ab", "ac"])
+    self.assertEqual(unique(["build-1", "build-2", "build-10"]),
+                     ["b…1", "b…2", "b…0"])
+    self.assertEqual(unique(["same", "SAME"]), ["same", "SAME"])
+    self.assertEqual(unique([]), [])
+
   def test_tmux_colours_only_actionable_quota_values(self) -> None:
     doc = report()
     codex = doc["services"]["codex"]

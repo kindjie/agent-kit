@@ -193,8 +193,8 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.assertRegex(brief, r"Codex lane-one \[OFF\] +UNKNOWN +— +Unavailable")
     self.assertRegex(brief, r"Codex desktop-demo +90\.00")
     for width, rendered in (
-        ("120", "Codex desktop-demo▲75% lane-one off? │ "),
-        ("80", "Cx desktop-demo▲75% lane-one off? │ ")):
+        ("120", "Codex d…▲75% l… off? │ "),
+        ("80", "Cx d…▲75% l… off? │ ")):
       output = self.cli("tmux", "fixture", width, script="agent-status")
       self.assertEqual(output.returncode, 0, output.stderr.decode())
       self.assertEqual(re.sub(r"#\[[^]]*\]", "", output.stdout.decode()),
@@ -339,7 +339,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
                         script="agent-status")
       self.assertEqual(output.returncode, 0, output.stderr.decode())
       self.assertEqual(re.sub(r"#\[[^]]*\]", "", output.stdout.decode()),
-                       f"{prefix} desktop-demo▲99% │ ")
+                       f"{prefix} d…▲99% │ ")
 
   def test_antigravity_hide_above_99_matches_legacy_raw_threshold(self):
     baseline = self.baseline()
@@ -465,26 +465,32 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
           with (self.root / "pipe-child.lock").open("rb") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-  def test_narrow_tmux_shortens_common_label_prefix(self):
-    inventory = self.inventory()
-    self.document()
+  def test_tmux_names_homes_by_shortest_unique_account_abbreviation(self):
+    self.inventory()
+
+    def status():
+      self.document()
+      results = []
+      for width in ("120", "80"):
+        result = self.cli("tmux", "fixture", width, script="agent-status")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        results.append(re.sub(r"#\[[^]]*\]", "", result.stdout.decode()))
+      return results
+
+    self.settings(**{"desktop-demo-email": "dev@example.test",
+                     "lane-one-email": "dev@example.com"})
+    self.assertEqual(status(), ["Codex d…t▲75% d…m off▲96% │ ",
+                                "Cx d…t▲75% d…m off▲96% │ "])
+    # One login in two homes cannot tell them apart: use the home labels.
+    self.settings(**{"desktop-demo-email": "same@example.test",
+                     "lane-one-email": "same@example.test"})
+    self.assertEqual(status()[0], "Codex d…▲75% l… off▲96% │ ")
     sidecar = json.loads(self.registered_cache.read_bytes())
-    homes = sidecar["homes"]
-    accounts = inventory["accounts"]
-    accounts["demo-desktop"] = accounts.pop("desktop-demo")
-    accounts["demo-lane"] = accounts.pop("lane-one")
-    self.config.write_text(json.dumps(inventory))
-    homes["demo-desktop"] = homes.pop("desktop-demo")
-    homes["demo-desktop"]["registration"]["label"] = "demo-desktop"
-    homes["demo-lane"] = homes.pop("lane-one")
-    homes["demo-lane"]["registration"]["label"] = "demo-lane"
+    sidecar["homes"]["lane-one"]["account"].pop("label")
     self.registered_cache.write_text(json.dumps(sidecar))
-    for width, names in (("120", ("Codex demo-desktop", "demo-lane off")),
-                         ("80", ("Cx desktop", "lane off"))):
-      result = self.cli("tmux", "fixture", width, script="agent-status")
-      output = re.sub(r"#\[[^]]*\]", "", result.stdout.decode())
-      self.assertEqual(result.returncode, 0, result.stderr.decode())
-      self.assertEqual(output, f"{names[0]}▲75% {names[1]}▲96% │ ")
+    result = self.cli("tmux", "fixture", "120", script="agent-status")
+    self.assertEqual(re.sub(r"#\[[^]]*\]", "", result.stdout.decode()),
+                     "Codex s…▲75% l… off▲96% │ ")
 
   def test_probe_does_not_create_the_lane_lock(self):
     self.inventory()

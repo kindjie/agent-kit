@@ -291,5 +291,11 @@ reach a tmux server that is already running, so a lookup by name leaves the
 component blank until the server restarts:
 
 ```tmux
-set -g status-right "#($HOME/bin/agent-kit/claude-ctx.sh #{window_id} #{client_width})"
+set -g status-right-length 120
+set -g status-right "#($HOME/bin/agent-kit/claude-ctx.sh #{window_id} #{client_width} --max-width 120)"
 ```
+
+tmux cuts `status-right` at `status-right-length`, 40 columns by default.
+`--max-width` makes the component switch to its compact form when the wide
+one would be longer; keep it no larger than the length, less anything else
+on the right.

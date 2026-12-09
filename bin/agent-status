@@ -8,6 +8,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -348,6 +349,9 @@ def wide_label(service_id: str, item: dict[str, Any]) -> str:
   return SPECIAL_BUCKET_LABELS.get(name, name)
 
 
+TMUX_STYLE = re.compile(r"#\[[^]]*\]")
+
+
 def tmux_style(
   text: str,
   style: str,
@@ -584,6 +588,62 @@ def tmux_service_group(
   return rendered
 
 
+def unique_abbreviations(names: list[str]) -> list[str]:
+  """Each name as the shortest "start…end" that matches no other name.
+
+  The end is empty unless the start alone matches another name, as with
+  "dev" and "dev2" ("d…2"). Read as a pattern, an abbreviation matches only
+  its own name. Matching ignores case. A name stays whole when no
+  abbreviation is shorter, including when it duplicates another.
+  """
+  folded = [name.casefold() for name in names]
+  shortened = []
+  for index, name in enumerate(folded):
+    others = folded[:index] + folded[index + 1:]
+    original = names[index]
+    chosen = original
+
+    def unique(head: int, tail: int) -> bool:
+      start, end = name[:head], name[len(name) - tail:]
+      return not any(
+        len(other) >= head + tail and other.startswith(start)
+        and other.endswith(end) for other in others)
+
+    # The shortest abbreviation wins; at equal length, the shorter end.
+    for size in range(2, len(name)):
+      fit = next(((size - 1 - tail, tail) for tail in range(size - 1)
+                  if unique(size - 1 - tail, tail)), None)
+      if fit is not None:
+        head, tail = fit
+        chosen = f"{original[:head]}…{original[len(original) - tail:]}"
+        break
+    shortened.append(chosen)
+  return shortened
+
+
+def home_identities(
+  homes: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> list[str]:
+  """The account identity of each home, or its label where that is unknown.
+
+  A login shared by several homes cannot tell them apart, so those homes
+  fall back to their labels too.
+  """
+  identities = []
+  for service, registration in homes:
+    account = service.get("account")
+    label = account.get("label") if isinstance(account, dict) else None
+    identities.append(label.strip() if isinstance(label, str)
+                      and label.strip() else None)
+  folded = [value.casefold() if value else None for value in identities]
+  return [
+    value if value and folded.count(folded[index]) == 1
+    else registration["label"]
+    for index, (value, (_, registration))
+    in enumerate(zip(identities, homes))
+  ]
+
+
 def tmux_codex_homes(report, now, wide, hide_cg_above_99):
   desktop = report["services"].get("codex")
   homes = [(service, codex_home_registration(service))
@@ -593,11 +653,7 @@ def tmux_codex_homes(report, now, wide, hide_cg_above_99):
            if registration]
   if not homes:
     return tmux_service_group(report, "codex", now=now, wide=wide)
-  labels = [registration["label"] for _, registration in homes]
-  prefix = os.path.commonprefix(labels) if not wide and len(labels) > 1 else ""
-  shortened = [label[len(prefix):] for label in labels]
-  if all(shortened) and len(set(shortened)) == len(labels):
-    labels = shortened
+  labels = unique_abbreviations(home_identities(homes))
   entries = []
   for (service, registration), label in zip(homes, labels):
     if registration.get("run") is False:
@@ -617,9 +673,17 @@ def render_tmux(
   *,
   now: datetime | None = None,
   hide_cg_above_99: bool = False,
+  max_width: int | None = None,
 ) -> str:
+  """The tmux component, compact when the wide form exceeds max_width."""
   observed_now = now or utc_now()
   wide = width >= 120
+  if wide and max_width is not None:
+    rendered = render_tmux(report, width, now=observed_now,
+                           hide_cg_above_99=hide_cg_above_99)
+    if len(TMUX_STYLE.sub("", rendered)) <= max_width:
+      return rendered
+    wide = False
   groups = [
     (tmux_codex_homes(report, observed_now, wide, hide_cg_above_99)
      if service_id == "codex" and valid_report(report) and "codex_homes" in report
@@ -685,6 +749,9 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("width", nargs="?", type=int, default=120)
   parser.add_argument("--hide-cg-above-99", action="store_true",
                       help="hide the tmux C/G entry above 99%% remaining")
+  parser.add_argument("--max-width", type=int, metavar="COLUMNS",
+                      help="use the compact tmux form when the wide form "
+                      "is longer than COLUMNS")
   args = parser.parse_args(argv)
   cache = default_cache_path()
   inventory = codex_inventory() if args.mode == "tmux" and args.window else None
@@ -723,6 +790,7 @@ def main(argv: list[str] | None = None) -> int:
     report,
     args.width,
     hide_cg_above_99=args.hide_cg_above_99,
+    max_width=args.max_width,
   )
   if rendered:
     print(rendered, end="")
