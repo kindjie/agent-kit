@@ -378,7 +378,7 @@ class AgentStatusTest(unittest.TestCase):
 
     self.assertEqual(
       wide,
-      f"Claude 5h ·9% reset {when} (Fable ·~47%@1h30m) │ "
+      f"Claude 5h ·9%↻{when} (Fable ·~47%@1h30m) │ "
       "Codex ·46% (Spark ·100%) │ ",
     )
     self.assertEqual(
@@ -396,7 +396,7 @@ class AgentStatusTest(unittest.TestCase):
 
     rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
 
-    self.assertIn("Claude ·~70%@1h30m (Fable 5h ·9% reset ", rendered)
+    self.assertIn("Claude ·~70%@1h30m (Fable 5h ·9%↻", rendered)
 
   def test_tmux_keeps_weekly_unless_session_window_is_the_constraint(
     self,
@@ -444,7 +444,7 @@ class AgentStatusTest(unittest.TestCase):
     # active one before its value and the other one in place of "alt".
     self.assertEqual(
       wide,
-      f"Claude a…·~70%@1h30m (Fable ·~47%@1h30m) s… reset {when} │ "
+      f"Claude a…·~70%@1h30m (Fable ·~47%@1h30m) s…↻{when} │ "
       "Codex a…·46% (Spark ·100%) │ ",
     )
     self.assertEqual(
@@ -466,7 +466,7 @@ class AgentStatusTest(unittest.TestCase):
     doc["claude_accounts"]["soon-cl"]["account"].pop("label")
     rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
     self.assertIn("Claude a…·~70%", rendered)
-    self.assertIn(") alt reset ", rendered)
+    self.assertIn(") alt↻", rendered)
 
   def test_tmux_leaves_a_lone_registered_codex_home_unnamed(self) -> None:
     doc = report()
@@ -500,7 +500,7 @@ class AgentStatusTest(unittest.TestCase):
 
     rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
 
-    self.assertNotIn(" reset ", rendered)
+    self.assertNotIn("↻", rendered)
     self.assertNotIn(" ready", rendered)
 
   def test_tmux_shows_alt_ready_when_an_inactive_account_refilled(
@@ -517,7 +517,7 @@ class AgentStatusTest(unittest.TestCase):
     narrow = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 80, now=NOW))
 
     self.assertIn("#[fg=green,nodim] r… ready", wide)
-    self.assertNotIn("reset", strip_tmux_styles(wide))  # ready outranks it
+    self.assertNotIn("↻", strip_tmux_styles(wide))  # ready outranks it
     self.assertIn("r…✓", narrow)
     self.assertNotIn("ready-cl", wide)
 
@@ -564,7 +564,7 @@ class AgentStatusTest(unittest.TestCase):
 
     rendered = AGENT_STATUS.render_tmux(doc, 160, now=NOW)
 
-    self.assertIn("#[fg=colour8,dim] s… reset ", rendered)
+    self.assertIn("#[fg=colour8,dim] s…↻", rendered)
     self.assertNotIn("example.com", rendered)
     self.assertNotIn("soon-cl", rendered)
 
@@ -593,6 +593,40 @@ class AgentStatusTest(unittest.TestCase):
 
     self.assertEqual(near_text, "12% ↻23:00")
     self.assertEqual(far_text, "70%")
+
+  def test_reset_shows_when_low_or_when_a_surplus_is_about_to_expire(
+    self,
+  ) -> None:
+    soon, later = "2026-08-20T03:30:00Z", "2026-08-20T10:00:00Z"
+    cases = (
+      # (remaining, reset, pace state, shown)
+      (15, later, None, True),          # low: always shown
+      (20, later, "on_pace", True),
+      (31, soon, "surplus", True),      # surplus about to expire
+      (30, soon, "surplus", False),     # not much left to waste
+      (90, soon, "on_pace", False),     # no surplus
+      (90, soon, None, False),
+      (90, later, "surplus", False),    # reset beyond 12 hours
+    )
+    for remaining, reset, state, shown in cases:
+      with self.subTest(remaining=remaining, reset=reset, state=state):
+        doc = report()
+        item = doc["services"]["codex"]["limits"][0]
+        item["last_observation"] = observation(remaining, reset_at=reset)
+        if state:
+          item["pace"] = {"state": state}
+        rendered = strip_tmux_styles(
+          AGENT_STATUS.render_tmux(doc, 160, now=NOW))
+        self.assertEqual("↻" in rendered.split("Codex")[1], shown, rendered)
+        self.assertNotIn(" reset ", rendered)
+    # A burn that empties the bucket before its reset is not a surplus.
+    doc = report()
+    item = doc["services"]["codex"]["limits"][0]
+    item["last_observation"] = observation(90, reset_at=soon)
+    item["pace"] = {"state": "surplus"}
+    item["burn"] = {"exhausts_before_reset": True}
+    self.assertNotIn("↻", strip_tmux_styles(
+      AGENT_STATUS.render_tmux(doc, 160, now=NOW)).split("Codex")[1])
 
   def test_failed_service_shows_unknown_instead_of_vanishing(self) -> None:
     doc = report()

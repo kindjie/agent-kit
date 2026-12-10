@@ -35,6 +35,11 @@ PACE_GLYPHS = {
 PACE_UNKNOWN_GLYPH = "·"
 SESSION_TAKEOVER_BELOW_PERCENT = 10
 INACTIVE_RESET_HORIZON = timedelta(hours=36)
+# A reset is shown when little remains, or when a surplus worth using is
+# about to expire unused.
+RESET_LOW_PERCENT = 20
+RESET_SOON = timedelta(hours=12)
+RESET_SURPLUS_ABOVE_PERCENT = 30
 ACCOUNT_ARCHIVES = {
   "claude_code": "claude_accounts",
   "codex": "codex_accounts",
@@ -167,7 +172,12 @@ def format_observation(
   local_tz: tzinfo | None = None,
   compact: bool,
   whole_percent: bool = False,
+  surplus: bool = False,
 ) -> str:
+  """The remaining percentage, marked when stale, with `↻` and the reset
+  time when RESET_LOW_PERCENT or less remains, or when `surplus` (the
+  bucket is ahead of pace) holds more than RESET_SURPLUS_ABOVE_PERCENT
+  that expires within RESET_SOON."""
   if not isinstance(observation, dict):
     return "?"
   remaining = percentage(observation.get("remaining_percent"))
@@ -190,8 +200,9 @@ def format_observation(
 
   reset = parse_timestamp(observation.get("reset_at"))
   if reset is not None:
-    reset_in = reset - now
-    if remaining <= 20 or reset_in <= timedelta(hours=12):
+    expiring = (surplus and remaining > RESET_SURPLUS_ABOVE_PERCENT
+                and reset - now <= RESET_SOON)
+    if remaining <= RESET_LOW_PERCENT or expiring:
       result += f"↻{reset_text(reset, now, local_tz)}"
       if not compact:
         result = result.replace("↻", " ↻", 1)
@@ -319,6 +330,7 @@ def render_claude(
       item.get("last_observation"),
       now=observed_now,
       compact=False,
+      surplus=pace_state(item, now=observed_now) == "surplus",
     )
     parts.append(f"{label} {value}")
   return " · ".join(parts)
@@ -364,17 +376,16 @@ def format_tmux_observation(
   observation: dict[str, Any] | None,
   *,
   now: datetime,
-  wide: bool,
   whole_percent: bool = False,
+  surplus: bool = False,
 ) -> str:
   rendered = format_observation(
     observation,
     now=now,
     compact=True,
     whole_percent=whole_percent,
+    surplus=surplus,
   )
-  if wide:
-    rendered = rendered.replace("↻", " reset ")
   if not isinstance(observation, dict):
     return tmux_style(rendered, "fg=yellow,nodim")
 
@@ -404,28 +415,36 @@ def format_tmux_observation(
   return rendered.replace(token, styled, 1)
 
 
+def pace_state(item: dict[str, Any], *, now: datetime) -> str | None:
+  """"burning" when the recent burn exhausts the bucket before its reset,
+  otherwise its PACE_GLYPHS state; None when pace is unknown or the stored
+  period is no longer current."""
+  observation = item.get("last_observation")
+  if not isinstance(observation, dict):
+    return None
+  if observation_state(observation, now)[1] != "current":
+    return None
+  burn = item.get("burn")
+  if isinstance(burn, dict) and burn.get("exhausts_before_reset") is True:
+    return "burning"
+  pace = item.get("pace")
+  state = pace.get("state") if isinstance(pace, dict) else None
+  return state if state in PACE_GLYPHS else None
+
+
 def pace_indicator(item: dict[str, Any], *, now: datetime) -> str:
   """One glyph per bucket: red ▼ behind (reversed when the recent burn
   exhausts it before the reset), blue ▲ surplus, dim ● on pace, dim ·
   when pace is unknown or the stored period is no longer current."""
-  dim = tmux_style(PACE_UNKNOWN_GLYPH, "fg=colour8,dim")
-  observation = item.get("last_observation")
-  if not isinstance(observation, dict):
-    return dim
-  _, relation = observation_state(observation, now)
-  if relation != "current":
-    return dim
-  burn = item.get("burn")
-  if isinstance(burn, dict) and burn.get("exhausts_before_reset") is True:
+  state = pace_state(item, now=now)
+  if state == "burning":
     return tmux_style(
       PACE_GLYPHS["behind"][0],
       "fg=red,nodim,reverse",
       "fg=colour8,dim,noreverse",
     )
-  pace = item.get("pace")
-  state = pace.get("state") if isinstance(pace, dict) else None
-  if state not in PACE_GLYPHS:
-    return dim
+  if state is None:
+    return tmux_style(PACE_UNKNOWN_GLYPH, "fg=colour8,dim")
   glyph, style = PACE_GLYPHS[state]
   return tmux_style(glyph, style)
 
@@ -552,8 +571,8 @@ def tmux_service_group(
     value = format_tmux_observation(
       observation,
       now=now,
-      wide=wide,
       whole_percent=antigravity,
+      surplus=pace_state(item, now=now) == "surplus",
     )
     indicator = pace_indicator(item, now=now)
     return f"{label}{gap}{indicator}{value}"
@@ -596,7 +615,7 @@ def tmux_service_group(
   elif soonest is not None:
     when = reset_text(soonest[0], now, None)
     rendered += tmux_style(
-      f" {alt_name(soonest[1])}{' reset ' if wide else '↻'}{when}",
+      f" {alt_name(soonest[1])}↻{when}",
       "fg=colour8,dim",
     )
   return rendered
