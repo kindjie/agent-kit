@@ -225,14 +225,14 @@ capacity, reset, pace, and recent burn; percentage alone is insufficient.
 Use `--agents` when thread usage or work context affects the decision.
 
 Choose model, effort, tier, and concurrency for useful throughput while
-preserving required quality, validation, and authorization. If recent burn is
-too high or an applicable bucket is behind pace, reduce optional consumption
-and assess other suitable allocations. If capacity is surplus, increase
-only useful authorized work; do not invent tasks. Reassess at meaningful
-checkpoints. When Codex homes are registered, use the relevant home label
-and its own fresh reading. An archived account in single-home mode needs
-a live check after the owner switches. Leave account selection and
-credentials to the owner.
+preserving required quality, validation, and authorization. If recent burn
+is too high or an applicable bucket is behind pace, reduce optional
+consumption and assess other suitable allocations. If capacity is surplus,
+increase only useful authorized work; do not invent tasks. Reassess at
+meaningful checkpoints. When Codex homes are registered, use the relevant
+home's own fresh reading; reports name each home by its account. An archived
+account in single-home mode needs a live check after the owner switches.
+Leave account selection and credentials to the owner.
 
 Purchased credits are separate from subscription quota. Consider balance,
 recent burn, and estimated time until empty before continuing credit-backed

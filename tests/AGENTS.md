@@ -339,9 +339,10 @@ display after empty or failed reads. The lane deadline fixture exercises
 slow successive RPCs and a descendant that keeps a pipe open. History
 tests cover separate homes with identical quota IDs, login changes and
 fresh enrollment with legacy history present. Display cases cover OFF
-credit rows, timeline labels, tmux widths, tmux names cut to the shortest
-unique account abbreviation (falling back to home labels for a shared or
-missing login), and the raw above-99 threshold for registered homes and
+credit rows, homes named by their shortest unique account abbreviation in
+the brief, timeline text and tmux (falling back to home labels for a shared
+or missing login), full identities in the account lines and timeline JSON,
+tmux widths, and the raw above-99 threshold for registered homes and
 Antigravity.
 With the `ca18091` Git object available, it compares no-inventory CLI output
 and cache bytes, checks the actual home of an explicit custom-home probe,
@@ -520,12 +521,13 @@ periods), stale and historical markers, reset formatting, a 5h window
 replacing its bucket's weekly one when about to run out (below 10%, not at 10%
 or on burn alone, weekly lower, ended period), the soonest inactive-account
 weekly reset within 36 hours (excluding the active, full, mismatched, passed,
-and session entries), `alt ready` once an inactive account's `ready_at` has
-passed since its check (outranking an upcoming reset, never naming the
-account), the compact fallback past `--max-width`, shortest unique
-`start…end` abbreviations for any number of names, skipping limits with
-malformed buckets,
-`?` for a
+and session entries), `<name> ready` once an inactive account's `ready_at`
+has passed since its check (outranking an upcoming reset), short names for
+the active and inactive accounts only when a service has several (`alt`
+for an unknown identity), no name for a lone registered Codex home, the
+compact fallback past `--max-width`, shortest unique `start…end`
+abbreviations for any number of names, skipping limits with malformed
+buckets, `?` for a
 present service with no limits (and omission of an absent one), no background
 refresh while one holds the cache lock, and schema rejection.
 

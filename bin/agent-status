@@ -19,9 +19,9 @@ from typing import Any
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_quota_accounts import (
-  alternate_accounts, codex_home_registration, codex_inventory,
-  codex_lane_services, load_registered_cache, reconcile_codex_homes,
-  registered_cache_path,
+  account_identity, account_names, alternate_accounts, codex_home_names,
+  codex_inventory, load_registered_cache, reconcile_codex_homes,
+  registered_cache_path, registered_codex_homes, unique_abbreviations,
 )
 
 
@@ -435,14 +435,15 @@ def inactive_reset(
   service_id: str,
   *,
   now: datetime,
-) -> datetime | None:
+) -> tuple[datetime, dict[str, Any]] | None:
   """Soonest weekly reset, within the horizon, among archived accounts other
-  than the one the service last checked. Snapshots already full gain nothing
-  from a reset, so they are skipped. These are last observations of accounts
-  that are not queried, never claims about them now."""
+  than the one the service last checked, with that account. Snapshots
+  already full gain nothing from a reset, so they are skipped. These are
+  last observations of accounts that are not queried, never claims about
+  them now."""
   if service_id not in ACCOUNT_ARCHIVES or not valid_report(report):
     return None
-  soonest: datetime | None = None
+  soonest: tuple[datetime, dict[str, Any]] | None = None
   for service in alternate_accounts(
       report, service_id, ACCOUNT_ARCHIVES[service_id]):
     for item in limits_of(service):
@@ -457,8 +458,8 @@ def inactive_reset(
         continue
       if not now < reset <= now + INACTIVE_RESET_HORIZON:
         continue
-      if soonest is None or reset < soonest:
-        soonest = reset
+      if soonest is None or reset < soonest[0]:
+        soonest = (reset, service)
   return soonest
 
 
@@ -467,13 +468,13 @@ def inactive_ready(
   service_id: str,
   *,
   now: datetime,
-) -> bool:
-  """Whether an archived account other than the active one is likely
+) -> dict[str, Any] | None:
+  """An archived account other than the active one that is likely
   available again: agent-quota records `ready_at`, the moment it refills
   (or its last spent account-wide bucket resets), and that moment passed
-  after the account was last checked. Never names the account."""
+  after the account was last checked."""
   if service_id not in ACCOUNT_ARCHIVES or not valid_report(report):
-    return False
+    return None
   for service in alternate_accounts(
       report, service_id, ACCOUNT_ARCHIVES[service_id]):
     ready = parse_timestamp(service.get("ready_at"))
@@ -482,8 +483,8 @@ def inactive_ready(
       account.get("observed_at") if isinstance(account, dict) else None)
     if ready is not None and ready <= now and (
         observed is None or observed < ready):
-      return True
-  return False
+      return service
+  return None
 
 
 def tmux_service_group(
@@ -520,7 +521,7 @@ def tmux_service_group(
     unknown = tmux_style("?", "fg=yellow,nodim")
     return f"{name}{' ' if wide and not home_label else ''}{unknown}"
 
-  def item_text(item: dict[str, Any]) -> str:
+  def item_text(item: dict[str, Any], name: str = "") -> str:
     bucket_id = item["bucket"].get("id")
     if antigravity:
       label = ANTIGRAVITY_BUCKET_LABELS.get(bucket_id, "?")
@@ -530,12 +531,16 @@ def tmux_service_group(
       label = wide_label(service_id, item)
     else:
       label = abbreviation(service_id, item)
+    # A named account keeps its name next to the value it describes.
+    gap = " " if spaced and not name else ""
+    if name:
+      label += f" {name}"
     session = sessions.get(bucket_id)
     if item["window"].get("label") == "weekly" and session_takeover(
         item, session, now):
       item = session
     if item["window"].get("label") == "5h":
-      label += " 5h" if spaced else "5h"
+      label += " 5h" if spaced or name else "5h"
     observation = item.get("last_observation")
     if hide_cg_above_99 and isinstance(observation, dict):
       raw = observation.get("remaining_percent")
@@ -551,7 +556,7 @@ def tmux_service_group(
       whole_percent=antigravity,
     )
     indicator = pace_indicator(item, now=now)
-    return f"{label}{' ' if spaced else ''}{indicator}{value}"
+    return f"{label}{gap}{indicator}{value}"
 
   if antigravity:
     entries = list(filter(None, map(item_text, items)))
@@ -562,8 +567,11 @@ def tmux_service_group(
   primary = next((item for item in items
                   if item["bucket"].get("scope_kind") == "account"), None)
   specials = [item for item in items if item is not primary]
+  names = {} if home_label else service_account_names(report, service_id)
+  services = report["services"] if valid_report(report) else {}
+  active = account_identity(services.get(service_id))
   if primary is not None:
-    rendered = item_text(primary)
+    rendered = item_text(primary, names.get((active or "").casefold(), ""))
   else:
     rendered = home_label or SERVICE_LABELS[service_id][0 if wide else 1]
   special_entries = [value for item in specials if (value := item_text(item))]
@@ -573,87 +581,58 @@ def tmux_service_group(
     rendered += f" ({value})"
   if home_label:
     return rendered
-  reset = inactive_reset(report, service_id, now=now)
-  if inactive_ready(report, service_id, now=now):
+  def alt_name(service: dict[str, Any]) -> str:
+    identity = account_identity(service)
+    name = names.get(identity.casefold(), "") if identity else ""
+    return name if name and identity != active else "alt"
+
+  ready = inactive_ready(report, service_id, now=now)
+  soonest = inactive_reset(report, service_id, now=now)
+  if ready is not None:
     rendered += tmux_style(
-      f" alt{' ready' if wide else '✓'}",
+      f" {alt_name(ready)}{' ready' if wide else '✓'}",
       "fg=green,nodim",
     )
-  elif reset is not None:
-    when = reset_text(reset, now, None)
+  elif soonest is not None:
+    when = reset_text(soonest[0], now, None)
     rendered += tmux_style(
-      f" alt{' reset ' if wide else '↻'}{when}",
+      f" {alt_name(soonest[1])}{' reset ' if wide else '↻'}{when}",
       "fg=colour8,dim",
     )
   return rendered
 
 
-def unique_abbreviations(names: list[str]) -> list[str]:
-  """Each name as the shortest "start…end" that matches no other name.
-
-  The end is empty unless the start alone matches another name, as with
-  "dev" and "dev2" ("d…2"). Read as a pattern, an abbreviation matches only
-  its own name. Matching ignores case. A name stays whole when no
-  abbreviation is shorter, including when it duplicates another.
-  """
-  folded = [name.casefold() for name in names]
-  shortened = []
-  for index, name in enumerate(folded):
-    others = folded[:index] + folded[index + 1:]
-    original = names[index]
-    chosen = original
-
-    def unique(head: int, tail: int) -> bool:
-      start, end = name[:head], name[len(name) - tail:]
-      return not any(
-        len(other) >= head + tail and other.startswith(start)
-        and other.endswith(end) for other in others)
-
-    # The shortest abbreviation wins; at equal length, the shorter end.
-    for size in range(2, len(name)):
-      fit = next(((size - 1 - tail, tail) for tail in range(size - 1)
-                  if unique(size - 1 - tail, tail)), None)
-      if fit is not None:
-        head, tail = fit
-        chosen = f"{original[:head]}…{original[len(original) - tail:]}"
-        break
-    shortened.append(chosen)
-  return shortened
-
-
-def home_identities(
-  homes: list[tuple[dict[str, Any], dict[str, Any]]],
-) -> list[str]:
-  """The account identity of each home, or its label where that is unknown.
-
-  A login shared by several homes cannot tell them apart, so those homes
-  fall back to their labels too.
-  """
-  identities = []
-  for service, registration in homes:
-    account = service.get("account")
-    label = account.get("label") if isinstance(account, dict) else None
-    identities.append(label.strip() if isinstance(label, str)
-                      and label.strip() else None)
-  folded = [value.casefold() if value else None for value in identities]
-  return [
-    value if value and folded.count(folded[index]) == 1
-    else registration["label"]
-    for index, (value, (_, registration))
-    in enumerate(zip(identities, homes))
-  ]
+def service_account_names(
+  report: dict[str, Any] | None,
+  service_id: str,
+) -> dict[str, str]:
+  """Short names for a service's active and archived accounts, keyed by
+  case-folded identity; empty when there is only one account to show."""
+  if service_id not in ACCOUNT_ARCHIVES or not valid_report(report):
+    return {}
+  alternates = alternate_accounts(
+    report, service_id, ACCOUNT_ARCHIVES[service_id])
+  return account_names([
+    account_identity(report["services"].get(service_id)),
+    *map(account_identity, alternates),
+  ])
 
 
 def tmux_codex_homes(report, now, wide, hide_cg_above_99):
-  desktop = report["services"].get("codex")
-  homes = [(service, codex_home_registration(service))
-           for service in (desktop, *codex_lane_services(report))
-           if isinstance(service, dict)]
-  homes = [(service, registration) for service, registration in homes
-           if registration]
+  homes = registered_codex_homes(report)
   if not homes:
     return tmux_service_group(report, "codex", now=now, wide=wide)
-  labels = unique_abbreviations(home_identities(homes))
+  names = codex_home_names(report)
+  if len(homes) == 1:
+    service, registration = homes[0]
+    # A lone home needs no name; "off" still marks a disabled one.
+    off = "off" if registration.get("run") is False else ""
+    entry = tmux_service_group(
+      report, "codex", now=now, wide=wide, home_service=service,
+      home_label=off, hide_cg_above_99=hide_cg_above_99)
+    return (" ".join([SERVICE_LABELS["codex"][0 if wide else 1], entry])
+            if off and entry else entry)
+  labels = [names[registration["label"]] for _, registration in homes]
   entries = []
   for (service, registration), label in zip(homes, labels):
     if registration.get("run") is False:

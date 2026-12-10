@@ -185,13 +185,17 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     strict = self.document("--cached", "--strict", status=1)
     self.assertEqual(strict, doc)
     brief = self.cli("codex", "--cached", "--brief").stdout.decode()
-    self.assertIn("Codex account desktop-demo (last checked): "
+    # Homes are named by short account abbreviations; the account lines
+    # give each one's full identity.
+    self.assertIn("Codex account d… (last checked): "
                   "desktop-demo@example.test", brief)
-    self.assertIn("Codex account lane-one [OFF] (last checked): "
+    self.assertIn("Codex account l… [OFF] (last checked): "
                   "lane-one@example.test", brief)
-    self.assertRegex(brief, r"Codex desktop-demo weekly +75% +3d 0h +Surplus")
-    self.assertRegex(brief, r"Codex lane-one \[OFF\] +UNKNOWN +— +Unavailable")
-    self.assertRegex(brief, r"Codex desktop-demo +90\.00")
+    self.assertRegex(brief, r"Codex d… weekly +75% +3d 0h +Surplus")
+    self.assertRegex(brief, r"Codex l… \[OFF\] +UNKNOWN +— +Unavailable")
+    self.assertRegex(brief, r"Codex d… +90\.00")
+    self.assertNotIn("desktop-demo ", brief)
+    self.assertNotIn("lane-one ", brief)
     for width, rendered in (
         ("120", "Codex d…▲75% l… off? │ "),
         ("80", "Cx d…▲75% l… off? │ ")):
@@ -249,6 +253,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
                        rates[1])
     timeline = self.document("--cached", "--timeline", "--compact",
                              clock="2026-08-19T22:00:00+00:00")
+    # One login in both homes: only the labels tell them apart.
     self.assertEqual({(e["account"], e["active"]) for e in timeline["events"]},
                      {("desktop-demo", True), ("lane-one", True)})
     self.settings(**{"lane-one-id": "new-workspace"})
@@ -324,7 +329,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     self.inventory()
     result = self.cli("codex", "--brief")
     self.assertEqual(result.returncode, 0, result.stderr.decode())
-    self.assertRegex(result.stdout.decode(), r"Codex lane-one \[OFF\] +90\.00")
+    self.assertRegex(result.stdout.decode(), r"Codex l… \[OFF\] +90\.00")
 
   def test_tmux_hide_above_99_applies_to_each_registered_account(self):
     self.inventory()
@@ -481,6 +486,13 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
                      "lane-one-email": "dev@example.com"})
     self.assertEqual(status(), ["Codex d…t▲75% d…m off▲96% │ ",
                                 "Cx d…t▲75% d…m off▲96% │ "])
+    timeline = self.document("--cached", "--timeline", "--compact")
+    self.assertEqual({(e["account"], e["quota"]) for e in timeline["events"]},
+                     {("dev@example.test", "Codex d…t"),
+                      ("dev@example.com", "Codex d…m")})
+    text = self.cli("codex", "--cached", "--timeline").stdout.decode()
+    self.assertIn("Codex d…t", text)
+    self.assertNotIn("desktop-demo", text)
     # One login in two homes cannot tell them apart: use the home labels.
     self.settings(**{"desktop-demo-email": "same@example.test",
                      "lane-one-email": "same@example.test"})
