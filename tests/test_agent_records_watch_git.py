@@ -232,6 +232,114 @@ class WatchGitTest(RecordsFixture):
       env=self.env).strip(), old_head)
     self.assertEqual((self.tasks / "README.md").read_text(), "local change\n")
 
+  def test_sync_keeps_both_sides_of_concurrent_log_appends(self):
+    self.init()
+    remote = self.base / "remote.git"
+    clone = self.base / "other"
+
+    def git(root, *args):
+      subprocess.check_call(["git", "-C", str(root), *args], env=self.env)
+
+    subprocess.check_call(["git", "init", "--bare", "-q", str(remote)],
+                          env=self.env)
+    git(self.tasks, "remote", "add", "origin", str(remote))
+    task = self.tasks / "T-0001-example.md"
+    head = "id: T-0001\nstatus: open\n\n## Log\n\n"
+    first = "- 2026-12-09 18:00:00 -0700 agent-a -- started\n"
+    task.write_text(head + first)
+    git(self.tasks, "add", task.name)
+    git(self.tasks, "commit", "-qm", "Add task")
+    git(self.tasks, "push", "-qu", "origin", "HEAD")
+    subprocess.check_call(["git", "clone", "-q", str(remote), str(clone)],
+                          env=self.env)
+    # Sync must not depend on the user's conflict style.
+    git(self.tasks, "config", "merge.conflictStyle", "zdiff3")
+    local = ("- 2026-12-09 19:19:13 -0700 agent-a -- local one\n",
+             "- 2026-12-09 19:30:00 -0700 agent-a -> agent-b -- local two\n")
+    remote_lines = (
+      "- 2026-12-09 21:19:05 -0500 agent-b -- remote one\n",
+      "- 2026-12-09 19:25:00 -0700 agent-b -- remote two\n")
+    for root, lines in ((self.tasks, local), (clone, remote_lines)):
+      text = head + first
+      for number, line in enumerate(lines):
+        text += line
+        (root / task.name).write_text(text)
+        git(root, "commit", "-qam", f"Log {number}")
+    git(clone, "push", "-q")
+    self.run_cmd("agent-task", "--agent", "agent-a", "sync")
+    self.assertEqual(task.read_text(), head + first + "".join((
+      remote_lines[0], local[0], remote_lines[1], local[1])))
+    self.assertFalse((self.tasks / ".git" / "rebase-merge").exists())
+    self.assertEqual(subprocess.check_output(
+      ["git", "-C", str(self.tasks), "status", "--porcelain"],
+      env=self.env), b"")
+    subprocess.check_call(
+      ["git", "-C", str(self.tasks), "merge-base", "--is-ancestor",
+       "@{upstream}", "HEAD"], env=self.env)
+
+  def test_sync_aborts_when_a_conflict_is_not_only_log_lines(self):
+    self.init()
+    remote = self.base / "remote.git"
+    clone = self.base / "other"
+
+    def git(root, *args):
+      subprocess.check_call(["git", "-C", str(root), *args], env=self.env)
+
+    subprocess.check_call(["git", "init", "--bare", "-q", str(remote)],
+                          env=self.env)
+    git(self.tasks, "remote", "add", "origin", str(remote))
+    task = self.tasks / "T-0001-example.md"
+    log = "- 2026-12-09 18:00:00 -0700 agent-a -- started\n"
+    task.write_text("id: T-0001\nstatus: open\n\n## Log\n\n" + log)
+    git(self.tasks, "add", task.name)
+    git(self.tasks, "commit", "-qm", "Add task")
+    git(self.tasks, "push", "-qu", "origin", "HEAD")
+    subprocess.check_call(["git", "clone", "-q", str(remote), str(clone)],
+                          env=self.env)
+    for root, status, line in (
+        (self.tasks, "done", "- 2026-12-09 19:00:00 -0700 agent-a -- a\n"),
+        (clone, "blocked", "- 2026-12-09 19:01:00 -0700 agent-b -- b\n")):
+      (root / task.name).write_text(
+        "id: T-0001\nstatus: " + status + "\n\n## Log\n\n" + log + line)
+      git(root, "commit", "-qam", "Change")
+    git(clone, "push", "-q")
+    old_head = subprocess.check_output(
+      ["git", "-C", str(self.tasks), "rev-parse", "HEAD"], env=self.env)
+    self.run_cmd("agent-task", "--agent", "agent-a", "sync", code=5)
+    self.assertEqual(subprocess.check_output(
+      ["git", "-C", str(self.tasks), "rev-parse", "HEAD"], env=self.env),
+      old_head)
+    self.assertIn("status: done", task.read_text())
+
+  def test_sync_refuses_to_merge_back_an_edited_log_line(self):
+    self.init()
+    remote = self.base / "remote.git"
+    clone = self.base / "other"
+
+    def git(root, *args):
+      subprocess.check_call(["git", "-C", str(root), *args], env=self.env)
+
+    subprocess.check_call(["git", "init", "--bare", "-q", str(remote)],
+                          env=self.env)
+    git(self.tasks, "remote", "add", "origin", str(remote))
+    task = self.tasks / "T-0001-example.md"
+    head = "id: T-0001\n\n## Log\n\n"
+    line = "- 2026-12-09 18:00:00 -0700 agent-a -- %s\n"
+    task.write_text(head + line % "typo")
+    git(self.tasks, "add", task.name)
+    git(self.tasks, "commit", "-qm", "Add task")
+    git(self.tasks, "push", "-qu", "origin", "HEAD")
+    subprocess.check_call(["git", "clone", "-q", str(remote), str(clone)],
+                          env=self.env)
+    (clone / task.name).write_text(head + line % "fixed")
+    git(clone, "commit", "-qam", "Fix")
+    git(clone, "push", "-q")
+    task.write_text(head + line % "typo" +
+                    "- 2026-12-09 19:00:00 -0700 agent-a -- more\n")
+    git(self.tasks, "commit", "-qam", "Log")
+    self.run_cmd("agent-task", "--agent", "agent-a", "sync", code=5)
+    self.assertNotIn("fixed", task.read_text())
+
   def test_git_timeout_kills_process_group(self):
     self.init()
     fake_bin = self.base / "fake-bin"

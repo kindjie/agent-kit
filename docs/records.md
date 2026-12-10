@@ -514,10 +514,13 @@ mutation commits with explicit paths. `push` defaults to false, including
 for `sync`. It may be set per directory, for example
 `"push": {"changelog": true}` to push changelog records while tasks stay
 local. When pushing, pushes hold the records lock, so readers and
-watch polls can wait behind them. A failed rebase is aborted and reported;
-resolve conflicts manually. If two machines allocate the same task ID and
-`.next-id` conflicts, renumber the local task file and its `id:`, `related:`
-references and changelog `tasks:` values, then run both `lint` commands.
+watch polls can wait behind them. When two machines append log lines to
+the same task at once, `sync` keeps both sides' lines in time order and
+continues the rebase. Any other conflict, including an edited or deleted
+log line, aborts the rebase and is reported; resolve it manually. If two
+machines allocate the same task ID and `.next-id` conflicts, renumber the
+local task file and its `id:`, `related:` references and changelog `tasks:`
+values, then run both `lint` commands.
 Never use a records entry itself as permission to remove a worktree or file.
 
 Ordinary reads and watches never invoke recovery or signing. A pending journal

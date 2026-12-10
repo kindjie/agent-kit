@@ -37,6 +37,13 @@ FORCE_TEXT = (
 )
 ID_RE = re.compile(r"[A-Za-z0-9._@:-]{1,64}\Z")
 TIME_RE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}\Z")
+# A task log line: "- <time> <actor>[ -> <recipients>] -- <text>".
+LOG_LINE_RE = re.compile(
+  r"- (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}) "
+  r"[A-Za-z0-9._@:-]{1,64}(?: -> [A-Za-z0-9._@:,-]+)? -- [^\n]*\n\Z")
+CONFLICT_RE = re.compile(
+  r"<<<<<<< [^\n]*\n(.*?)(?:\|\|\|\|\|\|\| [^\n]*\n(.*?))?"
+  r"=======\n(.*?)>>>>>>> [^\n]*\n", re.S)
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
@@ -383,7 +390,7 @@ def create_exclusive(path, data):
     os.unlink(name)
 
 
-def git(root, *args, timeout=GIT_TIMEOUT, check=True):
+def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
   if timeout == GIT_TIMEOUT and os.environ.get("AGENT_RECORDS_GIT_TIMEOUT"):
@@ -398,6 +405,7 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True):
      "gc.auto=0", *args], stdout=subprocess.PIPE,
     stderr=subprocess.PIPE, start_new_session=True,
     pass_fds=HELD_LOCKS.get() if writes_git_state else (),
+    env={**os.environ, **env} if env else None,
   )
   try:
     out, err = proc.communicate(timeout=timeout)
@@ -961,6 +969,74 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
       raise RecordsError(str(exc), 3)
 
 
+def log_line_time(line):
+  stamp = LOG_LINE_RE.match(line).group(1)
+  seconds = ":%S" if stamp.count(":") == 2 else ""
+  return datetime.strptime(stamp, "%Y-%m-%d %H:%M" + seconds + " %z")
+
+
+def union_log_conflicts(text):
+  """Resolve each diff3 conflict whose sides are only log lines appended to
+  an empty base, by keeping both sides' lines in time order (the upstream
+  line first on a tie). None when any conflict is anything else: without
+  a base section an edited or deleted line cannot be told apart."""
+  def resolve(match):
+    ours, base, theirs = match.groups()
+    lines = ours.splitlines(True) + theirs.splitlines(True)
+    if base is None or base or not all(LOG_LINE_RE.match(line)
+                                       for line in lines):
+      raise ValueError
+    return "".join(sorted(lines, key=log_line_time))
+  if "<<<<<<< " not in text:
+    return None
+  try:
+    merged = CONFLICT_RE.sub(resolve, text)
+  except ValueError:
+    return None
+  if re.search(r"^(<<<<<<<|=======|>>>>>>>)", merged, re.M):
+    return None
+  return merged
+
+
+# Conflicts must carry their base so union_log_conflicts can see it.
+DIFF3 = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "merge.conflictStyle",
+         "GIT_CONFIG_VALUE_0": "diff3"}
+
+
+def rebase_active(root):
+  return any(git_path(root, name).exists()
+             for name in ("rebase-merge", "rebase-apply"))
+
+
+def continue_log_rebase(root, steps, timeout):
+  """Carry a stopped rebase through conflicts that are only concurrent log
+  appends; False, leaving the rebase stopped, at any other conflict."""
+  for _ in range(steps):
+    if not rebase_active(root):
+      return True
+    entries = git(root, "status", "--porcelain")[1].splitlines()
+    conflicted = [line[3:] for line in entries if line[:2] == "UU"]
+    if not conflicted or any(line[:2] in ("DD", "AU", "UD", "UA", "DU",
+                                          "AA") for line in entries):
+      return False
+    for name in conflicted:
+      path = root / name
+      try:
+        merged = union_log_conflicts(path.read_bytes().decode("utf-8"))
+      except (OSError, UnicodeDecodeError):
+        return False
+      if merged is None:
+        return False
+      path.write_bytes(merged.encode("utf-8"))
+    git(root, "add", "--", *conflicted)
+    code = git(root, "rebase", "--continue", timeout=timeout, check=False,
+               env={**DIFF3, "GIT_EDITOR": "true"})[0]
+    if code and not any(line[:2] == "UU" for line in
+                        git(root, "status", "--porcelain")[1].splitlines()):
+      return False
+  return not rebase_active(root)
+
+
 def sync(root, push=False, git_timeout=GIT_TIMEOUT, push_timeout=PUSH_TIMEOUT):
   operation_state(root)
   if active_hook(root):
@@ -980,10 +1056,16 @@ def sync(root, push=False, git_timeout=GIT_TIMEOUT, push_timeout=PUSH_TIMEOUT):
   old_head = git(root, "rev-parse", "HEAD")[1].strip()
   count = int(git(root, "rev-list", "--count", "@{upstream}..HEAD")[1])
   try:
-    git(root, "pull", "--rebase", timeout=git_timeout + 30 * count)
+    try:
+      git(root, "pull", "--rebase", timeout=git_timeout + 30 * count,
+          env=DIFF3)
+    except RecordsError:
+      # Two machines logging to one task conflict only in appended lines.
+      if not (rebase_active(root) and
+              continue_log_rebase(root, count + 1, git_timeout)):
+        raise
   except (RecordsError, OSError) as exc:
-    started = any(git_path(root, name).exists()
-                  for name in ("rebase-merge", "rebase-apply"))
+    started = rebase_active(root)
     if started:
       try:
         git(root, "rebase", "--abort")
