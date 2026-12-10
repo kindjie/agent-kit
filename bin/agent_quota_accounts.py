@@ -211,3 +211,97 @@ def alternate_accounts(document, service_id, cache_name):
         continue
     result.append(service)
   return result
+
+
+def unique_abbreviations(names):
+  """Each name as the shortest "start…end" that matches no other name.
+
+  The end is empty unless the start alone matches another name, as with
+  "dev" and "dev2" ("d…2"). Read as a pattern, an abbreviation matches only
+  its own name. Matching ignores case. A name stays whole when no
+  abbreviation is shorter, including when it duplicates another.
+  """
+  folded = [name.casefold() for name in names]
+  shortened = []
+  for index, name in enumerate(folded):
+    others = folded[:index] + folded[index + 1:]
+    original = names[index]
+    chosen = original
+
+    def unique(head, tail):
+      start, end = name[:head], name[len(name) - tail:]
+      return not any(
+        len(other) >= head + tail and other.startswith(start)
+        and other.endswith(end) for other in others)
+
+    # The shortest abbreviation wins; at equal length, the shorter end.
+    for size in range(2, len(name)):
+      fit = next(((size - 1 - tail, tail) for tail in range(size - 1)
+                  if unique(size - 1 - tail, tail)), None)
+      if fit is not None:
+        head, tail = fit
+        chosen = f"{original[:head]}…{original[len(original) - tail:]}"
+        break
+    shortened.append(chosen)
+  return shortened
+
+
+def account_identity(service):
+  """The account's identity (its email), or None when it is unknown."""
+  account = service.get("account") if isinstance(service, dict) else None
+  label = account.get("label") if isinstance(account, dict) else None
+  if isinstance(label, str) and label.strip():
+    return label.strip()
+  return None
+
+
+def registered_codex_homes(document):
+  """(service, registration) for every registered Codex home, desktop first."""
+  services = document.get("services")
+  services = services if isinstance(services, dict) else {}
+  candidates = (services.get("codex"), *codex_lane_services(document))
+  homes = [(service, codex_home_registration(service))
+           for service in candidates if isinstance(service, dict)]
+  return [(service, registration) for service, registration in homes
+          if registration]
+
+
+def codex_home_identities(document):
+  """Identity per registered home label: its account identity, or its label
+  when the identity is unknown or shared with another home, since neither
+  can tell homes apart."""
+  homes = registered_codex_homes(document)
+  identities = [account_identity(service) for service, _ in homes]
+  folded = [value.casefold() if value else None for value in identities]
+  return {registration["label"]:
+          value if value and folded.count(value.casefold()) == 1
+          else registration["label"]
+          for value, (_, registration) in zip(identities, homes)}
+
+
+def codex_home_names(document):
+  """Display name per registered home label: the shortest abbreviation of
+  its identity (see codex_home_identities), or "" when only one exists."""
+  identities = codex_home_identities(document)
+  if len(identities) < 2:
+    return dict.fromkeys(identities, "")
+  return dict(zip(identities, unique_abbreviations(list(identities.values()))))
+
+
+def account_names(identities):
+  """Short name per identity (case-folded key) among one service's accounts.
+
+  Pass every known account, the active one first, with None for an account
+  whose identity is unknown. Names are only useful to tell accounts apart,
+  so a service with a single account gets none.
+  """
+  distinct, seen = [], set()
+  for value in identities:
+    if value is None or value.casefold() not in seen:
+      distinct.append(value)
+      seen.add(value.casefold() if value else None)
+  if len(distinct) < 2:
+    return {}
+  known = [value for value in distinct if value is not None]
+  return {value.casefold(): name
+          for value, name in zip(known, unique_abbreviations(known))}

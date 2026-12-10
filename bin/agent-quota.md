@@ -266,12 +266,19 @@ service has a `registration` object containing its `label`, `role` and
 `run`. Quota, pace, recent burn and credits are calculated independently
 for each home. `run: false` marks a home as `[OFF]` in the brief quota and
 credit tables and `off` in tmux. It remains eligible for a read when signed in.
-Tmux keeps all registered labels inside one Codex segment, abbreviating
-their common prefix at narrow widths when each label remains distinct.
+Text reports, the timeline and tmux name each registered home by the
+shortest abbreviation of its account identity that matches no other home,
+ignoring case: its start, `…`, and its end only when the start alone is
+shared, so `dev` and `dev2` show as `dev` and `d…2`. A name stays whole when
+no abbreviation is shorter. The account lines of the brief and verbose
+reports give each home's full identity. A home with no known identity, or
+one signed in to the same account as another, uses its label instead. A
+single registered home gets no name. Tmux keeps all registered homes inside
+one Codex segment.
 `--hide-cg-above-99` also hides fresh registered Codex readings above
 99% after tmux selects the window to display.
 The Codex switch hint and archived-account timeline entries are replaced
-by labelled reset and burn events for the registered homes. Registered
+by named reset and burn events for the registered homes. Registered
 Codex timeline events omit transcript-based consumer shares.
 
 A lane observation uses the ordinary app-server with `CODEX_HOME` set to
@@ -338,7 +345,9 @@ that file can still race with collection. This tool never switches accounts.
 ## Accounts not checked now
 
 For Codex, these archive views apply in single-home mode. Registered
-Codex timeline rows use the home label in the JSON `account` field.
+Codex timeline rows carry the account identity in the JSON `account` field,
+or the home label when that identity is unknown or shared with another
+home; text rows use the home's short name.
 
 Alternate-account lists, timeline events and tmux alternate hints omit a
 legacy Codex email-keyed snapshot once a later quota-ID snapshot exists for
@@ -388,13 +397,16 @@ bucket below 100%; `null` when a blocker's reset is unknown or nothing is
 below 100%. It depends only on the snapshot, so it is fixed when the cache
 is written.
 
-For Claude and single-home Codex, tmux appends `alt ready` (`alt✓` when narrow,
-green) when an archived account's `ready_at` has passed since it was last
-checked, which usually means full quota on that account. Otherwise it
-shows the soonest weekly reset among those archived accounts when it falls
-within 36 hours, as `alt reset <time>` (`alt↻<time>` when narrow). It names
-no account, and it skips snapshots already at 100% remaining, since that
-reset restores nothing.
+For Claude and single-home Codex, tmux appends `<name> ready` (`<name>✓`
+when narrow, green) when an archived account's `ready_at` has passed since
+it was last checked, which usually means full quota on that account.
+Otherwise it shows the soonest weekly reset among those archived accounts
+when it falls within 36 hours, as `<name> reset <time>` (`<name>↻<time>`
+when narrow). It skips snapshots already at 100% remaining, since that
+reset restores nothing. `<name>` is that account's shortest unique
+abbreviation among the service's accounts, as for registered homes, and
+the active account's value carries its own. With one known account no
+names are shown; an account whose identity is unknown appears as `alt`.
 
 An account only appears here if it was checked at least once while signed in.
 Legacy unlabelled history is never attributed to an account, so quota
@@ -888,6 +900,8 @@ five-hour window takes over when it is the immediate constraint or the
 only available window for that group. The CLI report shows both windows.
 Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
+Pass `--max-width COLUMNS` to switch to the compact form whenever the wide
+form would be longer than that; the default never switches.
 An exact Unix-epoch reset and a raw remaining fraction of exactly 1
 identify an allowance that has yet to start. The collector checks both
 before formatting timestamps or percentages. The report shows 100%

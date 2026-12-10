@@ -174,8 +174,10 @@ def archived_account(
 
 def with_archived_accounts(doc: dict[str, object]) -> dict[str, object]:
   """Active accounts are "active-cl" and "active-cx". NOW is Wed 21:30Z."""
-  doc["services"]["claude_code"]["account"] = {"key": "active-cl"}
-  doc["services"]["codex"]["account"] = {"key": "active-cx"}
+  doc["services"]["claude_code"]["account"] = {
+    "key": "active-cl", "label": "active-cl@example.com"}
+  doc["services"]["codex"]["account"] = {
+    "key": "active-cx", "label": "active-cx@example.com"}
   doc["claude_accounts"] = {
     "active-cl": archived_account(
       "claude_code", "active-cl", 70, "2026-08-19T23:00:00Z"
@@ -263,6 +265,34 @@ class AgentStatusTest(unittest.TestCase):
       strip_tmux_styles(rendered),
       "Cl·~70%@1h30m (Fab·~47%@1h30m) │ Cx·46% (Spa·100%) │ ",
     )
+
+  def test_tmux_max_width_falls_back_to_the_compact_form(self) -> None:
+    wide = strip_tmux_styles(AGENT_STATUS.render_tmux(report(), 160, now=NOW))
+    narrow = AGENT_STATUS.render_tmux(report(), 80, now=NOW)
+
+    for cap in (None, len(wide)):
+      self.assertEqual(strip_tmux_styles(AGENT_STATUS.render_tmux(
+        report(), 160, now=NOW, max_width=cap)), wide)
+    self.assertEqual(AGENT_STATUS.render_tmux(
+      report(), 160, now=NOW, max_width=len(wide) - 1), narrow)
+
+  def test_unique_abbreviations_shorten_any_number_of_names(self) -> None:
+    unique = AGENT_STATUS.unique_abbreviations
+    self.assertEqual(unique(["ada@example.test", "grace@example.com"]),
+                     ["a…", "g…"])
+    self.assertEqual(
+      unique(["ann@example.test", "ann@example.com", "bob@example.test",
+              "Bea@example.test"]),
+      ["a…t", "a…m", "bo…", "Be…"])
+    self.assertEqual(unique(["solo@example.test"]), ["s…"])
+    # A name another name starts with keeps its ending; "d…" would match
+    # both, and "d…v" saves nothing, so "dev" stays whole.
+    self.assertEqual(unique(["dev", "dev2", "ab", "ac"]),
+                     ["dev", "d…2", "ab", "ac"])
+    self.assertEqual(unique(["build-1", "build-2", "build-10"]),
+                     ["b…1", "b…2", "b…0"])
+    self.assertEqual(unique(["same", "SAME"]), ["same", "SAME"])
+    self.assertEqual(unique([]), [])
 
   def test_tmux_colours_only_actionable_quota_values(self) -> None:
     doc = report()
@@ -410,16 +440,46 @@ class AgentStatusTest(unittest.TestCase):
     wide = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
     narrow = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 80, now=NOW))
 
+    # Each account is named by its shortest unique abbreviation, the
+    # active one before its value and the other one in place of "alt".
     self.assertEqual(
       wide,
-      f"Claude ·~70%@1h30m (Fable ·~47%@1h30m) alt reset {when} │ "
-      "Codex ·46% (Spark ·100%) │ ",
+      f"Claude a…·~70%@1h30m (Fable ·~47%@1h30m) s… reset {when} │ "
+      "Codex a…·46% (Spark ·100%) │ ",
     )
     self.assertEqual(
       narrow,
-      f"Cl·~70%@1h30m (Fab·~47%@1h30m) alt↻{when} │ "
-      "Cx·46% (Spa·100%) │ ",
+      f"Cl a…·~70%@1h30m (Fab·~47%@1h30m) s…↻{when} │ "
+      "Cx a…·46% (Spa·100%) │ ",
     )
+
+  def test_tmux_names_accounts_only_when_there_are_several(self) -> None:
+    doc = report()
+    doc["services"]["claude_code"]["account"] = {
+      "key": "solo", "label": "solo@example.com"}
+    self.assertEqual(
+      strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW)),
+      "Claude ·~70%@1h30m (Fable ·~47%@1h30m) │ "
+      "Codex ·46% (Spark ·100%) │ ")
+    # An account whose identity is unknown still counts, but stays "alt".
+    doc = with_archived_accounts(report())
+    doc["claude_accounts"]["soon-cl"]["account"].pop("label")
+    rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
+    self.assertIn("Claude a…·~70%", rendered)
+    self.assertIn(") alt reset ", rendered)
+
+  def test_tmux_leaves_a_lone_registered_codex_home_unnamed(self) -> None:
+    doc = report()
+    codex = doc["services"]["codex"]
+    codex["account"] = {"key": "k", "label": "solo@example.com"}
+    codex["registration"] = {
+      "label": "desk", "role": "legacy-desktop", "run": True}
+    doc["codex_homes"] = {}
+    rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
+    self.assertTrue(rendered.endswith("│ Codex ·46% (Spark ·100%) │ "),
+                    rendered)
+    self.assertNotIn("desk", rendered)
+    self.assertNotIn("s…", rendered)
 
   def test_tmux_ignores_resets_that_are_not_useful_to_switch_for(
     self,
@@ -440,7 +500,8 @@ class AgentStatusTest(unittest.TestCase):
 
     rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160, now=NOW))
 
-    self.assertNotIn("alt", rendered)
+    self.assertNotIn(" reset ", rendered)
+    self.assertNotIn(" ready", rendered)
 
   def test_tmux_shows_alt_ready_when_an_inactive_account_refilled(
     self,
@@ -455,9 +516,9 @@ class AgentStatusTest(unittest.TestCase):
     wide = AGENT_STATUS.render_tmux(doc, 160, now=NOW)
     narrow = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 80, now=NOW))
 
-    self.assertIn("#[fg=green,nodim] alt ready", wide)
-    self.assertNotIn("alt reset", wide)  # ready outranks an upcoming reset
-    self.assertIn("alt✓", narrow)
+    self.assertIn("#[fg=green,nodim] r… ready", wide)
+    self.assertNotIn("reset", strip_tmux_styles(wide))  # ready outranks it
+    self.assertIn("r…✓", narrow)
     self.assertNotIn("ready-cl", wide)
 
   def test_tmux_alt_ready_needs_a_refill_since_the_check(self) -> None:
@@ -472,7 +533,7 @@ class AgentStatusTest(unittest.TestCase):
       doc["claude_accounts"]["x-cl"] = snap
       rendered = strip_tmux_styles(AGENT_STATUS.render_tmux(doc, 160,
                                                             now=NOW))
-      self.assertNotIn("alt ready", rendered, (observed, ready_at))
+      self.assertNotIn(" ready", rendered, (observed, ready_at))
 
   def test_codex_superseded_snapshot_cannot_offer_alt_ready_or_reset(self):
     for reset in ('2026-08-19T20:00:00Z', '2026-08-20T01:00:00Z'):
@@ -496,14 +557,14 @@ class AgentStatusTest(unittest.TestCase):
       self.assertIn('alt', strip_tmux_styles(
         AGENT_STATUS.render_tmux(doc, 160, now=NOW)))
 
-  def test_tmux_inactive_reset_is_dim_and_never_names_the_account(
+  def test_tmux_inactive_reset_is_dim_and_names_the_account_briefly(
     self,
   ) -> None:
     doc = with_archived_accounts(report())
 
     rendered = AGENT_STATUS.render_tmux(doc, 160, now=NOW)
 
-    self.assertIn("#[fg=colour8,dim] alt reset ", rendered)
+    self.assertIn("#[fg=colour8,dim] s… reset ", rendered)
     self.assertNotIn("example.com", rendered)
     self.assertNotIn("soon-cl", rendered)
 

@@ -8,28 +8,45 @@ file a reviewable size. Use names from agent-quota freely.
 
 
 def quota_services(document, order=None):
+  """Each service to show. A registered Codex home comes as a shallow copy
+  carrying "home_name" and "home_identity" from codex_home_names() and
+  codex_home_identities(); the report itself is left unchanged."""
   services = document.get("services", {})
+  names = codex_home_names(document)
+  identities = codex_home_identities(document)
+
+  def named(service):
+    registration = codex_home_registration(service)
+    if not registration:
+      return service
+    label = registration["label"]
+    return dict(service, home_name=names.get(label, ""),
+                home_identity=identities.get(label, label))
+
   for service_id in services if order is None else order:
     service = services.get(service_id)
     if isinstance(service, dict):
-      yield service_id, service
+      yield service_id, named(service)
     if service_id == "codex":
-      yield from (("codex", home) for home in codex_lane_services(document))
+      yield from (("codex", named(home))
+                  for home in codex_lane_services(document))
+
+
+def home_suffix(service):
+  """" <name>" for a registered Codex home that needs one, else ""."""
+  name = service.get("home_name") if codex_home_registration(service) else ""
+  return f" {name}" if name else ""
 
 
 def quota_service_name(service, default):
-  name = str(service.get("display_name", default))
-  registration = codex_home_registration(service)
-  if registration:
-    name += " " + registration["label"]
-  return name
+  return str(service.get("display_name", default)) + home_suffix(service)
 
 
 def quota_credit_name(credit, service):
   name = credit["bucket"]["name"] if credit else service.get("display_name", "Codex")
   registration = codex_home_registration(service)
   if registration:
-    name += " " + registration["label"]
+    name += home_suffix(service)
     if registration.get("run") is False:
       name += " [OFF]"
   return name
@@ -823,8 +840,10 @@ def timeline_events(document: dict[str, Any], now: datetime
     account = account if isinstance(account, dict) else {}
     registration = codex_home_registration(service)
     base = {"provider": service_id, "active": active,
-            "account": registration.get("label")
-            or str(account.get("label") or "account unknown")}
+            "account": service.get("home_identity")
+            or account_identity(service) or "account unknown"}
+    if service.get("home_name"):
+      base["account_display"] = service["home_name"]
     # Keep the JSON email field, but distinguish identities in text rows
     # and their merge/alert keys when a provider has reused the same label.
     if not registration and labels.count((service_id, account.get("label"))) > 1:

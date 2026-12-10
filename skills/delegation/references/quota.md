@@ -54,8 +54,9 @@ turn. Stale or unknown observations do not justify accelerating consumption.
 ### Multiple accounts
 
 Quota and purchased credits are per account. With a Codex homes inventory,
-`agent-quota codex --brief` reports each registered home by label, including
-homes marked `[OFF]`. Read each allocation's own quota, pace and burn.
+`agent-quota codex --brief` names each registered home by a short form of
+its account, with the full identity in its account line, including homes
+marked `[OFF]`. Read each allocation's own quota, pace and burn.
 `[OFF]` means the home is disabled for new launches. In single-home mode,
 a live report names the account in use and keeps previously observed
 accounts in its archive.
@@ -142,12 +143,12 @@ spend outside the user's stated budget; ordinary calls within an authorized
 task do not each need renewed permission. An explicit user budget or
 provider preference takes precedence.
 
-Token lines identify Codex accounts by their registered labels. Codex account
-activity and Claude Code
-locally observed transcripts have different coverage. Hour/day/week values
-are averages over the reported seven-day window, not instantaneous rates;
-check freshness and truncation. Cached input is included in token totals,
-so raw tokens alone do not measure cost, productivity, or credit efficiency.
+Token lines identify registered Codex homes by the same short names. Codex
+account activity and Claude Code locally observed transcripts have different
+coverage. Hour/day/week values are averages over the reported seven-day
+window, not instantaneous rates; check freshness and truncation. Cached
+input is included in token totals, so raw tokens alone do not measure cost,
+productivity, or credit efficiency.
 
 ### Per-thread observations
 

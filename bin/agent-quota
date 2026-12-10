@@ -35,9 +35,10 @@ from types import SimpleNamespace
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_quota_accounts import (
-  alternate_accounts, cached_codex_home, codex_home_registration, codex_inventory,
-  codex_lane_services, load_registered_cache, reconcile_codex_homes,
-  registered_cache_path, unavailable_codex_home,
+  account_identity, alternate_accounts, cached_codex_home,
+  codex_home_identities, codex_home_names, codex_home_registration,
+  codex_inventory, codex_lane_services, load_registered_cache,
+  reconcile_codex_homes, registered_cache_path, unavailable_codex_home,
 )
 
 
@@ -1672,7 +1673,7 @@ def account_line(service: dict[str, Any]) -> str:
   heading = f"{name} account"
   registration = codex_home_registration(service)
   if registration:
-    heading += " " + registration["label"]
+    heading += home_suffix(service)
     if not registration.get("run"):
       heading += " [OFF]"
   if not isinstance(account, dict):
