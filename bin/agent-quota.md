@@ -123,7 +123,12 @@ remaining, and below the weekly window's remaining percentage; a weekly
 window as low or lower is the longer outage and stays in view. Recent burn
 alone does not swap them, since it can project exhaustion hours ahead. A
 service in the report with no weekly limit to show, such as after a failed
-refresh, appears as `?` rather than disappearing.
+refresh, appears as `?` rather than disappearing. A value is followed by
+`↻` and its reset time when 20% or less remains, or when the bucket is ahead
+of pace (`▲`) with more than 30% left and resets within 12 hours, since that
+surplus is about to expire unused. The time is `HH:MM` today, the weekday
+within a week, otherwise the date. Claude Code's status line uses the same
+rule.
 
 ## Semantics
 
@@ -401,12 +406,12 @@ For Claude and single-home Codex, tmux appends `<name> ready` (`<name>✓`
 when narrow, green) when an archived account's `ready_at` has passed since
 it was last checked, which usually means full quota on that account.
 Otherwise it shows the soonest weekly reset among those archived accounts
-when it falls within 36 hours, as `<name> reset <time>` (`<name>↻<time>`
-when narrow). It skips snapshots already at 100% remaining, since that
-reset restores nothing. `<name>` is that account's shortest unique
-abbreviation among the service's accounts, as for registered homes, and
-the active account's value carries its own. With one known account no
-names are shown; an account whose identity is unknown appears as `alt`.
+when it falls within 36 hours, as `<name>↻<time>`. It skips snapshots
+already at 100% remaining, since that reset restores nothing. `<name>` is
+that account's shortest unique abbreviation among the service's accounts, as
+for registered homes, and the active account's value carries its own. With
+one known account no names are shown; an account whose identity is unknown
+appears as `alt`.
 
 An account only appears here if it was checked at least once while signed in.
 Legacy unlabelled history is never attributed to an account, so quota
