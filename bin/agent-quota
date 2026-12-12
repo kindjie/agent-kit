@@ -34,11 +34,12 @@ from types import SimpleNamespace
 
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_claude_auth as claude_auth
 from agent_quota_accounts import (
-  account_identity, alternate_accounts, cached_codex_home,
-  codex_home_identities, codex_home_names, codex_home_registration,
-  codex_inventory, codex_lane_services, load_registered_cache,
-  reconcile_codex_homes, registered_cache_path, unavailable_codex_home,
+  account_identity, alternate_accounts, cached_home,
+  home_identities, home_names, home_registration,
+  codex_inventory, lane_services, load_registered_cache,
+  reconcile_homes, registered_cache_path, unavailable_codex_home,
 )
 
 
@@ -883,6 +884,7 @@ def refresh_claude_usage(
   now: datetime,
   *,
   force: bool = False,
+  **options,
 ) -> dict[str, Any]:
   cached_at = claude_cache_time(path)
   if cached_at is not None and not force:
@@ -919,7 +921,7 @@ def refresh_claude_usage(
       stderr=subprocess.PIPE,
       text=True,
       timeout=timeout,
-      check=False,
+      check=False, **options,
     )
   except (OSError, subprocess.TimeoutExpired) as exc:
     code = "claude_refresh_timeout" if isinstance(
@@ -957,12 +959,12 @@ def refresh_claude_usage(
   return refresh_record("succeeded", now, refreshed_at)
 
 
-def claude_auth_status(claude_bin: str, timeout: float) -> dict[str, Any]:
+def claude_auth_status(claude_bin: str, timeout: float, **options) -> dict[str, Any]:
   # Usually well under a second, but 5 s timed out under memory pressure,
   # and an unverified login keeps no quota.
   result = subprocess.run(
     [claude_bin, "auth", "status", "--json"], capture_output=True,
-    text=True, timeout=min(timeout, 15), check=False,
+    text=True, timeout=min(timeout, 15), check=False, **options,
   )
   if result.returncode:
     raise RuntimeError("Claude Code subscription identity unavailable.")
@@ -970,24 +972,16 @@ def claude_auth_status(claude_bin: str, timeout: float) -> dict[str, Any]:
   return raw if isinstance(raw, dict) else {}
 
 
-def claude_account(raw: Any, now: datetime) -> dict[str, Any] | None:
+def claude_account(raw: Any, now: datetime, home=None) -> dict[str, Any] | None:
   if any(os.environ.get(name) for name in (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR", "ANTHROPIC_PROFILE",
   )):
     return None
-  if not isinstance(raw, dict) or not (
-    raw.get("loggedIn") is True and raw.get("authMethod") == "claude.ai"
-    and raw.get("apiProvider") == "firstParty"
-  ):
+  identity = claude_auth.identity(raw, home)
+  if not identity:
     return None
-  email, org, plan = (raw.get(k) for k in ("email", "orgId", "subscriptionType"))
-  if not all(isinstance(v, str) and v.strip() and len(v) <= 320
-             and all(c.isprintable() for c in v) for v in (email, org, plan)):
-    return None
-  key = hashlib.sha256(json.dumps([email.strip().casefold(), org]).encode())
-  return {"key": key.hexdigest(), "label": email.strip(), "plan": plan,
-          "observed_at": iso_utc(now), "source": "claude.auth/status"}
+  return {**identity, "observed_at": iso_utc(now), "source": "claude.auth/status"}
 
 
 def claude_state(path: Path) -> dict[str, Any]:
@@ -1023,15 +1017,22 @@ def claude_cache_digest(raw: dict[str, Any]) -> str:
 def get_claude(
   path: Path, claude_bin: str, timeout: float,
   previous: dict[str, Any] | None, now: datetime | None = None,
+  *, home=None, options=None,
 ) -> dict[str, Any]:
+  def probe():
+    budget, kwargs = options() if options else (timeout, {})
+    raw = claude_auth_status(claude_bin, budget, **kwargs)
+    return claude_account(raw, now or utc_now(), home)
+
   account = None
   try:
-    before = claude_account(claude_auth_status(claude_bin, timeout),
-                            now or utc_now())
+    before = probe()
     if not before:
       raise RuntimeError("Claude Code subscription identity not verified.")
     old = previous or {}
     previous_account = old.get("account") or {}
+    if home:
+      claude_auth.validate_home(home)
     state = claude_state(path)
     reuse = (
       (before["key"], before["plan"]) == (
@@ -1039,12 +1040,14 @@ def get_claude(
       ) and claude_cache_owner(state, before)
       and old.get("usage_cache_digest") == claude_cache_digest(state)
     )
+    budget, kwargs = options() if options else (timeout, {})
     refresh = refresh_claude_usage(
-      path, claude_bin, timeout, now or utc_now(), force=not reuse,
+      path, claude_bin, budget, now or utc_now(), force=not reuse, **kwargs,
     )
+    if home:
+      claude_auth.validate_home(home)
     state = claude_state(path)
-    after = claude_account(claude_auth_status(claude_bin, timeout),
-                           now or utc_now())
+    after = probe()
     if not after or (before["key"], before["plan"]) != (
       after["key"], after["plan"]
     ):
@@ -1063,8 +1066,9 @@ def get_claude(
     service["usage_cache_digest"] = claude_cache_digest(state)
   except Exception as exc:
     service = unavailable_service(
-      "anthropic", "claude_code", "Claude Code", "claude_refresh_failed",
-      str(exc), now or utc_now(),
+      "anthropic", "claude_code", "Claude Code",
+      str(exc) if isinstance(exc, claude_auth.Refused) else "claude_refresh_failed",
+      "Claude quota unavailable." if home else str(exc), now or utc_now(),
     )
   service["account"] = account
   return service
@@ -1671,7 +1675,7 @@ def account_line(service: dict[str, Any]) -> str:
   account = service.get("account")
   name = service.get("display_name", "Codex")
   heading = f"{name} account"
-  registration = codex_home_registration(service)
+  registration = home_registration(service)
   if registration:
     heading += home_suffix(service)
     if not registration.get("run"):
@@ -1941,6 +1945,8 @@ _AGY = Path(__file__).resolve().with_name("agent_quota_antigravity.py")
 exec(compile(_AGY.read_text(), str(_AGY), "exec"), globals())
 _CODEX_HOMES = Path(__file__).resolve().with_name("agent_quota_codex_homes.py")
 exec(compile(_CODEX_HOMES.read_text(), str(_CODEX_HOMES), "exec"), globals())
+_CLAUDE_HOMES = Path(__file__).resolve().with_name("agent_quota_claude_homes.py")
+exec(compile(_CLAUDE_HOMES.read_text(), str(_CLAUDE_HOMES), "exec"), globals())
 _VIEWS = Path(__file__).resolve().with_name("agent_quota_views.py")
 exec(compile(_VIEWS.read_text(), str(_VIEWS), "exec"), globals())
 
@@ -2158,6 +2164,7 @@ def build_document(
   previous: dict[str, Any] | None,
   now: datetime | None = None,
   *,
+  claude_reading: dict[str, Any] | None = None,
   codex_reading: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   started = now or utc_now()
@@ -2169,7 +2176,7 @@ def build_document(
   claude_accounts = account_cache(previous, "claude_code", "claude_accounts")
 
   if provider in {"all", "claude"}:
-    claude = get_claude(
+    claude = claude_reading or get_claude(
       state_path, claude_bin, claude_timeout,
       previous_services.get("claude_code"), now,
     )
@@ -2272,8 +2279,10 @@ def exit_status(
     item for item in requested_values if isinstance(item, dict)
   ]
   missing = len(requested) != len(requested_ids)
+  if "claude_code" in requested_ids:
+    requested.extend(lane_services(document, "claude"))
   if "codex" in requested_ids:
-    requested.extend(codex_lane_services(document))
+    requested.extend(lane_services(document))
   if not any(not item.get("last_known") and has_usable_current_value(item)
              for item in requested):
     return 1
@@ -2302,6 +2311,8 @@ def select_services(
   for service_id, cache_name in ACCOUNT_ARCHIVES.items():
     if service_id not in allowed and cache_name in selected:
       selected[cache_name] = {}
+  if "claude_code" not in allowed:
+    selected.pop("claude_homes", None)
   if "codex" not in allowed:
     selected.pop("codex_homes", None)
   return selected
@@ -2481,8 +2492,7 @@ def main(argv: list[str] | None = None) -> int:
   )
   parser.add_argument(
     "--claude-projects-dir",
-    default=str(Path(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
-                / "projects"),
+    default=None,
     help="Claude project directory for local agent observations",
   )
   parser.add_argument(
@@ -2507,7 +2517,7 @@ def main(argv: list[str] | None = None) -> int:
   )
   parser.add_argument(
     "--claude-file",
-    default=os.environ.get("CLAUDE_STATE_FILE", "~/.claude.json"),
+    default=os.environ.get("CLAUDE_STATE_FILE"),
     help="Claude Code state file (default: ~/.claude.json)",
   )
   parser.add_argument(
@@ -2548,6 +2558,15 @@ def main(argv: list[str] | None = None) -> int:
     version=f"%(prog)s {VERSION}",
   )
   args = parser.parse_args(argv)
+  args.custom_claude = args.claude_file is not None
+  if not args.custom_claude:
+    args.claude_file = "~/.claude.json"
+  if args.claude_projects_dir is None:
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
+    if (not args.models and not args.record_antigravity_statusline
+        and (homes := claude_auth.claude_inventory(args.custom_claude))):
+      root = homes[0].path
+    args.claude_projects_dir = str(root / "projects")
   if args.agent_limit is None:
     args.agent_limit = 100 if args.live else 20
   if args.verbose and (args.compact or args.models or args.timeline):
@@ -2609,7 +2628,7 @@ def main(argv: list[str] | None = None) -> int:
     if previous is None:
       parser.error("no compatible agent-quota cache is available")
     document = select_services(
-      cached_quota_report(cache_path, previous),
+      cached_quota_report(cache_path, previous, args),
       args.provider,
     )
   elif args.no_cache:
@@ -2619,12 +2638,12 @@ def main(argv: list[str] | None = None) -> int:
       if not acquired:
         if previous is None:
           parser.error("quota refresh is already running and no cache exists")
-        document = cached_quota_report(cache_path, previous)
+        document = cached_quota_report(cache_path, previous, args)
       else:
         previous = load_cache(cache_path)
         document = refresh_quota_report(args, cache_path, previous)
 
-  if args.provider == "antigravity":
+  if args.provider == "antigravity" or "claude_homes" in document:
     document = select_services(document, args.provider)
   document = visible_antigravity(document, args.provider)
   if "claude_code" in document.get("services", {}):

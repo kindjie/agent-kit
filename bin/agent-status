@@ -18,10 +18,11 @@ from typing import Any
 
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_claude_auth import claude_inventory
 from agent_quota_accounts import (
-  account_identity, account_names, alternate_accounts, codex_home_names,
-  codex_inventory, load_registered_cache, reconcile_codex_homes,
-  registered_cache_path, registered_codex_homes, unique_abbreviations,
+  account_identity, account_names, alternate_accounts, home_names,
+  codex_inventory, load_registered_cache, reconcile_homes,
+  registered_cache_path, registered_homes, unique_abbreviations,
 )
 
 
@@ -316,6 +317,36 @@ def live_session_parts(session: dict[str, Any] | None) -> list[str]:
   return parts
 
 
+def session_home(session, inventory):
+  """Check lexical roots before following the shared projects link."""
+  raw = os.environ.get("CLAUDE_CONFIG_DIR")
+  path = session.get("transcript_path")
+  if not raw and os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB") == "1":
+    return None
+  # Explicitly setting the default directory selects a different state
+  # file. The transcript root alone cannot identify this login.
+  if raw and Path(raw) == inventory[0].path:
+    return None
+  selected = Path(raw) if raw else inventory[0].path
+  if not isinstance(path, str) or not path or ".." in Path(path).parts:
+    return None
+  matches = [h for h in inventory if Path(path).is_relative_to(h.projects)]
+  if len(matches) != 1 or matches[0].path != selected:
+    return None
+  return matches[0]
+
+
+def session_windows(session):
+  rates = session.get("rate_limits")
+  if isinstance(rates, dict):
+    for key, label in (("five_hour", "5h"), ("seven_day", "wk")):
+      value = rates.get(key)
+      if isinstance(value, dict):
+        used = percentage(value.get("used_percentage"))
+        if used is not None:
+          yield label, percentage(100 - used)
+
+
 def render_claude(
   session: dict[str, Any],
   report: dict[str, Any] | None,
@@ -324,7 +355,29 @@ def render_claude(
 ) -> str:
   observed_now = now or utc_now()
   parts = live_session_parts(session)
-  for item in service_limits(report, "claude_code"):
+  limits = service_limits(report, "claude_code")
+  native = {}
+  if valid_report(report) and "claude_homes" in report:
+    inventory = claude_inventory()
+    home = session_home(session, inventory) if inventory else None
+    if not home:
+      parts.append("Claude ?")
+      parts.extend(f"{label} {value}%" for label, value in session_windows(session))
+      return " · ".join(parts)
+    name = home_names(report, "claude").get(home.label)
+    if name:
+      parts.append(name)
+    service = (report["services"].get("claude_code") if home.role == "default"
+               else report["claude_homes"].get(home.label))
+    limits = limits_of(service)
+    native = dict(session_windows(session))
+    parts.extend(f"{label} {value}%" for label, value in native.items())
+    if not limits and not native:
+      parts.append("?")
+  for item in limits:
+    if (item["bucket"].get("scope_kind") == "account"
+        and claude_row_label(item) in native):
+      continue
     label = claude_row_label(item)
     value = format_observation(
       item.get("last_observation"),
@@ -637,19 +690,21 @@ def service_account_names(
   ])
 
 
-def tmux_codex_homes(report, now, wide, hide_cg_above_99):
-  homes = registered_codex_homes(report)
+def tmux_homes(report, sid, now, wide, hide_cg_above_99):
+  provider = "claude" if sid == "claude_code" else sid
+  hide_cg_above_99 = hide_cg_above_99 and provider == "codex"
+  homes = registered_homes(report, provider)
   if not homes:
-    return tmux_service_group(report, "codex", now=now, wide=wide)
-  names = codex_home_names(report)
+    return tmux_service_group(report, sid, now=now, wide=wide)
+  names = home_names(report, provider)
   if len(homes) == 1:
     service, registration = homes[0]
     # A lone home needs no name; "off" still marks a disabled one.
     off = "off" if registration.get("run") is False else ""
     entry = tmux_service_group(
-      report, "codex", now=now, wide=wide, home_service=service,
+      report, sid, now=now, wide=wide, home_service=service,
       home_label=off, hide_cg_above_99=hide_cg_above_99)
-    return (" ".join([SERVICE_LABELS["codex"][0 if wide else 1], entry])
+    return (" ".join([SERVICE_LABELS[sid][0 if wide else 1], entry])
             if off and entry else entry)
   labels = [names[registration["label"]] for _, registration in homes]
   entries = []
@@ -657,11 +712,11 @@ def tmux_codex_homes(report, now, wide, hide_cg_above_99):
     if registration.get("run") is False:
       label += " off"
     entry = tmux_service_group(
-      report, "codex", now=now, wide=wide, home_service=service,
+      report, sid, now=now, wide=wide, home_service=service,
       home_label=label, hide_cg_above_99=hide_cg_above_99)
     if entry:
       entries.append(entry)
-  return " ".join([SERVICE_LABELS["codex"][0 if wide else 1], *entries]
+  return " ".join([SERVICE_LABELS[sid][0 if wide else 1], *entries]
                   ) if entries else ""
 
 
@@ -683,8 +738,10 @@ def render_tmux(
       return rendered
     wide = False
   groups = [
-    (tmux_codex_homes(report, observed_now, wide, hide_cg_above_99)
-     if service_id == "codex" and valid_report(report) and "codex_homes" in report
+    (tmux_homes(report, service_id, observed_now, wide, hide_cg_above_99)
+     if valid_report(report) and (
+       service_id == "codex" and "codex_homes" in report
+       or service_id == "claude_code" and "claude_homes" in report)
      else tmux_service_group(
        report, service_id, now=observed_now, wide=wide,
        hide_cg_above_99=hide_cg_above_99))
@@ -718,9 +775,9 @@ def refresh_running(path: Path) -> bool:
   return False
 
 
-def trigger_refresh(path: Path, reading_path: Path | None = None) -> None:
+def trigger_refresh(path: Path, *readings: Path) -> None:
   try:
-    age = time_now() - (reading_path or path).stat().st_mtime
+    age = time_now() - min(p.stat().st_mtime for p in readings or (path,))
     if age < REFRESH_AFTER_SECONDS:
       return
   except OSError:
@@ -753,11 +810,16 @@ def main(argv: list[str] | None = None) -> int:
   args = parser.parse_args(argv)
   cache = default_cache_path()
   inventory = codex_inventory() if args.mode == "tmux" and args.window else None
-  if inventory:
-    trigger_refresh(cache, registered_cache_path(cache))
-  else:
-    trigger_refresh(cache)
+  claude = claude_inventory()
+  readings = [registered_cache_path(cache)] if inventory else [cache]
+  if claude:
+    readings.append(registered_cache_path(cache, "claude"))
+  trigger_refresh(cache, *readings)
   report = load_report(cache)
+  if claude:
+    report = reconcile_homes(
+      report or {"schema_version": SCHEMA_VERSION, "services": {}},
+      claude, load_registered_cache(cache, "claude"), "claude")
 
   if report is not None:
     services = report["services"]
@@ -781,7 +843,7 @@ def main(argv: list[str] | None = None) -> int:
   if not args.window:
     return 0
   if inventory is not None:
-    report = reconcile_codex_homes(
+    report = reconcile_homes(
       report or {"schema_version": SCHEMA_VERSION, "services": {}},
       inventory, load_registered_cache(cache) if inventory else {})
   rendered = render_tmux(

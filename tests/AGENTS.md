@@ -349,6 +349,19 @@ and cache bytes, checks the actual home of an explicit custom-home probe,
 and runs old and new readers and writers against the same cache with a
 fixed clock.
 
+## Registered Claude Code homes
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_registered_claude_quota
+```
+
+Run alongside registered Codex, quota, agents, timeline, status and privacy
+tests. Temporary homes and a fake CLI exercise identity and policy checks,
+locks, cache reconciliation, background refresh, history and display.
+The worker fixtures distinguish blocked Claude summaries from stale quota.
+Status fixtures cover explicit default directories and native windows. Live
+sign-in, credential isolation and terminal layouts need separate checks.
+
 ## Agent Quota
 
 Run from the repository root:

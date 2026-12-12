@@ -53,8 +53,9 @@ turn. Stale or unknown observations do not justify accelerating consumption.
 
 ### Multiple accounts
 
-Quota and purchased credits are per account. With a Codex homes inventory,
-`agent-quota codex --brief` names each registered home by a short form of
+Quota and purchased credits are per account. With registered homes,
+`agent-quota codex --brief` and `agent-quota claude --brief` each name
+every home for that provider by a short form of
 its account, with the full identity in its account line, including homes
 marked `[OFF]`. Read each allocation's own quota, pace and burn.
 `[OFF]` means the home is disabled for new launches. In single-home mode,
@@ -68,6 +69,10 @@ the current one. The Codex report queries the CLI, and the desktop app may
 be signed in as someone else; `claude auth status --json` covers Claude
 login diagnostics. After a switch, refresh quota before resuming capacity
 decisions.
+
+Claude reports subscription windows only. A busy or unavailable home can
+show historical values. Never count them as available or add readings for
+two homes signed in to the same account.
 
 When an account is running low, name the constrained account. Base any use
 of another registered home on its live reading and launch authorization.

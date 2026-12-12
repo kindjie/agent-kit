@@ -310,6 +310,56 @@ original timestamps. It contributes neither usable quota nor a current
 burn projection. `--strict` requires a complete reading for each
 requested registered home, including disabled homes.
 
+### Registered Claude Code homes
+
+For subscription logins, put a private `claude-accounts.json` beside the
+Codex inventory in `$XDG_CONFIG_HOME/agent-kit` (default
+`~/.config/agent-kit`). Use the same labels and version, with one
+`default` role and zero or more lanes. For example
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "primary": {"role": "default", "run": true, "email": "a@example.test"},
+    "second": {"role": "lane", "run": false, "email": "b@example.test"}
+  }
+}
+```
+
+The reader ignores inventory email. It checks the subscription, directory,
+email, organization and plan reported by Claude Code. The default uses
+`~/.claude` and `~/.claude.json` with `CLAUDE_CONFIG_DIR` unset. A lane
+uses `~/.claude-accounts/<label>` for both configuration and state.
+Provision real 0700 lane directories and two owned 0600 files in every
+home, including the default, before enabling collection. Hold
+`.agent-kit.lock` exclusively for sign-in, logout and interactive use.
+Headless runs and probes share it. The reader serializes probes with
+`.agent-kit.refresh.lock`. Each home's `--claude-timeout` covers contention,
+both identity checks and any usage refresh.
+
+The CLI must report `configDirectory`. The policy follows the
+[authentication order](https://code.claude.com/docs/en/authentication),
+[environment variables](https://code.claude.com/docs/en/env-vars) and
+[managed settings](https://code.claude.com/docs/en/managed-settings).
+It refuses other credential sources, active or default profiles, provider
+and gateway overrides, unreadable settings and detected managed preferences.
+The tools supply no command-line settings. File checks cover local settings
+and cached policy. They cannot predict a later policy download.
+An invalid inventory, custom home, `CLAUDE_STATE_FILE` or `--claude-file`
+selects single-home quota with a warning. With no inventory behavior is
+unchanged.
+
+`services.claude_code` holds the default and `claude_homes.<label>` the
+lanes. Each has a `registration`. The companion suffix is
+`.claude-homes-v1.json`. The Codex rules for unique names, disabled homes,
+strict results and last-known history apply. An organization or plan change
+starts fresh history. Live homes replace archived hints. Transcript totals
+cover the shared projects tree once. Consumer shares are omitted. Paid
+Claude summaries require the verified, enabled default. The Claude status
+line checks the session transcript path against the selected home, shows
+`?` on conflict and prefers native session windows over cached values.
+
 ## Claude Code account identity and switching
 
 Claude collection checks `claude auth status --json` before and after reading
