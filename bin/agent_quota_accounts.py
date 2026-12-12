@@ -10,7 +10,7 @@ import sys
 from typing import NamedTuple
 
 
-class CodexHome(NamedTuple):
+class Home(NamedTuple):
   label: str
   role: str
   run: bool
@@ -45,8 +45,14 @@ def _read_codex_inventory():
         return None
     except (OSError, RuntimeError):
       return None
+  return read_inventory("codex", "legacy-desktop")
+
+
+def read_inventory(provider, primary, descriptor=Home):
+  home = Path.home()
+  desktop = home / ("." + provider)
   config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-  path = config / "agent-kit" / "codex-accounts.json"
+  path = config / "agent-kit" / f"{provider}-accounts.json"
   try:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -66,13 +72,13 @@ def _read_codex_inventory():
         or len(label) > 24
         or label in {"all", "list", "login", "logout", "status", "use"}
         or not isinstance(entry, dict)
-        or entry.get("role") not in ("legacy-desktop", "lane")
+        or entry.get("role") not in (primary, "lane")
         or type(entry.get("run")) is not bool):
       return ()
     role = entry["role"]
-    path = desktop if role == "legacy-desktop" else home / ".codex-accounts" / label
-    accounts.append(CodexHome(label, role, entry["run"], path))
-  desktops = [account for account in accounts if account.role == "legacy-desktop"]
+    path = desktop if role == primary else home / f".{provider}-accounts" / label
+    accounts.append(descriptor(label, role, entry["run"], path))
+  desktops = [account for account in accounts if account.role == primary]
   if len(desktops) != 1:
     return ()
   lanes = sorted(account for account in accounts if account.role == "lane")
@@ -91,13 +97,13 @@ def unavailable_codex_home(code, message, attempted=None):
   }
 
 
-def registered_cache_path(report_path):
-  return report_path.with_name(report_path.name + ".codex-homes-v1.json")
+def registered_cache_path(report_path, provider="codex"):
+  return report_path.with_name(report_path.name + f".{provider}-homes-v1.json")
 
 
-def load_registered_cache(report_path):
+def load_registered_cache(report_path, provider="codex"):
   try:
-    document = json.loads(registered_cache_path(report_path).read_text(
+    document = json.loads(registered_cache_path(report_path, provider).read_text(
       encoding="utf-8"))
   except (OSError, ValueError):
     return {}
@@ -108,42 +114,47 @@ def load_registered_cache(report_path):
           if isinstance(service, dict)}
 
 
-def cached_codex_home(homes, home):
+def cached_home(homes, home):
   service = homes.get(home.label)
   if isinstance(service, dict):
-    registration = codex_home_registration(service)
+    registration = home_registration(service)
     if (registration.get("label"), registration.get("role")) == (
         home.label, home.role):
       return service
   return None
 
 
-def reconcile_codex_homes(document, inventory, homes):
+def reconcile_homes(document, inventory, homes, provider="codex"):
   """Project current registrations over cached observations."""
   if inventory is None:
     return document
-
+  sid = "claude_code" if provider == "claude" else "codex"
   services = document.setdefault("services", {})
-  document["codex_homes"] = lanes = {}
-  document["codex_accounts"] = {}
+  document[provider + "_homes"] = lanes = {}
+  document[provider + "_accounts"] = {}
   for home in inventory:
-    service = cached_codex_home(homes, home) or unavailable_codex_home(
-      "codex_home_unchecked", "This Codex home has no cached reading")
+    service = cached_home(homes, home)
+    if not service or service.get("service_id") != sid:
+      service = unavailable_codex_home(
+        provider + "_home_unchecked", "This home has no cached reading")
+      if provider == "claude":
+        service.update(provider_id="anthropic", service_id=sid,
+                       display_name="Claude Code")
     service = {**service, "registration": home.registration()}
-    if home.role == "legacy-desktop":
-      services["codex"] = service
-    else:
+    if home.role == "lane":
       lanes[home.label] = service
+    else:
+      services[sid] = service
   return document
 
 
-def codex_lane_services(document):
-  homes = document.get("codex_homes")
+def lane_services(document, provider="codex"):
+  homes = document.get(provider + "_homes")
   if isinstance(homes, dict):
     yield from (service for service in homes.values() if isinstance(service, dict))
 
 
-def codex_home_registration(service):
+def home_registration(service):
   registration = service.get("registration")
   if isinstance(registration, dict) and isinstance(registration.get("label"), str):
     if re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", registration["label"]):
@@ -162,7 +173,8 @@ def parse_timestamp(value):
 
 
 def alternate_accounts(document, service_id, cache_name):
-  if service_id == "codex" and "codex_homes" in document:
+  if ((service_id == "codex" and "codex_homes" in document)
+      or (service_id == "claude_code" and "claude_homes" in document)):
     return []
   services = document.get('services')
   services = services if isinstance(services, dict) else {}
@@ -255,22 +267,23 @@ def account_identity(service):
   return None
 
 
-def registered_codex_homes(document):
-  """(service, registration) for every registered Codex home, desktop first."""
+def registered_homes(document, provider="codex"):
+  """(service, registration) for every registered home, primary first."""
   services = document.get("services")
   services = services if isinstance(services, dict) else {}
-  candidates = (services.get("codex"), *codex_lane_services(document))
-  homes = [(service, codex_home_registration(service))
+  sid = "claude_code" if provider == "claude" else provider
+  candidates = (services.get(sid), *lane_services(document, provider))
+  homes = [(service, home_registration(service))
            for service in candidates if isinstance(service, dict)]
   return [(service, registration) for service, registration in homes
           if registration]
 
 
-def codex_home_identities(document):
+def home_identities(document, provider="codex"):
   """Identity per registered home label: its account identity, or its label
   when the identity is unknown or shared with another home, since neither
   can tell homes apart."""
-  homes = registered_codex_homes(document)
+  homes = registered_homes(document, provider)
   identities = [account_identity(service) for service, _ in homes]
   folded = [value.casefold() if value else None for value in identities]
   return {registration["label"]:
@@ -279,10 +292,10 @@ def codex_home_identities(document):
           for value, (_, registration) in zip(identities, homes)}
 
 
-def codex_home_names(document):
+def home_names(document, provider="codex"):
   """Display name per registered home label: the shortest abbreviation of
-  its identity (see codex_home_identities), or "" when only one exists."""
-  identities = codex_home_identities(document)
+  its identity (see home_identities), or "" when only one exists."""
+  identities = home_identities(document, provider)
   if len(identities) < 2:
     return dict.fromkeys(identities, "")
   return dict(zip(identities, unique_abbreviations(list(identities.values()))))

@@ -110,7 +110,7 @@ def registered_codex_reading(reading, previous, now):
                   or identity[-1] == "codex.account/read")
     if previous and previous.get("limits") and (
         not account or (same_login and same_quota)):
-      current = last_known_codex(current, previous)
+      current = last_known_reading(current, previous)
     else:
       current["limits"] = []
       current["data_status"] = "unavailable"
@@ -149,7 +149,7 @@ def actual_login(account):
   return None
 
 
-def last_known_codex(current, previous):
+def last_known_reading(current, previous):
   """Keep timestamps and history, and mark the previous observation stale."""
   result = copy.deepcopy(previous)
   result.update(refresh=current["refresh"], data_status="unavailable",
@@ -174,6 +174,7 @@ def refresh_quota_report(args, path=None, previous=None):
   collecting = inventory is not None and args.provider in {"all", "codex"}
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
+  claude, lanes = collect_claude_homes(args, path, options)
   if collecting:
     desktop = inventory[0]
     reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
@@ -190,25 +191,29 @@ def refresh_quota_report(args, path=None, previous=None):
       current = reading if index == 0 else probe_registered_codex(
         home, args.timeout, args.codex_bin)
       service = registered_codex_reading(
-        current, cached_codex_home(old_homes, home), utc_now())
+        current, cached_home(old_homes, home), utc_now())
       service["registration"] = home.registration()
       homes[home.label] = service
     if path is not None:
       write_cache(registered_cache_path(path), {"schema_version": 1, "homes": homes})
     legacy["generated_at"] = iso_utc()
-  return reconcile_codex_homes(legacy, inventory, homes)
+  reconcile_homes(legacy, inventory, homes)
+  return reconcile_homes(legacy, claude, lanes, "claude")
 
 
-def cached_quota_report(path, previous):
+def cached_quota_report(path, previous, args=None):
   report = reevaluate_document(previous)
-  inventory = codex_inventory()
-  if not inventory:
-    return reconcile_codex_homes(report, inventory, {})
-  homes = load_registered_cache(path)
-  generated = parse_timestamp(report["generated_at"]) or utc_now()
-  homes = {label: reevaluate_service(service, generated)
-           for label, service in homes.items()}
-  return reconcile_codex_homes(report, inventory, homes)
+  for provider, inventory in (
+      ("codex", codex_inventory()),
+      ("claude", claude_auth.claude_inventory(getattr(args, "custom_claude", False))),
+  ):
+    if inventory:
+      generated = parse_timestamp(report.get("generated_at")) or utc_now()
+      homes = load_registered_cache(path, provider)
+      homes = {label: reevaluate_service(service, generated)
+               for label, service in homes.items()}
+      reconcile_homes(report, inventory, homes, provider)
+  return report
 
 
 def merge_codex_snapshot(codex, accounts, started, checked):

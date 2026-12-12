@@ -8,43 +8,37 @@ file a reviewable size. Use names from agent-quota freely.
 
 
 def quota_services(document, order=None):
-  """Each service to show. A registered Codex home comes as a shallow copy
-  carrying "home_name" and "home_identity" from codex_home_names() and
-  codex_home_identities(); the report itself is left unchanged."""
+  """Annotate copies with names unique within each provider."""
   services = document.get("services", {})
-  names = codex_home_names(document)
-  identities = codex_home_identities(document)
-
-  def named(service):
-    registration = codex_home_registration(service)
-    if not registration:
-      return service
-    label = registration["label"]
-    return dict(service, home_name=names.get(label, ""),
-                home_identity=identities.get(label, label))
-
-  for service_id in services if order is None else order:
-    service = services.get(service_id)
-    if isinstance(service, dict):
-      yield service_id, named(service)
-    if service_id == "codex":
-      yield from (("codex", named(home))
-                  for home in codex_lane_services(document))
+  for sid in services if order is None else order:
+    provider = "claude" if sid == "claude_code" else sid
+    names = home_names(document, provider)
+    identities = home_identities(document, provider)
+    for service in (services.get(sid), *lane_services(document, provider)):
+      if not isinstance(service, dict):
+        continue
+      label = home_registration(service).get("label")
+      if label:
+        service = dict(service, home_name=names.get(label, ""),
+                       home_identity=identities.get(label, label))
+      yield sid, service
 
 
 def home_suffix(service):
-  """" <name>" for a registered Codex home that needs one, else ""."""
-  name = service.get("home_name") if codex_home_registration(service) else ""
+  """" <name>" for a registered home that needs one, else ""."""
+  name = service.get("home_name") if home_registration(service) else ""
   return f" {name}" if name else ""
 
 
 def quota_service_name(service, default):
+  if home_registration(service) and service.get("service_id") == "claude_code":
+    return "Claude" + home_suffix(service)
   return str(service.get("display_name", default)) + home_suffix(service)
 
 
 def quota_credit_name(credit, service):
   name = credit["bucket"]["name"] if credit else service.get("display_name", "Codex")
-  registration = codex_home_registration(service)
+  registration = home_registration(service)
   if registration:
     name += home_suffix(service)
     if registration.get("run") is False:
@@ -494,7 +488,7 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
   rows, credit_rows, alerts, notes, tokens = [], [], [], [], []
   for service_id, service in quota_services(document):
     name = quota_service_name(service, service_id)
-    registration = codex_home_registration(service)
+    registration = home_registration(service)
     off = " [OFF]" if registration and not registration.get("run") else ""
     for limit in service.get("limits", []):
       observation = limit.get("last_observation") or {}
@@ -534,7 +528,8 @@ def render_brief(document: dict[str, Any], color: bool = False) -> str:
         rows.append([name + off, "UNKNOWN", "—", "Unavailable"])
     for warning_item in service.get("warnings", []):
       notes.append(f"{name}: {warning_item.get('message', 'unknown warning')}")
-    if service_id == "claude_code":
+    if (service_id == "claude_code"
+          and home_registration(service).get("role") != "lane"):
       tokens.append(brief_tokens(service.get("token_usage", {}),
                                  "Claude Code").replace(" [FRESH]", ""))
     for credit in service.get("credits", []):
@@ -838,7 +833,7 @@ def timeline_events(document: dict[str, Any], now: datetime
     name = quota_service_name(service, service_id or "?")
     account = service.get("account")
     account = account if isinstance(account, dict) else {}
-    registration = codex_home_registration(service)
+    registration = home_registration(service)
     base = {"provider": service_id, "active": active,
             "account": service.get("home_identity")
             or account_identity(service) or "account unknown"}
@@ -1085,10 +1080,12 @@ def render_timeline(document: dict[str, Any], tz: Any = None,
   details in priority order while they fit `width` (all when None);
   `consumers` maps a service to its busiest agents and their shares.
   """
-  if consumers and "codex_homes" in document:
+  if consumers:
     # Transcript activity has no per-home attribution.
     consumers = {key: shares for key, shares in consumers.items()
-                 if key != "codex"}
+                 if not (key == "codex" and "codex_homes" in document
+                         or key in ("claude", "claude_code")
+                         and "claude_homes" in document)}
   now = parse_timestamp(document.get("generated_at")) or utc_now()
   events, rows, hidden = timeline_rows(document, now, tz)
   colours: dict[str, str] = {}
@@ -1194,7 +1191,8 @@ def render_verbose_text(document: dict[str, Any]) -> str:
     if service_id == "codex":
       lines.extend(brief_credits(service))
       lines.append(brief_tokens(service.get("token_usage", {}), name))
-    elif service_id == "claude_code":
+    elif (service_id == "claude_code"
+          and home_registration(service).get("role") != "lane"):
       lines.append(brief_tokens(service.get("token_usage", {}), "Claude Code"))
     elif "credits" in service:
       lines.extend(brief_credits(service))
@@ -1291,9 +1289,12 @@ def live_document(args: argparse.Namespace, cache_path: Path,
   if args.no_cache:
     return selected(refresh_quota_report(args))
   inventory = codex_inventory() if args.provider in {"all", "codex"} else None
-  reading_path = registered_cache_path(cache_path) if inventory else cache_path
+  paths = [registered_cache_path(cache_path) if inventory else cache_path]
+  if args.provider in ("all", "claude") and claude_auth.claude_inventory(
+      getattr(args, "custom_claude", False)):
+    paths.append(registered_cache_path(cache_path, "claude"))
   try:
-    age = now - reading_path.stat().st_mtime
+    age = now - min(path.stat().st_mtime for path in paths)
   except OSError:
     age = float("inf")
   previous = load_cache(cache_path)
@@ -1311,7 +1312,7 @@ def live_document(args: argparse.Namespace, cache_path: Path,
         return selected(refresh_quota_report(args, cache_path, load_cache(cache_path)))
   if previous is None:
     return {"generated_at": iso_utc(), "services": {}}
-  return selected(cached_quota_report(cache_path, previous))
+  return selected(cached_quota_report(cache_path, previous, args))
 
 
 def notify(message: str, title: str = "agent-quota") -> None:

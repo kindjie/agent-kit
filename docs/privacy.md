@@ -35,6 +35,15 @@ app-server handles its credentials. Quota caches store observations and
 account identity fields.
 [Registered Codex homes](../bin/agent-quota.md#registered-codex-homes)
 
+[Registered Claude Code homes](../bin/agent-quota.md#registered-claude-code-homes)
+use CLI authentication status and per-home state. The reader checks settings
+and profile presence locally and leaves subscription credentials to the CLI.
+The private companion stores labels, launch flags, reported email, a digest
+of email and organization, plan, quota observations and history. Status
+lines can reveal account abbreviations. Shared transcripts and memory are
+visible across homes. Summaries can send excerpts from any of those sessions
+using the verified default Claude login or an eligible alternate provider.
+
 Antigravity quota is optional. Headless collection asks the signed-in
 `agy` CLI for quota and, after a valid quota result, credits. Print mode
 can send an unrecognized slash command to a model. The collector accepts
