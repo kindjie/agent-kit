@@ -226,15 +226,17 @@ class ClaudeHomes(unittest.TestCase):
         self.assertNotIn("CLAUDE_CONFIG_DIR", options["env"])
         self.assertTrue(options["pass_fds"])
       (self.main / "fixture").write_text('{"org":"changed"}')
-      with self.assertRaises(ValueError), agents.summary_options(
-          "claude", binaries, self.root):
-        self.fail("changed default")
+      with self.assertRaisesRegex(agents.claude_auth.Refused,
+                                  "^claude_identity_changed$"):
+        with agents.summary_options("claude", binaries, self.root):
+          self.fail("changed default")
       data = json.loads(self.inventory.read_text())
       data["accounts"]["primary"]["run"] = False
       self.inventory.write_text(json.dumps(data))
-      with self.assertRaises(ValueError), agents.summary_options(
-          "claude", binaries, self.root):
-        self.fail("disabled default")
+      with self.assertRaisesRegex(agents.claude_auth.Refused,
+                                  "^claude_default_unavailable$"):
+        with agents.summary_options("claude", binaries, self.root):
+          self.fail("disabled default")
 
   def test_single_home_fallback_and_deadline(self):
     report = self.report("--claude-file", str(self.root / ".claude.json"))
@@ -257,3 +259,68 @@ class ClaudeHomes(unittest.TestCase):
     result = self.report(code=1)
     self.assertFalse(result["claude_homes"]["second"]["limits"])
     self.assertFalse((self.main / "calls").exists())
+
+  def test_explicit_default_directory_never_borrows_default_quota(self):
+    self.report()
+    session = dict(transcript_path=str(self.main / "projects/repo/a.jsonl"))
+
+    def render():
+      return self.command("claude", binary="agent-status", session=session)
+
+    self.assertIn("80%", render())
+    self.env["CLAUDE_CONFIG_DIR"] = str(self.main)
+    self.assertEqual(render().strip(), "Claude ?")
+    session["rate_limits"] = {"five_hour": {"used_percentage": 37}}
+    line = render()
+    self.assertIn("5h 63%", line)
+    self.assertNotIn("80%", line)
+    self.assertNotIn("Fable", line)
+    self.assertNotIn("f…", line)
+
+  def test_worker_skips_unrefreshable_claude_only(self):
+    main = runpy.run_path(str(BIN / "agent-quota"))["main"]
+    args = ["--agents", "--agent-refresh"]
+    report = self.report()
+    # Keep Codex eligible and current so only Claude could force a refresh.
+    service = report["services"]["claude_code"]
+    report["services"]["codex"] = {"limits": service["limits"],
+                                   "account": service["account"]}
+    with (patch.dict(os.environ, self.env, clear=True),
+          patch.dict(main.__globals__, cached_quota_report=lambda *a: report,
+                     codex_rpc=lambda **kw: {},
+                     codex_snapshot_account=lambda *a: service["account"]),
+          patch.dict(main.__globals__, refresh_quota_report=lambda *a:
+                     self.fail("unexpected refresh"))):
+      def blocked():
+        self.assertEqual(main(args), 0)
+
+      with (self.main / ".agent-kit.lock").open() as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        blocked()
+        # The quota reader can leave an unavailable or stale reading behind.
+        service["refresh"]["status"] = "failed"
+        blocked()
+      data = json.loads(self.inventory.read_text())
+      data["accounts"]["primary"]["run"] = False
+      self.inventory.write_text(json.dumps(data))
+      blocked()
+      self.register()
+      alias = self.root / "alias"
+      alias.symlink_to(self.lane)
+      with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(alias)):
+        blocked()
+      self.inventory.write_text("{}")
+      blocked()
+
+      requested = []
+      def refresh(options, *args):
+        requested.append(options.provider)
+        return report
+
+      with patch.dict(main.__globals__, refresh_quota_report=refresh):
+        report["services"]["codex"]["limits"] = []
+        main(args)
+        self.register()
+        report["services"]["codex"]["limits"] = service["limits"]
+        main(args)
+        self.assertEqual(requested, ["codex", "all"])

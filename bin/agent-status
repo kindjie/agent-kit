@@ -323,6 +323,10 @@ def session_home(session, inventory):
   path = session.get("transcript_path")
   if not raw and os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB") == "1":
     return None
+  # Explicitly setting the default directory selects a different state
+  # file. The transcript root alone cannot identify this login.
+  if raw and Path(raw) == inventory[0].path:
+    return None
   selected = Path(raw) if raw else inventory[0].path
   if not isinstance(path, str) or not path or ".." in Path(path).parts:
     return None
@@ -357,7 +361,9 @@ def render_claude(
     inventory = claude_inventory()
     home = session_home(session, inventory) if inventory else None
     if not home:
-      return " · ".join([*parts, "Claude ?"])
+      parts.append("Claude ?")
+      parts.extend(f"{label} {value}%" for label, value in session_windows(session))
+      return " · ".join(parts)
     name = home_names(report, "claude").get(home.label)
     if name:
       parts.append(name)

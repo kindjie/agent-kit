@@ -1881,9 +1881,25 @@ def render(agents, cache, quota, now, verbose=False, color=False,
   return "\n".join(lines)
 
 
-def quota_needs_refresh(document):
+def refreshable_providers(args):
+  """A quota refresh cannot enable, unlock or reconfigure a default home."""
+  try:
+    inventory = claude_auth.claude_inventory(
+      getattr(args, "custom_claude", False), strict=True)
+    if inventory:
+      home = inventory[0]
+      if not home.run:
+        return ("codex",)
+      with claude_auth.lock_home(home):
+        claude_auth.environment(home, os.environ, Path.cwd())
+  except (OSError, claude_auth.Refused):
+    return ("codex",)
+  return tuple(MODELS)
+
+
+def quota_needs_refresh(document, providers=MODELS):
   services = document.get("services", {})
-  for provider in MODELS:
+  for provider in providers:
     service = provider_service(provider, document)
     if not service.get("limits"):
       return True
@@ -1949,14 +1965,19 @@ def main(args, quota, script):
       agents = view_agents(cache, args, now)
       document = quota.cached_quota_report(
         quota_path, quota.load_cache(quota_path) or {}, args)
+      providers = refreshable_providers(args)
+
       def account_check(provider):
+        if provider not in providers:
+          return "registered default unavailable"
         return check_summary_account(provider, document, args, quota)
 
-      if quota_needs_refresh(document) or any(account_check(p) for p in MODELS):
+      if quota_needs_refresh(document, providers) or any(
+          account_check(p) for p in providers):
         with quota.cache_lock(quota_path) as quota_acquired:
           if quota_acquired:
             refresh_args = copy.copy(args)
-            refresh_args.provider = "all"
+            refresh_args.provider = "all" if "claude" in providers else "codex"
             document = quota.refresh_quota_report(
               refresh_args, quota_path, quota.load_cache(quota_path))
           else:
