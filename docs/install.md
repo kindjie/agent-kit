@@ -215,13 +215,13 @@ they conflict; the skills say so. By default it updates only the files of
 the agents present (`~/.claude`, `~/.codex`), follows symlinks to the real
 file, keeps its permissions, and replaces it atomically.
 
-The task and changelog rules are included only when `agent-task doctor`
-and `agent-changelog doctor` both pass at install time (see
-[Agent records](records.md#agent-records)); agents then read whether the tools apply
-rather than each running the checks. The doctors may open a git signing
-prompt. Output says why the section was left out, and `--records on|off`
-overrides the check. Re-run `agent-kit-rules` after configuring the
-records tools or updating agent-kit.
+Automatic installation includes the task and changelog rules when both
+[records doctors](records.md#agent-records) pass with `--allow-drift`.
+Outstanding commits alone do not disable the rules. Record errors or an
+unreachable configured push upstream still fail the check.
+The doctors may open a Git signing prompt. Output says why the section
+was left out, and `--records on|off` overrides the check. Re-run
+`agent-kit-rules` after configuring the records tools or updating agent-kit.
 
 Re-running is safe, and the snippet may be moved anywhere in the file: it is
 replaced where it stands. The BEGIN marker records a hash of the installed

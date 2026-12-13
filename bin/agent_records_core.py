@@ -41,9 +41,6 @@ TIME_RE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}\Z")
 LOG_LINE_RE = re.compile(
   r"- (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}) "
   r"[A-Za-z0-9._@:-]{1,64}(?: -> [A-Za-z0-9._@:,-]+)? -- [^\n]*\n\Z")
-CONFLICT_RE = re.compile(
-  r"<<<<<<< [^\n]*\n(.*?)(?:\|\|\|\|\|\|\| [^\n]*\n(.*?))?"
-  r"=======\n(.*?)>>>>>>> [^\n]*\n", re.S)
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
@@ -399,7 +396,8 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
     timeout = duration(os.environ["AGENT_RECORDS_PUSH_TIMEOUT"],
                        "push timeout")
   writes_git_state = args[0] in (
-    "add", "rm", "reset", "commit", "rebase", "push", "pull", "init")
+    "add", "rm", "reset", "commit", "push", "fetch", "init",
+    "checkout", "restore", "update-ref", "read-tree")
   proc = subprocess.Popen(
     ["git", "-C", str(root), "-c", "core.fsmonitor=false", "-c",
      "gc.auto=0", *args], stdout=subprocess.PIPE,
@@ -444,13 +442,23 @@ def validate_root(root, kind):
   gitdir = Path(gitdir_path)
   if common != gitdir.resolve():
     raise RecordsError("records directory must be a main checkout", 2)
-  marker = root / ".agent-records"
+  return read_marker(root, kind)
+
+
+def read_marker(root, kind=None, code=2):
   try:
-    data = json.loads(marker.read_text())
+    data = json.loads((root / ".agent-records").read_text())
   except (OSError, ValueError):
-    raise RecordsError("missing or invalid .agent-records marker", 2)
-  if data.get("kind") != kind:
-    raise RecordsError("wrong .agent-records kind", 2)
+    raise RecordsError("missing or invalid .agent-records marker", code)
+  if not isinstance(data, dict):
+    raise RecordsError("invalid .agent-records marker", code)
+  if (data.get("kind") not in ("tasks", "changelog") or
+      (kind is not None and data["kind"] != kind)):
+    raise RecordsError("wrong .agent-records kind", code)
+  allowed = data.get("allow", [])
+  if not isinstance(allowed, list) or not all(
+      isinstance(item, str) for item in allowed):
+    raise RecordsError("invalid .agent-records allow list", code)
   return data
 
 
@@ -466,8 +474,7 @@ def allowed_path(path, kind):
 
 
 def lint_layout(root, kind):
-  marker = json.loads((root / ".agent-records").read_text())
-  allowed = marker.get("allow", [])
+  allowed = read_marker(root, kind).get("allow", [])
   errors = []
   for path in git(root, "ls-files")[1].splitlines():
     if not allowed_path(path, kind) and not any(
@@ -912,7 +919,7 @@ def push_enabled(push, root):
 
 
 def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
-           push_timeout=PUSH_TIMEOUT):
+           push_timeout=PUSH_TIMEOUT, other=None):
   """Commit a mapping of repository-relative paths to bytes or None."""
   operation_state(root)
   hook = active_hook(root)
@@ -963,10 +970,8 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
   else:
     journal_path(root).unlink()
   if push_enabled(push, root):
-    try:
-      git(root, "push", timeout=push_timeout)
-    except RecordsError as exc:
-      raise RecordsError(str(exc), 3)
+    from agent_records_publish import publish
+    publish(root, other, push, operation, ident, git_timeout, push_timeout)
 
 
 def log_line_time(line):
@@ -975,112 +980,10 @@ def log_line_time(line):
   return datetime.strptime(stamp, "%Y-%m-%d %H:%M" + seconds + " %z")
 
 
-def union_log_conflicts(text):
-  """Resolve each diff3 conflict whose sides are only log lines appended to
-  an empty base, by keeping both sides' lines in time order (the upstream
-  line first on a tie). None when any conflict is anything else: without
-  a base section an edited or deleted line cannot be told apart."""
-  def resolve(match):
-    ours, base, theirs = match.groups()
-    lines = ours.splitlines(True) + theirs.splitlines(True)
-    if base is None or base or not all(LOG_LINE_RE.match(line)
-                                       for line in lines):
-      raise ValueError
-    return "".join(sorted(lines, key=log_line_time))
-  if "<<<<<<< " not in text:
-    return None
-  try:
-    merged = CONFLICT_RE.sub(resolve, text)
-  except ValueError:
-    return None
-  if re.search(r"^(<<<<<<<|=======|>>>>>>>)", merged, re.M):
-    return None
-  return merged
-
-
-# Conflicts must carry their base so union_log_conflicts can see it.
-DIFF3 = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "merge.conflictStyle",
-         "GIT_CONFIG_VALUE_0": "diff3"}
-
-
-def rebase_active(root):
-  return any(git_path(root, name).exists()
-             for name in ("rebase-merge", "rebase-apply"))
-
-
-def continue_log_rebase(root, steps, timeout):
-  """Carry a stopped rebase through conflicts that are only concurrent log
-  appends; False, leaving the rebase stopped, at any other conflict."""
-  for _ in range(steps):
-    if not rebase_active(root):
-      return True
-    entries = git(root, "status", "--porcelain")[1].splitlines()
-    conflicted = [line[3:] for line in entries if line[:2] == "UU"]
-    if not conflicted or any(line[:2] in ("DD", "AU", "UD", "UA", "DU",
-                                          "AA") for line in entries):
-      return False
-    for name in conflicted:
-      path = root / name
-      try:
-        merged = union_log_conflicts(path.read_bytes().decode("utf-8"))
-      except (OSError, UnicodeDecodeError):
-        return False
-      if merged is None:
-        return False
-      path.write_bytes(merged.encode("utf-8"))
-    git(root, "add", "--", *conflicted)
-    code = git(root, "rebase", "--continue", timeout=timeout, check=False,
-               env={**DIFF3, "GIT_EDITOR": "true"})[0]
-    if code and not any(line[:2] == "UU" for line in
-                        git(root, "status", "--porcelain")[1].splitlines()):
-      return False
-  return not rebase_active(root)
-
-
-def sync(root, push=False, git_timeout=GIT_TIMEOUT, push_timeout=PUSH_TIMEOUT):
-  operation_state(root)
-  if active_hook(root):
-    raise RecordsError("active git hook: " + active_hook(root), 2)
-  dirty = [line for line in status(root).splitlines()
-           if not line[3:].startswith((".records.lock",
-                                       ".records-journal.json"))]
-  ignored = git(root, "ls-files", "--others", "--ignored",
-                "--exclude-standard")[1].splitlines()
-  dirty.extend(path for path in ignored
-               if path not in (".records.lock", ".records-journal.json"))
-  if dirty:
-    raise RecordsError("sync requires a clean tree", 1)
-  if git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
-         "@{upstream}", check=False)[0]:
-    raise RecordsError("sync requires an upstream", 2)
-  old_head = git(root, "rev-parse", "HEAD")[1].strip()
-  count = int(git(root, "rev-list", "--count", "@{upstream}..HEAD")[1])
-  try:
-    try:
-      git(root, "pull", "--rebase", timeout=git_timeout + 30 * count,
-          env=DIFF3)
-    except RecordsError:
-      # Two machines logging to one task conflict only in appended lines.
-      if not (rebase_active(root) and
-              continue_log_rebase(root, count + 1, git_timeout)):
-        raise
-  except (RecordsError, OSError) as exc:
-    started = rebase_active(root)
-    if started:
-      try:
-        git(root, "rebase", "--abort")
-      except RecordsError as abort_error:
-        raise RecordsError("rebase abort failed: " + str(abort_error), 5)
-    if git(root, "rev-parse", "HEAD")[1].strip() != old_head or status(root):
-      raise RecordsError("rebase failed and abort did not restore tree", 5)
-    if not started:
-      raise RecordsError(str(exc), 1)
-    raise RecordsError("rebase failed and was aborted: " + str(exc), 5)
-  if push_enabled(push, root):
-    try:
-      git(root, "push", timeout=push_timeout)
-    except RecordsError as exc:
-      raise RecordsError(str(exc), 3)
+def sync(root, push=False, git_timeout=GIT_TIMEOUT, push_timeout=PUSH_TIMEOUT,
+         other=None, both=False):
+  from agent_records_publish import publish
+  publish(root, other, push, None, None, git_timeout, push_timeout, cross=both)
 
 
 def parse_document(raw):
@@ -1520,10 +1423,10 @@ def resolve_cross(tasks, changes, keep=(), discard=(), validators=None):
 def mutate_cross(tasks, changes, task_changes, change_changes, operation,
                  agent, push=False):
   if not task_changes:
-    mutate(changes, change_changes, operation, agent, push=push)
+    mutate(changes, change_changes, operation, agent, push, other=tasks)
     return
   if not change_changes:
-    mutate(tasks, task_changes, operation, agent, push=push)
+    mutate(tasks, task_changes, operation, agent, push, other=changes)
     return
   for root, edits in ((tasks, task_changes), (changes, change_changes)):
     operation_state(root)
@@ -1585,13 +1488,9 @@ def mutate_cross(tasks, changes, task_changes, change_changes, operation,
   else:
     journal_path(changes).unlink()
     journal_path(tasks).unlink()
-  for root in (changes, tasks):
-    if not push_enabled(push, root):
-      continue
-    try:
-      git(root, "push", timeout=PUSH_TIMEOUT)
-    except RecordsError as exc:
-      raise RecordsError(str(exc), 3)
+  if push_enabled(push, changes) or push_enabled(push, tasks):
+    from agent_records_publish import publish
+    publish(changes, tasks, push, operation, ident, cross=True)
 
 
 @contextmanager
@@ -1664,7 +1563,51 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
       raise
 
 
-def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None):
+def copy_signing_config(root, temp):
+  name = git(root, "config", "user.name")[1].strip()
+  email = git(root, "config", "user.email")[1].strip()
+  git(temp, "config", "user.name", name)
+  git(temp, "config", "user.email", email)
+  for key in ("commit.gpgsign", "gpg.program", "gpg.format",
+              "gpg.ssh.program", "gpg.x509.program", "user.signingkey"):
+    code, value, _ = git(root, "config", "--get", key, check=False)
+    if code == 0:
+      git(temp, "config", key, value.strip())
+
+
+def doctor_records(root, kind, push, other, allow_drift):
+  """Check local records and live drift together under the records locks."""
+  if kind == "tasks":
+    from agent_records_tasks import lint_tasks
+    errors = lint_tasks(root, other)
+  else:
+    from agent_records_changelog import lint_records
+    errors = lint_records(root, other)
+
+  code = 1
+  if push_enabled(push, root):
+    from agent_records_publish import fetch_tip, upstream
+    try:
+      target = upstream(root)
+      tip = fetch_tip(root, target)
+      ahead, behind = git(root, "rev-list", "--left-right", "--count",
+                          "HEAD..." + tip)[1].split()
+    except RecordsError as exc:
+      errors.append("upstream status unknown: " + str(exc))
+      code = exc.code
+    else:
+      name = target.remote + "/" + target.ref.removeprefix("refs/heads/")
+      report = f"upstream {name}: ahead {ahead}, behind {behind}"
+      if not allow_drift and (ahead != "0" or behind != "0"):
+        errors.append(report)
+      else:
+        print(report)
+  if errors:
+    raise RecordsError("\n".join(errors), code)
+
+
+def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
+           allow_drift=False):
   validate_root(root, kind)
   if other:
     validate_root(other, "changelog" if kind == "tasks" else "tasks")
@@ -1690,19 +1633,10 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None):
                          "writable roots: " + str(exc), 1)
     finally:
       probe.unlink(missing_ok=True)
+    doctor_records(root, kind, push, other, allow_drift)
   with tempfile.TemporaryDirectory() as temp:
     git(temp, "init", "-q")
-    name = git(root, "config", "user.name")[1].strip()
-    email = git(root, "config", "user.email")[1].strip()
-    git(temp, "config", "user.name", name)
-    git(temp, "config", "user.email", email)
-    for key in ("commit.gpgsign", "gpg.program", "gpg.format",
-                "gpg.ssh.program", "gpg.x509.program", "user.signingkey"):
-      code, value, _ = git(root, "config", "--get", key, check=False)
-      if code == 0:
-        git(temp, "config", key, value.strip())
+    copy_signing_config(root, temp)
     atomic(Path(temp) / "probe", b"probe\n")
     git(temp, "add", "--", "probe")
     git(temp, "commit", "-m", "Signing probe", "--", "probe")
-  if push_enabled(push, root):
-    git(root, "ls-remote", timeout=PUSH_TIMEOUT)

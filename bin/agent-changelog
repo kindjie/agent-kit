@@ -72,8 +72,11 @@ def parser():
   init.add_argument("path")
   init.add_argument("--adopt", action="store_true")
   init.add_argument("--allow", action="append", default=[])
-  add("doctor", "Check setup; temporary signing probe may prompt.",
-      "agent-changelog doctor")
+  probe = add("doctor", "Check setup, lint records and report upstream "
+              "drift when pushing. May prompt for signing.",
+              "agent-changelog doctor")
+  probe.add_argument("--allow-drift", action="store_true",
+                     help="Report drift without failing for drift alone.")
   new = add("new", "Create an entry and commit it.",
             "agent-changelog --agent helper new --scope example --slug work "
             "--kind scratch --location scratch --why example "
@@ -145,8 +148,10 @@ def parser():
   watch.add_argument("--timeout", default="540")
   watch.add_argument("--interval", default="5")
   watch.add_argument("--pending-wait", default=str(PENDING_WAIT))
-  add("sync", "Pull with rebase and optionally push; writes git state.",
-      "agent-changelog sync")
+  reconcile = add("sync", "Fetch, reconcile records and optionally push.",
+                  "agent-changelog sync")
+  reconcile.add_argument("--both", action="store_true",
+                         help="sync tasks and changelog together")
   recover = add("recover", "Resolve a journal; may write records and commit.",
                 "agent-changelog recover --discard entries/example.md")
   recover.add_argument("--keep", action="append", default=[])
@@ -263,7 +268,8 @@ def main():
   if naming_task and tasks is None:
     raise RecordsError("tasks directory is not configured", 2)
   if args.command == "doctor":
-    doctor(root, "changelog", push_policy(cfg, tasks, root), args.wait, tasks)
+    doctor(root, "changelog", push_policy(cfg, tasks, root), args.wait, tasks,
+           allow_drift=args.allow_drift)
     print("ok")
     return 0
   if args.command == "watch":
@@ -273,6 +279,10 @@ def main():
   agent = "reader" if read else require_agent(getattr(args, "agent", None))
   writes = [] if read else [root]
   if args.command in ("update", "mistake") and getattr(args, "transfer", None):
+    writes.append(tasks)
+  if args.command == "sync" and args.both:
+    if tasks is None:
+      raise RecordsError("sync --both requires tasks and changelog", 2)
     writes.append(tasks)
   if args.command == "recover" and tasks:
     writes.append(tasks)
@@ -304,9 +314,10 @@ def main():
         print(warning)
       return 1 if errors else 0
     elif args.command == "migrate":
-      migrate(root, args, agent, push_policy(cfg, tasks, root))
+      migrate(root, args, agent, push_policy(cfg, tasks, root), tasks)
     elif args.command == "sync":
-      sync(root, push_policy(cfg, tasks, root))
+      sync(root, push_policy(cfg, tasks, root), other=tasks,
+           both=args.both)
     elif args.command == "recover":
       from agent_records_core import (read_journal, resolve_cross,
                                       recover_single)

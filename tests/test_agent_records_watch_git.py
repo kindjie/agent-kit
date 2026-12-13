@@ -244,7 +244,9 @@ class WatchGitTest(RecordsFixture):
                           env=self.env)
     git(self.tasks, "remote", "add", "origin", str(remote))
     task = self.tasks / "T-0001-example.md"
-    head = "id: T-0001\nstatus: open\n\n## Log\n\n"
+    self.run_cmd("agent-task", "--agent", "agent-a", "new",
+                 "--title", "Example")
+    head = task.read_text().split("## Log")[0] + "## Log\n"
     first = "- 2026-12-09 18:00:00 -0700 agent-a -- started\n"
     task.write_text(head + first)
     git(self.tasks, "add", task.name)

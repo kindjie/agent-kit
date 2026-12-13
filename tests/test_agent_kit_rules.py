@@ -224,6 +224,18 @@ class RulesTest(unittest.TestCase):
     self.assertEqual(RULES.default_targets(home),
                      [home / ".claude/CLAUDE.md"])
 
+  def test_install_keeps_records_rules_during_sync_drift(self):
+    # A working store can fall behind any time another machine publishes.
+    tools = self.root / "bin"
+    tools.mkdir()
+    for name in ("agent-task", "agent-changelog"):
+      tool = tools / name
+      tool.write_text(
+        '#!/bin/sh\necho "ahead 1, behind 1"\n'
+        'test "$*" = "doctor --allow-drift"\n')
+      tool.chmod(0o755)
+    self.assertEqual(RULES.records_ready(tools), (True, None))
+
   def test_doctors_run_once_and_report_why(self):
     tools = self.root / "bin"
     tools.mkdir()

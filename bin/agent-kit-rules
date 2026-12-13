@@ -6,9 +6,8 @@ Installed, the BEGIN marker carries a hash of the text it wraps, so a later
 run can tell an untouched snippet, which it replaces wherever it now sits,
 from one the user edited, which it leaves alone unless forced.
 
-The records section is included only when `agent-task doctor` and
-`agent-changelog doctor` both pass here, once, at install time: agents then
-read whether the tools apply instead of each probing them.
+At install time both records doctors must pass with --allow-drift.
+An outstanding sync does not disable otherwise working records tools.
 """
 
 from __future__ import annotations
@@ -59,8 +58,8 @@ def records_ready(tools: Path = HERE) -> tuple[bool, str | None]:
     if not command:
       return False, f"{name} not found"
     try:
-      result = subprocess.run([command, "doctor"], capture_output=True,
-                              text=True, timeout=180)
+      result = subprocess.run([command, "doctor", "--allow-drift"],
+                              capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as exc:
       return False, f"{name} doctor: {exc}"
     if result.returncode != 0:

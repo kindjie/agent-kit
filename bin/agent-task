@@ -97,8 +97,11 @@ def parser():
   init.add_argument("path")
   init.add_argument("--adopt", action="store_true")
   init.add_argument("--allow", action="append", default=[])
-  add("doctor", "Check records setup; probe writes only temporary data and "
-      "may prompt for signing.", "agent-task doctor")
+  probe = add("doctor", "Check setup, lint records and report upstream "
+              "drift when pushing. May prompt for signing.",
+              "agent-task doctor")
+  probe.add_argument("--allow-drift", action="store_true",
+                     help="Report drift without failing for drift alone.")
   new = add("new", "Write a task file and .next-id commit.",
             "agent-task --agent helper new --title 'Example task'")
   new.add_argument("--title", required=True)
@@ -312,8 +315,10 @@ def parser():
   watch.add_argument("--timeout", default="540")
   watch.add_argument("--interval", default="5")
   watch.add_argument("--pending-wait", default=str(PENDING_WAIT))
-  add("sync", "Pull with rebase and optionally push; writes git state.",
-      "agent-task sync")
+  reconcile = add("sync", "Fetch, reconcile records and optionally push.",
+                  "agent-task sync")
+  reconcile.add_argument("--both", action="store_true",
+                         help="sync tasks and changelog together")
   recover = add("recover", "Resolve a pending journal; may write records "
                 "and commit.", "agent-task recover --discard T-0001-task.md")
   recover.add_argument("--keep", action="append", default=[])
@@ -449,7 +454,8 @@ def main():
     except RecordsError as exc:
       raise RecordsError("changelog is unreadable: " + str(exc), 5)
   if args.command == "doctor":
-    doctor(root, "tasks", push_policy(cfg, root, changes), args.wait, changes)
+    doctor(root, "tasks", push_policy(cfg, root, changes), args.wait, changes,
+           allow_drift=args.allow_drift)
     print("ok")
     return 0
   if args.command == "events":
@@ -465,6 +471,10 @@ def main():
   agent = "reader" if read else require_agent(args.agent)
   roots_to_write = [] if read else [root]
   if args.command == "close" and (args.transfer or args.by):
+    roots_to_write.append(changes)
+  if args.command == "sync" and args.both:
+    if changes is None:
+      raise RecordsError("sync --both requires tasks and changelog", 2)
     roots_to_write.append(changes)
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
@@ -495,7 +505,7 @@ def write_or_read(args, cfg, root, changes, agent, authoritative,
                   dependency_read):
   """Run the selected command under main's locks; return its exit code."""
   if args.command == "new":
-    new_task(root, args, agent, push_policy(cfg, root, changes))
+    new_task(root, args, agent, push_policy(cfg, root, changes), changes)
   elif args.command in ("show", "list", "next"):
     task_read(root, changes, args, authoritative)
   elif args.command == "unread":
@@ -509,7 +519,8 @@ def write_or_read(args, cfg, root, changes, agent, authoritative,
       print(error)
     return 1 if errors else 0
   elif args.command == "sync":
-    sync(root, push_policy(cfg, root, changes))
+    sync(root, push_policy(cfg, root, changes), other=changes,
+         both=args.both)
   elif args.command == "recover":
     from agent_records_core import (read_journal, resolve_cross,
                                     recover_single)

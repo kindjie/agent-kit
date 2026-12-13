@@ -174,7 +174,7 @@ class CrossTest(RecordsFixture):
       if entries:
         self.assertIn("tasks: " + task, entries[0].read_text())
 
-  def test_mutation_push_finishes_before_sync_pull(self):
+  def test_mutation_push_finishes_before_sync_fetch(self):
     self.init()
     remote = self.base / "remote.git"
     subprocess.run(["git", "init", "--bare", "-q", str(remote)],
@@ -192,7 +192,7 @@ class CrossTest(RecordsFixture):
       "if [ \"$7\" = push ]; then\n"
       "  : > \"$PUSH_STARTED\"\n  sleep 1\n"
       "  : > \"$PUSH_FINISHED\"\nfi\n"
-      "if [ \"$7\" = pull ] && [ ! -e \"$PUSH_FINISHED\" ]; then\n"
+      "if [ \"$7\" = fetch ] && [ ! -e \"$PUSH_FINISHED\" ]; then\n"
       "  : > \"$OVERLAP\"\nfi\n"
       "exec \"$REAL_GIT\" \"$@\"\n")
     wrapper.chmod(0o755)
