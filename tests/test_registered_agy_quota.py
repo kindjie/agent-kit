@@ -1,5 +1,6 @@
 """Registered Antigravity CLI quota, entirely in disposable homes."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import fcntl
 import io
 import json
@@ -64,6 +65,8 @@ if args == ["usage", "--json"]:
                 remaining_fraction=fraction, reset_time=int(time.time())+3600)
   data = dict(groups=[dict(buckets=[bucket("gemini","weekly",0.61),
     bucket("3p","weekly",1),bucket("gemini","5h",0.03)])])
+  if fixture.get("weekly_only"):
+    data["groups"][0]["buckets"] = data["groups"][0]["buckets"][:1]
 else:
   assert "/credits" in args
   if fixture.get("fail_credit"):
@@ -98,9 +101,11 @@ class RegisteredAgy(unittest.TestCase):
                     PATH=os.environ["PATH"], AGY_BIN=str(self.exe),
                     CLAUDE_BIN="/missing", CODEX_BIN="/missing",
                     XDG_CACHE_HOME=str(self.root / "cache"))
-    self.enterContext(patch.dict(os.environ, self.env, clear=True))
-    self.enterContext(patch.object(auth, "real_home", return_value=self.root))
-    self.enterContext(patch.object(auth, "supported", return_value=True))
+    stack = ExitStack()
+    self.addCleanup(stack.close)
+    stack.enter_context(patch.dict(os.environ, self.env, clear=True))
+    stack.enter_context(patch.object(auth, "real_home", return_value=self.root))
+    stack.enter_context(patch.object(auth, "supported", return_value=True))
     self.cache = quota.default_cache_path()
     self.companion = Path(str(self.cache) + ".antigravity-homes-v1.json")
 
@@ -358,6 +363,13 @@ class RegisteredAgy(unittest.TestCase):
       self.assertIn("5h", text)
       self.assertNotIn("@", text)
       self.assertNotIn("C/G", text)
+
+  def test_single_weekly_is_complete(self):
+    self.configure(weekly_only=True)
+    lane = self.read("--strict")["antigravity_homes"]["second"]
+    self.assertEqual(lane["data_status"], "complete")
+    self.assertEqual([item["limit_id"] for item in lane["limits"]],
+                     ["antigravity:gemini:weekly"])
 
   def test_invalid_inventory_falls_back(self):
     self.inventory.write_text("{}")

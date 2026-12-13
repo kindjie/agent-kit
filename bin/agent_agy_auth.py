@@ -302,7 +302,10 @@ def supported():
 def fingerprint(exe):
   with open(exe, "rb") as stream:
     info = os.fstat(stream.fileno())
-    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    sha = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+      sha.update(chunk)
+    digest = sha.hexdigest()
   return ":".join(map(str, (info.st_dev, info.st_ino, info.st_size,
                             info.st_mtime_ns, digest)))
 
