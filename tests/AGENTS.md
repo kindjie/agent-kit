@@ -765,6 +765,18 @@ suite stays fast. Lock wait coverage distinguishes a live exclusive writer
 from a finished writer whose metadata remains while a shared reader holds
 the lock.
 
+For publication changes, exercise both commands against isolated local
+remotes. Cover a stale push, concurrent log appends, duplicate allocations,
+partial delivery, joint sync of a transfer to a new task and recovery
+without repeating the original write. Check that the installer accepts
+drift alone and still reports setup failures.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+  tests.test_agent_records_publish tests.test_agent_records_watch_git \
+  tests.test_agent_records_doctor tests.test_agent_kit_rules
+```
+
 For a faster records-only run, the optional standard-library runner executes
 independent test classes in parallel. Its worker count defaults to
 `os.cpu_count()` and it uses the same temporary fixtures:

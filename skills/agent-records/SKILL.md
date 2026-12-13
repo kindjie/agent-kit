@@ -138,10 +138,16 @@ authorized writer uses `agent-task --agent ID recover` or
 `agent-changelog --agent ID recover`.
 An explicit `--unlocked` diagnostic read may show incomplete state and is
 marked unverified. Do not use it to establish a gate or ownership decision.
-`doctor` is a write/signing probe, not a routine status read; it also provisions
-missing lock files in newly cloned records repositories. If signing or recovery
-fails, retain the error, coordinate one recovery owner, and avoid parallel
-retries. Continue independent work where possible.
+`doctor` provisions missing locks, checks signing, lints records and checks
+live upstream drift when pushing is enabled. Use it for diagnosis.
+On exit 3 from a write, keep the local commit and do not repeat the
+mutation. Check delivery for each repository. After resolving the cause,
+run `agent-task --agent ID sync` or `agent-changelog --agent ID sync` on the
+pending side. If linked changes need both upstreams together, use
+`agent-task --agent ID sync --both`.
+See [publishing records](../../docs/records.md#publishing-records).
+If signing or recovery fails, retain the error and coordinate one recovery
+owner. Continue independent work while avoiding parallel retries.
 
 ## Correcting records
 

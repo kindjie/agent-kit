@@ -431,7 +431,7 @@ def default_repos(extra):
   return joined(([current] if current else []) + list(extra or []))
 
 
-def new_task(root, args, agent, push):
+def new_task(root, args, agent, push, changes=None):
   title = one_line(args.title, "title")
   if not args.claim and (args.model is not None or
                          args.model_unknown is not None or
@@ -506,7 +506,7 @@ def new_task(root, args, agent, push):
            ".next-id": (str(number + 1) + "\n").encode()}
   validate_task_post(root, edits)
   mutate(root, edits,
-         "Create " + ident, agent, push)
+         "Create " + ident, agent, push, other=changes)
   print(ident)
 
 
@@ -992,7 +992,8 @@ def alter_task(root, args, agent, push, changes=None):
           str(path.relative_to(root)): put_task(fields, order, body),
           str(other.relative_to(root)): put_task(ofields, oorder, obody)}
         validate_task_post(root, edits)
-        mutate(root, edits, "Unlink " + args.task, agent, push)
+        mutate(root, edits, "Unlink " + args.task, agent, push,
+               other=changes)
         return
       if not any(x.split(":", 1)[-1] == args.remove for x in links):
         raise RecordsError("link not found", 1)
@@ -1023,7 +1024,8 @@ def alter_task(root, args, agent, push, changes=None):
                str(other.relative_to(root)):
                put_task(ofields, oorder, obody)}
       validate_task_post(root, edits)
-      mutate(root, edits, "Link " + args.task, agent, push)
+      mutate(root, edits, "Link " + args.task, agent, push,
+             other=changes)
       return
     fields["links"] = joined(links)
     body = append_log(body, agent, "Updated links" +
@@ -1069,7 +1071,8 @@ def alter_task(root, args, agent, push, changes=None):
   target = path.name if command == "reopen" else relative
   edits[target] = put_task(fields, order, body)
   validate_task_post(root, edits)
-  mutate(root, edits, command.capitalize() + " " + args.task, agent, push)
+  mutate(root, edits, command.capitalize() + " " + args.task, agent, push,
+         other=changes)
 
 
 def close_task(root, changes, args, agent, push):
@@ -1400,7 +1403,8 @@ def lint_tasks(root, changes=None, overrides=None):
         if key not in fields and key not in OPTIONAL:
           errors.append(str(path) + ": missing " + key)
       if fields["id"] in graph:
-        errors.append(str(path) + ": duplicate task ID")
+        errors.append(str(path) + ": duplicate task ID " + fields["id"] +
+                      ". See docs/records.md to renumber the local task.")
       graph[fields["id"]] = dependency_ids(fields.get("depends-on", ""))
       read_estimates(fields.get("estimates", ""))
       helper_models = read_helper_models(fields.get("helper-models", ""))

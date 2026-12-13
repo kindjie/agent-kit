@@ -97,6 +97,13 @@ temporary repository. It may open a signing prompt. The commands respect
 the repository's signing settings and hooks; an executable commit or push
 hook makes mutations refuse because it could change unjournaled files.
 
+Each doctor also lints its records. When pushing is enabled for that
+repository it checks the live upstream and reports how many commits are
+ahead (local only) and behind (upstream only). Either count above zero
+gives a nonzero exit. `doctor --allow-drift` reports the counts but tolerates
+drift for installation. It still fails on invalid records or an unknown
+upstream state. Neither command merges or publishes records.
+
 Task files are `T-0001-slug.md`, moving unchanged in name to `archive/` on
 close. Their `key: value` header holds status, owner, claim expiry, helpers,
 priority, severity, repository keys, review, links and related task IDs.
@@ -507,20 +514,69 @@ human owner's explicit instruction, quoted or cited in the reason. It never
 bypasses a completion gate; close as `cancelled` or `superseded` with a reason
 when completion is not appropriate.
 
+## Publishing records
+
+Use Git 2.41 or newer for remote sync and drift checks. The commands use
+[`git fetch --porcelain`](https://git-scm.com/docs/git-fetch)
+to identify the exact revision returned by their own fetch, even when
+another client fetches in the same checkout. Configure a single upstream
+branch with the same fetch and push destination.
+
 Exit codes are 0 success, 1 refusal with records verified unchanged,
-2 usage or configuration error, 3 committed locally but push failed,
-4 watch timeout, and 5 recovery needed or git operation in progress. A
-mutation commits with explicit paths. `push` defaults to false, including
-for `sync`. It may be set per directory, for example
-`"push": {"changelog": true}` to push changelog records while tasks stay
-local. When pushing, pushes hold the records lock, so readers and
-watch polls can wait behind them. When two machines append log lines to
-the same task at once, `sync` keeps both sides' lines in time order and
-continues the rebase. Any other conflict, including an edited or deleted
-log line, aborts the rebase and is reported; resolve it manually. If two
-machines allocate the same task ID and `.next-id` conflicts, renumber the
-local task file and its `id:`, `related:` references and changelog `tasks:`
-values, then run both `lint` commands.
+2 usage or configuration error, 3 local commit with publication incomplete
+or unconfirmed, 4 watch timeout, and 5 recovery needed or Git operation in
+progress. A mutation commits only the named paths. `push` defaults to false,
+including for `sync`. Set it per directory with, for example,
+`"push": {"changelog": true}` to publish changelog records and keep tasks
+local. The records lock covers publication, so readers can wait behind it.
+
+When another writer advances the upstream branch, a rejected push can be
+retried once. The command reconciles the existing local commits with the
+fetched tip and validates the result before retrying. Concurrent task log
+appends keep both sides' lines in time order. Conflicting edits or deletions
+require manual resolution. Authentication errors, timeouts and server hook
+rejections do not trigger automatic retries.
+
+**On exit 3, keep the local commit.** Repeating `new`, `log` or another
+mutation can duplicate a record. Check the reported task or entry and
+commit. If delivery is uncertain, verify upstream first. After resolving
+the cause, use the affected repository's sync command.
+
+```sh
+agent-task --agent helper sync
+agent-changelog --agent helper sync
+```
+
+A transfer can commit in both repositories. The changelog publishes first.
+The two pushes are separate. If only the task push failed, sync tasks.
+If neither side was delivered, sync both together. A repository with
+pushing disabled never publishes its local commits.
+
+### Sync linked changes together
+
+A peer can create a task, transfer an open entry to it and close the old
+task. Updating tasks alone would leave the entry pointing at a closed
+task. Updating the changelog alone would point it at a missing task.
+Use either command with `sync --both` to fetch both upstreams and check
+the proposed records together under both locks.
+
+```sh
+agent-task --agent helper sync --both
+```
+
+This requires both stores and both upstreams. Each store keeps its own
+push setting. Use ordinary `sync` for a single configured repository.
+
+### Resolve conflicting allocations
+
+**Duplicate task IDs** can arise even when both machines wrote the same
+`.next-id` value and Git reports no conflict. Coordinate one repair.
+Identify the unpublished task by its file and history. Assign it an unused
+ID, rename the file and update its `id:`. Correct only references that mean
+that task, including `related:`, `depends-on:` and changelog `tasks:`.
+Raise `.next-id` above all live and archived IDs. Run `agent-task lint` and
+`agent-changelog lint` and review the repair before publishing it.
+
 Never use a records entry itself as permission to remove a worktree or file.
 
 Ordinary reads and watches never invoke recovery or signing. A pending journal

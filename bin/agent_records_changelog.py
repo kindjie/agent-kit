@@ -166,7 +166,7 @@ def new_entry(root, tasks_root, args, agent, push, mistake=False):
     body = "## Notes\n\n" + body_notes + "\n"
   relative = str(path.relative_to(root))
   mutate(root, {relative: put_record(fields, order, body, mistake)},
-         "Create " + relative, agent, push)
+         "Create " + relative, agent, push, other=tasks_root)
   print(relative)
   if not mistake and (warning := location_warning(
       fields["location"], fields.get("kind", ""))):
@@ -271,7 +271,7 @@ def update_record(root, tasks_root, args, agent, push, mistake=False):
     mutate_cross(tasks_root, root, task_edits, change_edits,
                  operation, agent, push)
   else:
-    mutate(root, change_edits, operation, agent, push)
+    mutate(root, change_edits, operation, agent, push, other=tasks_root)
   if (args.command == "update" and not mistake and
       args.location is not None and
       (warning := location_warning(fields["location"],
@@ -381,7 +381,7 @@ def watch_record(root, tasks, args):
     time.sleep(min(interval, deadline - time.monotonic()))
 
 
-def migrate(root, args, agent, push):
+def migrate(root, args, agent, push, tasks_root=None):
   try:
     mapping = json.loads(Path(args.set_repos).read_text())
   except (OSError, ValueError) as exc:
@@ -396,11 +396,19 @@ def migrate(root, args, agent, push):
     edits[relative] = put_record(fields, order, body)
     print(relative, "->", fields["repos"])
   if args.write and edits:
-    mutate(root, edits, "Migrate entry repositories", agent, push)
+    mutate(root, edits, "Migrate entry repositories", agent, push,
+           other=tasks_root)
 
 
 def lint_records(root, tasks_root=None):
   errors = lint_layout(root, "changelog")
+  if tasks_root:
+    from agent_records_tasks import CLOSED, read_task, task_files
+    task_paths = {}
+    for path in task_files(tasks_root, True):
+      ident = "-".join(path.name.split("-", 2)[:2])
+      # As in task_path(), only a unique filename can resolve a link.
+      task_paths[ident] = None if ident in task_paths else path
   for path in sorted((root / "entries").glob("*.md")) + sorted(
       (root / "mistakes").glob("*.md")):
     try:
@@ -429,14 +437,16 @@ def lint_records(root, tasks_root=None):
         if any(k not in KINDS for k in fields["kind"].split(" + ")):
           errors.append(str(path) + ": invalid kind")
       if tasks_root:
-        from agent_records_tasks import task_path, read_task, CLOSED
         for ident in comma(fields.get("tasks", "")):
+          target = task_paths.get(ident)
           try:
-            task, _, _ = read_task(task_path(tasks_root, ident))
-            if task["status"] in CLOSED and fields["status"] == "open":
-              errors.append(str(path) + ": open record names archived task")
+            task = read_task(target)[0] if target else None
           except RecordsError:
+            task = None
+          if task is None:
             errors.append(str(path) + ": missing task " + ident)
+          elif task["status"] in CLOSED and fields["status"] == "open":
+            errors.append(str(path) + ": open record names archived task")
     except (RecordsError, KeyError) as exc:
       errors.append(str(path) + ": " + str(exc))
   return errors
