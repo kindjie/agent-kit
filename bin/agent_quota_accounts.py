@@ -104,7 +104,8 @@ def read_inventory(provider, primary, descriptor=Home, *, home=None):
   desktops = [account for account in accounts if account.role == primary]
   if len(desktops) != 1:
     return ()
-  lanes = sorted(account for account in accounts if account.role == "lane")
+  lanes = sorted((a for a in accounts if a.role == "lane"),
+                 key=lambda a: a.label)
   return (*desktops, *lanes)
 
 

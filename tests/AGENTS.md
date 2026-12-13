@@ -371,7 +371,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_registered_agy_quota
 Run with the other registered home, quota, status and privacy suites.
 A synthetic CLI checks the real-home environment, qualified executable,
 lock inheritance, source selection, cooldowns, identity, last-known and
-duplicate readings, hook filtering, companion and width limits. Real
+duplicate readings, hook filtering, companion and width limits. Include
+multi-lane reads, symlinked default transcripts, helper cleanup after
+success, final wait timeouts and the reserved identity check budget. Real
 sign-in, file storage, plan selection and terminal rendering need separate
 owner checks.
 

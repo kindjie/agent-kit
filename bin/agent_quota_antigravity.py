@@ -324,7 +324,7 @@ def record_antigravity_statusline(stream: Any) -> None:
     observed = agy_statusline(data)
     if observed and agy_auth.agy_inventory():
       path = data.get("transcript_path")
-      root = agy_auth.real_home() / ".gemini"
+      root = (agy_auth.real_home() / ".gemini").resolve()
       if (not isinstance(path, str) or not Path(path).is_absolute()
           or root not in Path(path).resolve().parents):
         return

@@ -32,6 +32,13 @@ OVERRIDES = {
   "AGY_CLI_TOKEN_SEEDED", "AGY_ACP_ENABLE_GATEWAY_AUTH", "AGY_UNIFIED_LOGINS",
   "CLOUDSDK_CORE_ACCOUNT", "CLOUDSDK_ACTIVE_CONFIG_NAME",
   "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+  # Billing and version selection. Do not let an override invalidate the
+  # qualified executable's behavior.
+  "AGY_BUSINESS_PAYGO_TIER", "AGY_CLI_VERSION_OVERRIDE",
+  # UI/server routing and model selection. Adjacent binary strings leave
+  # the spelling of the experiment profile selector ambiguous.
+  "AGY_DEV_UI_URL", "AGY_ENABLE_HUB", "AGY_CLI_MODEL_EXPERIMENT_PROFILE",
+  "AGY_CLI_MODEL_EXPERIMENT_PROFILES",
   # Routing, including conservative exclusions for endpoint and TLS options.
   "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "AGY_CA_CERT",
   "AGY_PROXY_STRICT_SSL", "AGY_ENABLE_SHARED_SERVER", "AGY_REMOTE_AGENT_BACKEND",
@@ -259,16 +266,20 @@ def run(argv, env, fds, deadline, *, limit=131072, probe=False):
             raise Refused("agy_output_limit")
         else:
           raise Refused("agy_timeout")
-      code = child.wait(timeout=remaining(deadline))
+      try:
+        code = child.wait(timeout=remaining(deadline))
+      except subprocess.TimeoutExpired:
+        raise Refused("agy_timeout") from None
       if code != (1 if probe else 0):
         raise Refused("agy_command_failed")
       return bytes(output)
     finally:
-      if child.returncode is None:
-        try:
-          os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-          pass
+      # A helper can close stdout and outlive a successful probe while
+      # holding both inherited locks. This group belongs to this probe.
+      try:
+        os.killpg(child.pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
 
 
 def signed_in(exe, home, env, fds, deadline):

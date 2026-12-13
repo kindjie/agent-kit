@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -248,18 +249,103 @@ class RegisteredAgy(unittest.TestCase):
     self.assertEqual((self.lane / "calls").read_text().splitlines(),
                      ["login", "usage", "login"] * 2)
 
-  def test_hook_rejects_ambiguous_transcript_before_cache(self):
-    def record(path):
-      payload = dict(product="antigravity", email="a@example.test",
-                     transcript_path=str(path),
-                     quota={"gemini-weekly": {"remaining_fraction": .5}})
-      quota.record_antigravity_statusline(io.BytesIO(json.dumps(payload).encode()))
-    for path in (self.lane / "file", self.main / "../outside", "relative"):
-      record(path)
-    with patch.dict(os.environ, {auth.FORCE: "1"}):
-      record(self.main / "file")
+  def record(self, path):
+    payload = dict(product="antigravity", email="a@example.test",
+                   transcript_path=str(path),
+                   quota={"gemini-weekly": {"remaining_fraction": .5}})
+    with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(
+        json.dumps(payload).encode()))):
+      self.assertEqual(quota.main(
+        ["antigravity", "--record-antigravity-statusline"]), 0)
+
+  def test_two_lanes_in_all_readers(self):
+    other = self.lane.parent / "extra"
+    other.mkdir(mode=0o700)
+    for name in ".agent-kit.lock", ".agent-kit.refresh.lock":
+      (other / name).touch(mode=0o600)
+    (other / "fixture").write_text('{"email":"c@example.test"}')
+    data = json.loads(self.inventory.read_text())
+    data["accounts"]["extra"] = dict(role="lane", run=True)
+    self.inventory.write_text(json.dumps(data))
+    self.assertEqual([home.label for home in auth.agy_inventory()],
+                     ["main", "extra", "second"])
+    report = self.read("--strict")
+    self.assertEqual(list(report["antigravity_homes"]), ["extra", "second"])
+    self.assertTrue(all(s["identity_status"] == "verified"
+                        for s in report["antigravity_homes"].values()))
+    with patch("sys.stdout", io.StringIO()) as out, patch.object(
+        status, "trigger_refresh"):
+      self.assertEqual(status.main(["tmux", "1", "160"]), 0)
+    for label in ("a…", "b…", "c…"):
+      self.assertIn(label, out.getvalue())
+    self.record(self.main / "file")
+    self.assertTrue(quota.statusline_cache_path().exists())
+
+  def test_resolved_default_transcript_root(self):
+    actual = self.root / "state"
+    self.main.rename(actual)
+    self.main.symlink_to(actual)
+    (actual / "escape").symlink_to(self.lane)
+    self.record(self.main / "escape/file")
     self.assertFalse(self.cache.parent.exists())
-    record(self.main / "file")
+    self.record(actual / "file")
+    self.assertTrue(quota.statusline_cache_path().exists())
+
+  def test_additional_billing_routing_and_version_overrides(self):
+    for key in ("AGY_BUSINESS_PAYGO_TIER", "AGY_DEV_UI_URL",
+                "AGY_CLI_VERSION_OVERRIDE", "AGY_CLI_MODEL_EXPERIMENT_PROFILES",
+                "AGY_CLI_MODEL_EXPERIMENT_PROFILE", "AGY_ENABLE_HUB"):
+      with self.subTest(key=key), self.assertRaisesRegex(
+          auth.Refused, "agy_auth_override"):
+        auth.check_env({key: "1"})
+
+  def test_successful_probe_releases_inherited_locks(self):
+    # This helper closes stdout but retains both lock descriptors. It
+    # exits on its own if a failing implementation leaves it running.
+    helper = """
+import subprocess, sys
+child = subprocess.Popen(
+  [sys.executable, "-c", "import time; time.sleep(3)"],
+  close_fds=False, stdout=subprocess.DEVNULL)
+print(child.pid)
+"""
+    home = auth.agy_inventory()[1]
+    with auth.home_locks(home, time.monotonic()+5) as fds:
+      pid = int(auth.run([sys.executable, "-c", helper], os.environ,
+                         fds, time.monotonic()+5))
+    try:
+      for refresh in (True, False):
+        with auth.locked(home.lock(refresh), wait_until=time.monotonic()+1):
+          pass
+    except auth.Refused:
+      try:
+        os.kill(pid, 9)
+      except ProcessLookupError:
+        pass
+      raise
+
+  def test_wait_timeout_after_stdout_eof(self):
+    code = "import os, time; os.close(1); time.sleep(10)"
+    with self.assertRaisesRegex(auth.Refused, "^agy_timeout$"):
+      auth.run([sys.executable, "-c", code], os.environ, (), time.monotonic()+1)
+
+  def test_usage_reserves_time_for_identity(self):
+    with patch.object(auth, "run", wraps=auth.run) as run:
+      service = quota.agy_verified(auth.agy_inventory()[0])
+    self.assertEqual(service["identity_status"], "verified")
+    first, usage, credits, last = run.call_args_list
+    self.assertEqual(usage.args[0][-2:], ["usage", "--json"])
+    self.assertEqual(first.args[3], last.args[3])
+    self.assertLessEqual(usage.args[3], last.args[3] - 5)
+    self.assertLessEqual(credits.args[3], last.args[3] - 5)
+
+  def test_hook_rejects_ambiguous_transcript_before_cache(self):
+    for path in (self.lane / "file", self.main / "../outside", "relative"):
+      self.record(path)
+    with patch.dict(os.environ, {auth.FORCE: "1"}):
+      self.record(self.main / "file")
+    self.assertFalse(self.cache.parent.exists())
+    self.record(self.main / "file")
     self.assertTrue(quota.statusline_cache_path().exists())
 
   def test_width_and_privacy(self):

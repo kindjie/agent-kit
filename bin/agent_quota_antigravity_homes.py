@@ -28,8 +28,9 @@ def agy_verified(home):
     def dispatch(command):
       args = ["usage", "--json"] if command == "usage" else agy_print_args(command)
       # Leave time for the mandatory second identity check.
-      until = deadline if command == "usage" else min(
-        deadline - 5, time.monotonic() + 12)
+      until = deadline - 5
+      if command == "credits":
+        until = min(until, time.monotonic() + 12)
       output = agy_auth.run([exe, *home.prefix, *args], env, fds, until)
       return agy_response(output.decode("utf-8"), command)
 
