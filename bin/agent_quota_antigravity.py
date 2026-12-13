@@ -1,6 +1,8 @@
 """Antigravity observations. Included by agent-quota, like its views."""
 
 import selectors
+import agent_agy_auth as agy_auth
+from agent_agy_auth import pinned_agy
 from collections.abc import Callable
 
 AGY_FRESH_SECONDS = 300
@@ -27,6 +29,9 @@ def antigravity_source_matches(service: Any) -> bool:
 
 
 def visible_antigravity(document: dict[str, Any], provider: str) -> dict[str, Any]:
+  if provider not in ("antigravity", "all") or antigravity_source() not in (
+      None, "cli", "statusline"):
+    document.pop("antigravity_homes", None)
   services = document.get("services", {})
   service = services.get("antigravity")
   if not isinstance(service, dict):
@@ -43,7 +48,7 @@ def antigravity_enabled(previous_services: dict[str, Any]) -> bool:
   source = antigravity_source()
   if source is not None:
     return source in ("cli", "statusline")
-  if statusline_cache_path().is_file():
+  if agy_auth.agy_inventory() or statusline_cache_path().is_file():
     return True
   previous = previous_services.get("antigravity")
   return (isinstance(previous, dict) and previous.get("source_mode") == "cli"
@@ -80,33 +85,19 @@ def agy_run(executable: str, arguments: list[str], timeout: int) -> str:
   return output.decode("utf-8")
 
 
-@contextmanager
-def pinned_agy(executable: str) -> Iterator[str]:
-  # Use the same executable for its identity check and both slash commands,
-  # even if an update replaces the installed pathname during collection.
-  # Try HOME if the temporary directory is on a different filesystem.
-  installed = Path(executable).resolve(strict=True)
-  for parent in (tempfile.gettempdir(), str(Path.home())):
-    try:
-      directory = tempfile.TemporaryDirectory(prefix="agy-quota-", dir=parent)
-    except OSError:
-      continue
-    with directory as scratch:
-      pinned = Path(scratch) / "agy"
-      try:
-        os.link(installed, pinned)
-      except OSError:
-        continue
-      yield str(pinned)
-      return
-  raise OSError("Unable to pin Antigravity CLI for quota collection")
-
-
 def agy_command(executable: str, command: str) -> dict[str, Any]:
-  raw = json.loads(agy_run(executable, [
+  return agy_response(agy_run(executable, agy_print_args(command), 15), command)
+
+
+def agy_print_args(command):
+  return [
     "--log-file", os.devnull, "--settings", '{"disableSlashCommands":false}',
     "-p", f"/{command}", "--print-timeout", "10s", "--output-format", "json",
-  ], 15), parse_float=Decimal if command == "usage" else float)
+  ]
+
+
+def agy_response(output, command):
+  raw = json.loads(output, parse_float=Decimal if command == "usage" else float)
   response = raw.get("command") if isinstance(raw, dict) else None
   usage = raw.get("usage") if isinstance(raw, dict) else None
   if (not isinstance(response, dict) or response.get("name") != command
@@ -323,11 +314,21 @@ def read_agy_cache(path: Path) -> dict[str, Any] | None:
 def record_antigravity_statusline(stream: Any) -> None:
   if os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE") not in (None, "statusline"):
     return
+  if agy_auth.FORCE in os.environ:
+    return
   raw = stream.read(AGY_MAX_INPUT + 1)
   try:
-    observed = (agy_statusline(json.loads(raw, parse_float=Decimal))
-                if len(raw) <= AGY_MAX_INPUT else None)
-  except (ValueError, InvalidOperation, RecursionError):
+    if len(raw) > AGY_MAX_INPUT:
+      return
+    data = json.loads(raw, parse_float=Decimal)
+    observed = agy_statusline(data)
+    if observed and agy_auth.agy_inventory():
+      path = data.get("transcript_path")
+      root = (agy_auth.real_home() / ".gemini").resolve()
+      if (not isinstance(path, str) or not Path(path).is_absolute()
+          or root not in Path(path).resolve().parents):
+        return
+  except (OSError, RuntimeError, ValueError, InvalidOperation):
     return
   if observed is None:
     return
@@ -461,6 +462,7 @@ def collect_headless_agy(executable: str, started: datetime, now: datetime | Non
 def agy_probe(
   path: Path, identity: str, executable: str, command: str,
   validate: Callable[[dict[str, Any]], Any], now: datetime | None,
+  *, dispatch=None,
 ) -> tuple[Any, dict[str, str] | None]:
   checked = now or utc_now()
   key = f"{command}:{identity}"
@@ -477,9 +479,11 @@ def agy_probe(
   # before launch so a crash or failed cache replacement leaves it in force.
   pending = dict(deadlines)
   pending[key] = iso_utc(next_retry)
-  write_cache(path, dict(list(pending.items())[-AGY_PROBE_CACHE_ENTRIES:]))
+  save = write_cache if dispatch is None else write_agy_deadlines
+  save(path, dict(list(pending.items())[-AGY_PROBE_CACHE_ENTRIES:]))
   try:
-    result = validate(agy_command(executable, command))
+    result = validate(dispatch(command) if dispatch else
+                      agy_command(executable, command))
   except (OSError, ValueError, InvalidOperation, RecursionError,
           subprocess.SubprocessError):
     result = None
@@ -488,7 +492,7 @@ def agy_probe(
                          f"Antigravity /{command} query failed")
 
   try:
-    write_cache(path, deadlines)
+    save(path, deadlines)
   except OSError:
     pass  # Keep the valid result and let the recorded deadline expire.
   return result, None

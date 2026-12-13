@@ -18,6 +18,7 @@ from typing import Any
 
 # Resolve companions even through an individually symlinked command.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_agy_auth as agy_auth
 from agent_claude_auth import claude_inventory
 from agent_quota_accounts import (
   account_identity, account_names, alternate_accounts, home_names,
@@ -591,6 +592,8 @@ def tmux_service_group(
       return ""
     name = home_label or SERVICE_LABELS[service_id][0 if wide else 1]
     unknown = tmux_style("?", "fg=yellow,nodim")
+    if antigravity and home_service is not None:
+      return home_label + unknown
     return f"{name}{' ' if wide and not home_label else ''}{unknown}"
 
   def item_text(item: dict[str, Any], name: str = "") -> str:
@@ -632,6 +635,13 @@ def tmux_service_group(
 
   if antigravity:
     entries = list(filter(None, map(item_text, items)))
+    if home_service is not None:
+      if not entries:
+        return ""
+      if not wide:
+        return compact_home(service_id, home_service, home_label, now,
+                            hide_cg_above_99)[1]
+      return home_label + " ".join(entries)
     if len(entries) == 1:
       entries[0] = entries[0].removeprefix(ANTIGRAVITY_BUCKET_LABELS["gemini"])
     return " ".join([SERVICE_LABELS[service_id][0], *entries]) if entries else ""
@@ -690,14 +700,91 @@ def service_account_names(
   ])
 
 
+def compact_home(sid, service, label, now, hide):
+  """One figure per home, after the usual urgent session substitution."""
+  if (service.get("registration") or {}).get("run") is False:
+    return 103, label + "off"
+  windows = {}
+  for item in limits_of(service):
+    window = item["window"].get("label")
+    bucket = item["bucket"].get("id")
+    if isinstance(bucket, str) and window in ("5h", "weekly"):
+      windows.setdefault(bucket, {})[window] = item
+  choices = []
+  hidden = False
+  for bucket, pair in windows.items():
+    weekly, session = pair.get("weekly"), pair.get("5h")
+    item = (session if not weekly or session_takeover(weekly, session, now)
+            else weekly)
+    obs = item.get("last_observation") or {}
+    value = percentage(obs.get("remaining_percent"))
+    if value is None:
+      continue
+    agy = sid == "antigravity"
+    freshness, period = observation_state(obs, now)
+    if hide and value > 99 and (
+        agy and bucket == "3p" or sid == "codex" and label
+        and not obs.get("last_known") and (freshness, period) == ("fresh", "current")):
+      hidden = True
+      continue
+    if period not in ("current", "not_started"):
+      continue
+    group = ANTIGRAVITY_BUCKET_LABELS.get(bucket, "?") if agy else ""
+    if item is session:
+      group += "5h"
+    marker = "?last" if obs.get("last_known") else (
+      "" if freshness == "fresh" else "~")
+    text = marker + percent_text(value, True)
+    if not marker and value <= 10:
+      text = tmux_style(text, "fg=red,nodim")
+    choices.append((value, label + group + text))
+  if choices:
+    return min(choices)
+  return 102, "" if hidden else label + "?"
+
+
+def bounded_groups(report, now, budget, hide):
+  """Fit whole entries. Mark omitted homes and keep urgent windows first."""
+  rows = []
+  for sid, (_, short) in SERVICE_LABELS.items():
+    provider = "claude" if sid == "claude_code" else sid
+    homes = registered_homes(report, provider)
+    if not homes and isinstance(report["services"].get(sid), dict):
+      homes = [(report["services"][sid], {})]
+    names = home_names(report, provider)
+    for service, reg in homes:
+      name = names.get(reg.get("label"), "")
+      if "@" in name:
+        name = reg["label"]
+      score, text = compact_home(sid, service, name, now, hide)
+      if text:
+        rows.append((short, score, text))
+
+  def render(kept):
+    groups = {}
+    for index, (short, _, text) in enumerate(rows):
+      if index in kept:
+        groups.setdefault(short, []).append(text)
+    parts = [short + " " + " ".join(items) for short, items in groups.items()]
+    if len(kept) < len(rows):
+      parts.append(f"+{len(rows) - len(kept)}")
+    return " ".join(parts) + " "
+
+  kept = set()
+  for i in sorted(range(len(rows)), key=lambda i: rows[i][1]):
+    if len(TMUX_STYLE.sub("", render(kept | {i}))) <= budget:
+      kept.add(i)
+  return render(kept) + "#[default]" if kept else ("…" if budget > 0 else "")
+
+
 def tmux_homes(report, sid, now, wide, hide_cg_above_99):
   provider = "claude" if sid == "claude_code" else sid
-  hide_cg_above_99 = hide_cg_above_99 and provider == "codex"
+  hide_cg_above_99 = hide_cg_above_99 and provider != "claude"
   homes = registered_homes(report, provider)
   if not homes:
     return tmux_service_group(report, sid, now=now, wide=wide)
   names = home_names(report, provider)
-  if len(homes) == 1:
+  if len(homes) == 1 and sid != "antigravity":
     service, registration = homes[0]
     # A lone home needs no name; "off" still marks a disabled one.
     off = "off" if registration.get("run") is False else ""
@@ -710,6 +797,9 @@ def tmux_homes(report, sid, now, wide, hide_cg_above_99):
   entries = []
   for (service, registration), label in zip(homes, labels):
     if registration.get("run") is False:
+      if sid == "antigravity":
+        entries.append(label + "off")
+        continue
       label += " off"
     entry = tmux_service_group(
       report, sid, now=now, wide=wide, home_service=service,
@@ -740,7 +830,8 @@ def render_tmux(
   groups = [
     (tmux_homes(report, service_id, observed_now, wide, hide_cg_above_99)
      if valid_report(report) and (
-       service_id == "codex" and "codex_homes" in report
+       service_id == "antigravity" and "antigravity_homes" in report
+       or service_id == "codex" and "codex_homes" in report
        or service_id == "claude_code" and "claude_homes" in report)
      else tmux_service_group(
        report, service_id, now=observed_now, wide=wide,
@@ -752,7 +843,12 @@ def render_tmux(
   if not groups:
     return ""
   suffix = " │ " if width > 50 else " "
-  return f"#[fg=colour8]{' │ '.join(groups)}{suffix}#[default]"
+  result = f"#[fg=colour8]{' │ '.join(groups)}{suffix}#[default]"
+  if (max_width is not None and valid_report(report)
+      and "antigravity_homes" in report
+      and len(TMUX_STYLE.sub("", result)) > max_width):
+    return bounded_groups(report, observed_now, max_width, hide_cg_above_99)
+  return result
 
 
 def time_now() -> float:
@@ -814,6 +910,11 @@ def main(argv: list[str] | None = None) -> int:
   readings = [registered_cache_path(cache)] if inventory else [cache]
   if claude:
     readings.append(registered_cache_path(cache, "claude"))
+  source = os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
+  agy = (agy_auth.agy_inventory() if source in (None, "cli", "statusline")
+         else None)
+  if agy:
+    readings.append(registered_cache_path(cache, "antigravity"))
   trigger_refresh(cache, *readings)
   report = load_report(cache)
   if claude:
@@ -821,14 +922,21 @@ def main(argv: list[str] | None = None) -> int:
       report or {"schema_version": SCHEMA_VERSION, "services": {}},
       claude, load_registered_cache(cache, "claude"), "claude")
 
+  if agy:
+    report = reconcile_homes(
+      report or {"schema_version": SCHEMA_VERSION, "services": {}},
+      agy, agy_auth.cached_homes(cache, agy), "antigravity")
   if report is not None:
     services = report["services"]
     antigravity = services.get("antigravity")
-    source = os.environ.get("AGENT_QUOTA_ANTIGRAVITY_SOURCE")
     if isinstance(antigravity, dict):
       mode = antigravity.get("source_mode")
       if mode not in ("cli", "statusline") or source not in (None, mode):
-        services.pop("antigravity")
+        if agy:
+          services["antigravity"] = dict(
+            registration=antigravity["registration"], limits=[])
+        else:
+          services.pop("antigravity")
 
   if args.mode == "claude":
     try:

@@ -175,6 +175,7 @@ def refresh_quota_report(args, path=None, previous=None):
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
   claude, lanes = collect_claude_homes(args, path, options)
+  agy, agy_homes = collect_agy_homes(args, path, options)
   if collecting:
     desktop = inventory[0]
     reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
@@ -197,12 +198,14 @@ def refresh_quota_report(args, path=None, previous=None):
     if path is not None:
       write_cache(registered_cache_path(path), {"schema_version": 1, "homes": homes})
     legacy["generated_at"] = iso_utc()
+  reconcile_homes(legacy, agy, agy_homes, "antigravity")
   reconcile_homes(legacy, inventory, homes)
   return reconcile_homes(legacy, claude, lanes, "claude")
 
 
 def cached_quota_report(path, previous, args=None):
   report = reevaluate_document(previous)
+  cached_agy_report(report, path)
   for provider, inventory in (
       ("codex", codex_inventory()),
       ("claude", claude_auth.claude_inventory(getattr(args, "custom_claude", False))),

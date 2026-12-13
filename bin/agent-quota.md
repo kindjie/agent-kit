@@ -919,6 +919,68 @@ The inventory cap and parser omissions can make this a partial measurement.
 
 ## Sources and cache
 
+### Registered Antigravity homes
+
+A private `${XDG_CONFIG_HOME:-~/.config}/agent-kit/agy-accounts.json`
+enables per-home readings in aggregate, background and provider-only
+reports. Start with disabled lanes while enrolling. For example,
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "primary": {"role": "default", "run": true},
+    "demo": {"role": "lane", "run": false, "credits": false}
+  }
+}
+```
+
+Use Codex label rules and reserve `trust` as well. An optional private
+`email` field is ignored. Invalid inventories warn once and fall back to
+single-home behavior. Register exactly one default at `~/.gemini` and
+provision each lane under `~/.agy-accounts/<label>` with owned 0700
+directories. Each home needs owned 0600 `.agent-kit.lock` and
+`.agent-kit.refresh.lock` files. Quota takes the first shared and the
+second exclusive. Hold both exclusively for sign-in and interactive use.
+An independent per-home deadline file keeps failed probe cooldowns across
+report paths and `--no-cache`. The 30-second read budget includes lock
+waits, qualification, identity checks and optional credits.
+
+Registered CLI reads pin the executable and keep the password database
+home as `HOME`. The default uses normal storage. Lanes use
+`--gemini_dir` before the command and force file storage. Only macOS
+lanes are enabled. An empty-directory probe must report signed out and
+log forced file storage before use. A private marker in the lane parent
+binds this check to file identity and SHA-256. Unsupported binaries fail
+closed. Exclude API keys, ADC, gateway, project, storage and server
+overrides and provider settings from the environment and configuration.
+Only Google OAuth logins are supported.
+
+The same login must be reported before and after `usage --json` and
+optional print-mode `/credits`. The zero-turn and zero-token checks
+below apply to both. Credits default on for the default and off for
+lanes. Set the boolean `credits` explicitly to change this. A credit
+failure alone does not discard quota. A repeated login contributes
+capacity once. Login or plan changes start fresh histories. Login status
+does not report a plan, so some entitlement changes are undetectable.
+
+Source selection below still applies to the default. A hook snapshot is
+a session observation and carries its original time. Registered hooks
+require an absolute transcript path under the real default home. Forced
+file storage suppresses recording. Lanes always use CLI reads except
+when the source is off. Disabled homes never run and prevent strict
+success. A busy, disabled or failed home may show its last reading,
+excluded from current capacity and burn.
+
+The default remains in `services.antigravity`. The report adds
+`antigravity_homes.<label>` for each lane and `registration` for every
+home. The companion appends `.antigravity-homes-v1.json` to the report
+path. Account lines and timeline JSON include observed identities. Tmux
+uses one Agy group with short names, registration labels for ambiguous
+names, and no name for a single home. Under width pressure, the most
+constrained group represents each home. A trailing `+N` counts omitted
+entries when even that cannot fit.
+
 ### Google Antigravity
 
 Run `agent-quota antigravity --brief` with a signed-in `agy` CLI.
@@ -929,7 +991,7 @@ tmux refreshes where `agy` is available. Set
 PATH. Set `AGENT_QUOTA_ANTIGRAVITY_SOURCE=off` to disable collection and
 hide cached Antigravity readings.
 
-The headless collector calls the installed CLI's
+The single-home headless collector calls the installed CLI's
 [`/usage`](https://antigravity.google/docs/cli/commands/usage) directly.
 It requires a successful local command result with zero model turns,
 zero tokens, and valid quota buckets with explicit window labels. It then
@@ -962,7 +1024,7 @@ identify an allowance that has yet to start. The collector checks both
 before formatting timestamps or percentages. The report shows 100%
 remaining with no reset or pace estimate. A fractional reset in the epoch
 second or an exact epoch reset with any other remaining fraction is invalid.
-AI credits are shown separately from quota. Headless results supply no
+AI credits are shown separately from quota. Single-home headless results supply no
 account identity, so both quota and credits show as unverified and carry
 no historical burn projections. A failed refresh cannot reuse an earlier
 unverified reading. `--cached` still displays the saved observation with

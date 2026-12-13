@@ -21,6 +21,8 @@ def quota_services(document, order=None):
       if label:
         service = dict(service, home_name=names.get(label, ""),
                        home_identity=identities.get(label, label))
+        if sid == "antigravity":
+          service["home_identity"] = account_identity(service) or label
       yield sid, service
 
 
@@ -1293,6 +1295,8 @@ def live_document(args: argparse.Namespace, cache_path: Path,
   if args.provider in ("all", "claude") and claude_auth.claude_inventory(
       getattr(args, "custom_claude", False)):
     paths.append(registered_cache_path(cache_path, "claude"))
+  if args.provider in ("all", "antigravity") and registered_agy():
+    paths.append(registered_cache_path(cache_path, "antigravity"))
   try:
     age = now - min(path.stat().st_mtime for path in paths)
   except OSError:
