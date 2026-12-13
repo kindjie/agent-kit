@@ -245,7 +245,8 @@ def home_locks(home, deadline, *, exclusive=False):
     yield run, refresh
 
 
-def run(argv, env, fds, deadline, *, limit=131072, probe=False):
+def run(argv, env, fds, deadline, *, limit=131072, probe=False,
+        status=False):
   """Bound output and elapsed time even if a descendant holds stdout."""
   remaining(deadline)
   output = bytearray()
@@ -271,7 +272,9 @@ def run(argv, env, fds, deadline, *, limit=131072, probe=False):
       except subprocess.TimeoutExpired:
         raise Refused("agy_timeout") from None
       if code != (1 if probe else 0):
-        raise Refused("agy_command_failed")
+        # `login --status` documents exit 1 as signed out.
+        raise Refused("agy_signed_out" if status and code == 1
+                      else "agy_command_failed")
       return bytes(output)
     finally:
       # A helper can close stdout and outlive a successful probe while
@@ -284,7 +287,7 @@ def run(argv, env, fds, deadline, *, limit=131072, probe=False):
 
 def signed_in(exe, home, env, fds, deadline):
   return identity(run([exe, *home.prefix, "login", "--status"], env,
-                      fds, deadline, limit=4096))
+                      fds, deadline, limit=4096, status=True))
 
 
 @contextmanager

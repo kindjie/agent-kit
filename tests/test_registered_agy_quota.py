@@ -49,6 +49,8 @@ fixture = json.loads((home / "fixture").read_text())
 with (home / "calls").open("a") as f:
   print(args[0], file=f)
 if args == ["login", "--status"]:
+  if lane and fixture.get("signed_out"):
+    sys.exit("Error: not signed in; run 'agy login' to sign in")
   email = fixture.get("email", "b@example.test" if lane else "a@example.test")
   if fixture.get("change") and (home / "used").exists():
     email = "changed@example.test"
@@ -64,8 +66,10 @@ if args == ["usage", "--json"]:
   def bucket(group, window, fraction):
     return dict(id=group+"-"+window, window=window,
                 remaining_fraction=fraction, reset_time=int(time.time())+3600)
-  data = dict(groups=[dict(buckets=[bucket("gemini","weekly",0.61),
-    bucket("3p","weekly",1),bucket("gemini","5h",0.03)])])
+  data = dict(groups=[dict(buckets=[bucket("gemini","weekly",
+    fixture.get("gemini", 0.61)),
+    bucket("3p","weekly",1),bucket("gemini","5h",
+    fixture.get("gemini5h", 0.03))])])
   if fixture.get("weekly_only"):
     data["groups"][0]["buckets"] = data["groups"][0]["buckets"][:1]
 else:
@@ -449,6 +453,22 @@ print(child.pid)
       self.assertIn("5h", text)
       self.assertNotIn("@", text)
       self.assertNotIn("C/G", text)
+
+  def test_hiding_cg_keeps_a_healthy_gemini_reading(self):
+    for home in self.main, self.lane:
+      (home / "fixture").write_text(json.dumps(
+        dict(gemini=0.995, gemini5h=0.997)))
+    report = self.read()
+    text = strip_tmux_styles(status.render_tmux(
+      report, 220, hide_cg_above_99=True))
+    self.assertNotIn("C/G", text)
+    for label in "a…", "b…":
+      self.assertRegex(text, label + r"G\S*\d+%")
+
+  def test_signed_out_lane_is_named(self):
+    self.configure(signed_out=True)
+    lane = self.read(code=0)["antigravity_homes"]["second"]
+    self.assertIn("agy_signed_out", json.dumps(lane))
 
   def test_single_weekly_is_complete(self):
     self.configure(weekly_only=True)
