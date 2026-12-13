@@ -167,7 +167,9 @@ def agy_buckets(
       continue
     if raw_reset is not None and reset is None:
       partial = True
-    not_started = reset == AGY_EPOCH
+    # Print mode marks an unused allowance with the epoch; `usage --json`
+    # gives a whole remaining fraction and no reset at all.
+    not_started = reset == AGY_EPOCH or (raw_reset is None and fraction == 1)
     if not_started and fraction != 1:
       partial = True
       continue

@@ -1019,16 +1019,18 @@ Pass `--hide-cg-above-99` to `agent-status tmux` to hide C/G when its
 selected window last reported more than 99% remaining.
 Pass `--max-width COLUMNS` to switch to the compact form whenever the wide
 form would be longer than that; the default never switches.
-An exact Unix-epoch reset and a raw remaining fraction of exactly 1
-identify an allowance that has yet to start. The collector checks both
-before formatting timestamps or percentages. The report shows 100%
-remaining with no reset or pace estimate. A fractional reset in the epoch
-second or an exact epoch reset with any other remaining fraction is invalid.
-AI credits are shown separately from quota. Single-home headless results supply no
-account identity, so both quota and credits show as unverified and carry
-no historical burn projections. A failed refresh cannot reuse an earlier
-unverified reading. `--cached` still displays the saved observation with
-its original timestamps and starts no quota-provider process.
+An exact Unix-epoch reset and a raw remaining fraction of exactly 1 identify
+an allowance that has yet to start, as does a fraction of exactly 1 with no
+reset at all, which is how `agy usage --json` reports it. The collector
+checks both before formatting timestamps or percentages. The report shows
+100% remaining with no reset or pace estimate. A fractional reset in the
+epoch second or an exact epoch reset with any other remaining fraction is
+invalid. AI credits are shown separately from quota. Single-home headless
+results supply no account identity, so both quota and credits show as
+unverified and carry no historical burn projections. A failed refresh cannot
+reuse an earlier unverified reading. `--cached` still displays the saved
+observation with its original timestamps and starts no quota-provider
+process.
 
 For an account-bound observation, configure the documented
 [Antigravity status line](https://antigravity.google/docs/cli/statusline/)

@@ -619,8 +619,11 @@ def tmux_service_group(
     observation = item.get("last_observation")
     if hide_cg_above_99 and isinstance(observation, dict):
       raw = observation.get("remaining_percent")
+      # Healthy registered Codex homes may hide whole; an Antigravity home
+      # hides only its C/G entry.
       hideable = (antigravity and bucket_id == "3p") or (
-        bool(home_label) and not observation.get("last_known")
+        not antigravity and bool(home_label)
+        and not observation.get("last_known")
         and observation_state(observation, now) == ("fresh", "current"))
       if hideable and percentage(raw) is not None and float(raw) > 99:
         return ""

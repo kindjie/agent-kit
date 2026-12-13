@@ -385,6 +385,35 @@ class AntigravityQuotaTests(unittest.TestCase):
     tmux = strip_tmux_styles(AGENT_STATUS.render_tmux(document, 160, now=NOW))
     self.assertIn("C/G·100%", tmux)
 
+  def test_untouched_windows_without_a_reset_show_full(self):
+    # agy usage --json reports an unused allowance as a whole fraction with
+    # no reset time instead of the epoch placeholder.
+    data = usage_data()
+    data["groups"][1]["buckets"] = [bucket("3p-weekly", "weekly", 1, None),
+                                    bucket("3p-5h", "5h", 1, None)]
+    with self.cli(command_result("usage", data)):
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    document = AGENT_QUOTA.reevaluate_document(
+      {"schema_version": 3, "services": {"antigravity": service}}, NOW,
+    )
+    limits = [limit for limit in document["services"]["antigravity"]["limits"]
+              if limit["bucket"]["id"] == "3p"]
+    self.assertEqual(len(limits), 2)
+    for limit in limits:
+      self.assertIs(limit["last_observation"]["window_not_started"], True)
+      self.assertEqual(limit["last_observation"]["remaining_percent"], 100)
+    self.assertRegex(AGENT_QUOTA.render_brief(document),
+                     r"Claude/GPT weekly +100% +— +Not started")
+
+  def test_a_used_window_without_a_reset_is_not_untouched(self):
+    data = usage_data()
+    data["groups"][1]["buckets"] = [bucket("3p-weekly", "weekly", 0.5, None)]
+    with self.cli(command_result("usage", data)):
+      service = AGENT_QUOTA.get_antigravity(now=NOW)
+    limit = next(limit for limit in service["limits"]
+                 if limit["bucket"]["id"] == "3p")
+    self.assertFalse(limit["last_observation"].get("window_not_started"))
+
   def test_cli_rejects_epoch_values_that_only_match_after_rounding(self):
     for reset, fraction in (
         (json.dumps(EPOCH), "0.99999999999999999"),
