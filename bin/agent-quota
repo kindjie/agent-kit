@@ -1851,6 +1851,8 @@ def retain_last_good(
 
 
 def has_usable_current_value(service: dict[str, Any]) -> bool:
+  if service.get("last_known"):
+    return False
   for item in service.get("limits", []):
     if not isinstance(item, dict):
       continue
@@ -1899,6 +1901,10 @@ def write_cache(path: Path, document: dict[str, Any]) -> None:
     path.parent.chmod(0o700)
   except OSError:
     pass
+  atomic_cache_file(path, document)
+
+
+def atomic_cache_file(path, document):
   fd, temporary = tempfile.mkstemp(
     dir=path.parent,
     prefix=f".{path.name}.",
@@ -1947,6 +1953,8 @@ _CODEX_HOMES = Path(__file__).resolve().with_name("agent_quota_codex_homes.py")
 exec(compile(_CODEX_HOMES.read_text(), str(_CODEX_HOMES), "exec"), globals())
 _CLAUDE_HOMES = Path(__file__).resolve().with_name("agent_quota_claude_homes.py")
 exec(compile(_CLAUDE_HOMES.read_text(), str(_CLAUDE_HOMES), "exec"), globals())
+_AGY_HOMES = _AGY.with_name("agent_quota_antigravity_homes.py")
+exec(compile(_AGY_HOMES.read_text(), str(_AGY_HOMES), "exec"), globals())
 _VIEWS = Path(__file__).resolve().with_name("agent_quota_views.py")
 exec(compile(_VIEWS.read_text(), str(_VIEWS), "exec"), globals())
 
@@ -2166,6 +2174,7 @@ def build_document(
   *,
   claude_reading: dict[str, Any] | None = None,
   codex_reading: dict[str, Any] | None = None,
+  agy_reading: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   started = now or utc_now()
   previous_services = (
@@ -2201,7 +2210,7 @@ def build_document(
 
   if provider == "antigravity" or (
       provider == "all" and antigravity_enabled(previous_services)):
-    services["antigravity"] = get_antigravity(now=now)
+    services["antigravity"] = agy_reading or get_antigravity(now=now)
 
   generated = now or utc_now()
   if isinstance(previous_services, dict):
@@ -2283,6 +2292,8 @@ def exit_status(
     requested.extend(lane_services(document, "claude"))
   if "codex" in requested_ids:
     requested.extend(lane_services(document))
+  if "antigravity" in requested_ids:
+    requested.extend(lane_services(document, "antigravity"))
   if not any(not item.get("last_known") and has_usable_current_value(item)
              for item in requested):
     return 1
@@ -2315,6 +2326,8 @@ def select_services(
     selected.pop("claude_homes", None)
   if "codex" not in allowed:
     selected.pop("codex_homes", None)
+  if "antigravity" not in allowed:
+    selected.pop("antigravity_homes", None)
   return selected
 
 
@@ -2643,7 +2656,8 @@ def main(argv: list[str] | None = None) -> int:
         previous = load_cache(cache_path)
         document = refresh_quota_report(args, cache_path, previous)
 
-  if args.provider == "antigravity" or "claude_homes" in document:
+  if (args.provider == "antigravity" or "claude_homes" in document
+      or "antigravity_homes" in document):
     document = select_services(document, args.provider)
   document = visible_antigravity(document, args.provider)
   if "claude_code" in document.get("services", {}):

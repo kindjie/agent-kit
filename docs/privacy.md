@@ -53,8 +53,15 @@ and the executable file identity.
 The optional status-line hook stores a private snapshot of the signed-in
 session's email, plan if present, quota windows and observation time.
 It discards unrelated fields such as transcript paths and conversation titles.
-The derived report can include that email. The tmux status displays quota
-without account identifiers.
+The derived report can include that email. Registered Antigravity homes also
+store observed Google OAuth addresses, quota history and registration
+labels in the private companion cache. The reader ignores inventory email
+fields. Brief and verbose account lines and timeline JSON can show full
+addresses. Tmux uses abbreviations or registration labels. Choose labels
+that are safe to display. Desktop notifications omit these identities.
+Lane authentication uses file storage in private directories. Qualification
+records an executable fingerprint and discards the temporary probe logs.
+Quota never reads credential contents.
 
 When summaries are enabled, `agent-quota --agents` can label threads by
 sending a bounded excerpt of the thread to a model. By default the

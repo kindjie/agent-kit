@@ -48,23 +48,39 @@ def _read_codex_inventory():
   return read_inventory("codex", "legacy-desktop")
 
 
-def read_inventory(provider, primary, descriptor=Home):
-  home = Path.home()
-  desktop = home / ("." + provider)
-  config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+def distinct_keys(pairs):
+  data = dict(pairs)
+  if len(data) != len(pairs):
+    raise ValueError("duplicate inventory key")
+  return data
+
+
+def read_inventory(provider, primary, descriptor=Home, *, home=None):
+  base = Path.home()
+  home = home or base
+  desktop = home / (".gemini" if provider == "agy" else "." + provider)
+  config = Path(os.environ.get("XDG_CONFIG_HOME") or base / ".config")
   path = config / "agent-kit" / f"{provider}-accounts.json"
   try:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_NOFOLLOW if provider == "agy" else 0))
     with os.fdopen(fd, "rb") as stream:
-      if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+      info = os.fstat(stream.fileno())
+      if not stat.S_ISREG(info.st_mode):
         return ()
-      data = json.load(stream)
+      if provider == "agy" and (info.st_uid != os.getuid() or info.st_mode & 0o022
+                                or info.st_nlink != 1):
+        return ()
+      data = json.load(stream, object_pairs_hook=(
+        distinct_keys if provider == "agy" else None))
   except (FileNotFoundError, NotADirectoryError):
     return () if path.is_symlink() else None
   except (OSError, ValueError, RecursionError):
     return ()
   if (not isinstance(data, dict) or type(data.get("version")) is not int
       or data["version"] != 1 or not isinstance(data.get("accounts"), dict)):
+    return ()
+  if provider == "agy" and set(data) != {"accounts", "version"}:
     return ()
   accounts = []
   for label, entry in data["accounts"].items():
@@ -77,7 +93,14 @@ def read_inventory(provider, primary, descriptor=Home):
       return ()
     role = entry["role"]
     path = desktop if role == primary else home / f".{provider}-accounts" / label
-    accounts.append(descriptor(label, role, entry["run"], path))
+    if provider == "agy":
+      if (type(entry.get("credits", False)) is not bool or label == "trust"
+          or set(entry) - {"role", "run", "email", "credits"}):
+        return ()
+      accounts.append(descriptor(label, role, entry["run"], path,
+                                 entry.get("credits", role == primary)))
+    else:
+      accounts.append(descriptor(label, role, entry["run"], path))
   desktops = [account for account in accounts if account.role == primary]
   if len(desktops) != 1:
     return ()
@@ -128,10 +151,11 @@ def reconcile_homes(document, inventory, homes, provider="codex"):
   """Project current registrations over cached observations."""
   if inventory is None:
     return document
-  sid = "claude_code" if provider == "claude" else "codex"
+  sid = "claude_code" if provider == "claude" else provider
   services = document.setdefault("services", {})
   document[provider + "_homes"] = lanes = {}
-  document[provider + "_accounts"] = {}
+  if provider != "antigravity":
+    document[provider + "_accounts"] = {}
   for home in inventory:
     service = cached_home(homes, home)
     if not service or service.get("service_id") != sid:
@@ -140,6 +164,9 @@ def reconcile_homes(document, inventory, homes, provider="codex"):
       if provider == "claude":
         service.update(provider_id="anthropic", service_id=sid,
                        display_name="Claude Code")
+      elif provider == "antigravity":
+        service.update(provider_id="google", service_id=sid,
+                       display_name="Antigravity", source_mode="cli")
     service = {**service, "registration": home.registration()}
     if home.role == "lane":
       lanes[home.label] = service
@@ -298,7 +325,11 @@ def home_names(document, provider="codex"):
   identities = home_identities(document, provider)
   if len(identities) < 2:
     return dict.fromkeys(identities, "")
-  return dict(zip(identities, unique_abbreviations(list(identities.values()))))
+  names = dict(zip(identities, unique_abbreviations(list(identities.values()))))
+  if provider == "antigravity":
+    return {label: label if "@" in name else name
+            for label, name in names.items()}
+  return names
 
 
 def account_names(identities):
