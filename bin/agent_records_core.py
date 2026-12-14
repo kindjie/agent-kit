@@ -214,10 +214,33 @@ def require_agent(value):
   return value
 
 
+SESSION_KEYS = (
+  ("CLAUDE_CODE_SESSION_ID", "claude"),
+  ("CODEX_THREAD_ID", "codex"),
+  ("CODEX_SESSION_ID", "codex"),
+  ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
+)
+
+
+def agy_session(payload, *, attention=False):
+  """Accept only events for the current, top-level conversation."""
+  mode = os.environ.get("AGENT_KIT_HOOKS")
+  if mode is not None and (attention or mode != "records-only"):
+    return None
+  if not isinstance(payload, dict):
+    return None
+  current = payload.get("conversationId")
+  if (not isinstance(current, str) or current != payload.get("rootConversationId")
+      or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", current) != current):
+    return None
+  try:
+    return current if str(uuid.UUID(current)) == current else None
+  except ValueError:
+    return None
+
+
 def session_id():
-  for key, label in (("CLAUDE_CODE_SESSION_ID", "claude"),
-                     ("CODEX_THREAD_ID", "codex"),
-                     ("CODEX_SESSION_ID", "codex")):
+  for key, label in SESSION_KEYS:
     if os.environ.get(key):
       value = os.environ[key]
       return label + "-" + hashlib.sha256(value.encode()).hexdigest()[:16], key
@@ -245,9 +268,7 @@ def minted_session(agent_id):
 def session_providers():
   """Providers whose session variables are set in this environment."""
   found = set()
-  for key, label in (("CLAUDE_CODE_SESSION_ID", "claude"),
-                     ("CODEX_THREAD_ID", "codex"),
-                     ("CODEX_SESSION_ID", "codex")):
+  for key, label in SESSION_KEYS:
     if os.environ.get(key):
       found.add(label)
   return found
@@ -265,8 +286,7 @@ def session_context():
   if len(session_providers()) < 2:
     return session_id()
   parts = {}
-  for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
-              "CODEX_SESSION_ID"):
+  for key, _ in SESSION_KEYS:
     if os.environ.get(key):
       parts[key] = hashlib.sha256(os.environ[key].encode()).hexdigest()[:16]
   return "mixed:" + ",".join(f"{k}={v}" for k, v in sorted(parts.items())), \
@@ -307,7 +327,7 @@ def agent_env_id():
 
 
 AMBIGUOUS_SESSION = (
-  "session variables from several providers are set (a nested claude or "
+  "session variables from several providers are set (a nested agy, claude or "
   "codex session), and none identifies the innermost one; pass --agent "
   "or --holder, or use your assigned AGENT_ID (agent-id new LABEL)")
 

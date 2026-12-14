@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code and Codex hook for agent-kit's records tools.
+"""Claude Code, Codex and agy hook for agent-kit's records tools.
 
 post-tool: after a shell command that creates state outliving the session
 (a worktree, stash, new branch, tool install or service), remind the agent
@@ -17,7 +17,8 @@ session-start: tell the agent its records ID, the tasks it holds, open
 tasks and open changelog entries for the current repository, and where the
 rules live.
 
-Both stay silent when the records tools are not configured, and on any
+The agy adapter queues reminders for pre-invocation and emits JSON.
+Legacy hooks stay silent when the records tools are not configured, and on any
 error: a hook must never get in the way of the work. Wire it up as shown in
 the agent-kit README.
 """
@@ -299,12 +300,16 @@ def records_id(provider: str, session: str) -> str:
   return provider + "-" + hashlib.sha256(session.encode()).hexdigest()[:16]
 
 
-def listing(tool: str, args: list[str], cwd: str | None, key: str) -> list:
+def listing(tool: str, args: list[str], cwd: str | None, key: str,
+            deadline=float("inf")) -> list:
   if not shutil.which(tool):
     return []
   try:
+    timeout = min(8, deadline - time.monotonic())
+    if timeout <= 0:
+      return []
     result = subprocess.run([tool, "--wait", "2", *args, "--json"],
-                            capture_output=True, text=True, timeout=8,
+                            capture_output=True, text=True, timeout=timeout,
                             cwd=cwd if cwd and os.path.isdir(cwd) else None)
     return json.loads(result.stdout)[key] if result.returncode == 0 else []
   except (OSError, subprocess.TimeoutExpired, ValueError, KeyError,
@@ -320,13 +325,18 @@ def session_context(payload: dict, provider: str) -> str:
   if me:
     lines.append(f"Your agent ID is {me}; pass `--agent {me}` to every "
                  "agent-task and agent-changelog call that writes.")
-  held = [task for task in listing("agent-task", ["list"], None, "tasks")
+  deadline = time.monotonic() + 16 if provider == "agy" else None
+
+  def fetch(*args):
+    return listing(*args) if deadline is None else listing(*args, deadline)
+
+  held = [task for task in fetch("agent-task", ["list"], None, "tasks")
           if me and task.get("status") in CLAIMED
           and (task.get("owner") == me or me in str(task.get("helpers")))]
   if held:
     lines.append("Tasks you hold: " + "; ".join(
       f"{t['id']} {t.get('title')} ({t.get('status')})" for t in held[:5]))
-  here = [task for task in listing("agent-task", ["list", "--here"], cwd,
+  here = [task for task in fetch("agent-task", ["list", "--here"], cwd,
                                    "tasks")
           if task.get("status") == "open"]
   if here:
@@ -334,7 +344,7 @@ def session_context(payload: dict, provider: str) -> str:
                  "overlapping work): " + "; ".join(
                    f"{t['id']} {t.get('title')}" for t in here[:5])
                  + (f"; and {len(here) - 5} more" if len(here) > 5 else ""))
-  entries = listing("agent-changelog",
+  entries = fetch("agent-changelog",
                     ["list", "--open", "--machine", "--here"], cwd,
                     "records")
   if entries:
@@ -583,7 +593,8 @@ def records_command() -> str | None:
   return shutil.which("agent-task")
 
 
-def inbox_context(payload: dict, provider: str, command: str
+def inbox_context(payload: dict, provider: str, command: str,
+                  *, force=False
                   ) -> tuple[str, Delivery | None]:
   """Claim a poll under the lock, then query the records outside it."""
   session = str(payload.get("session_id") or "")
@@ -601,7 +612,7 @@ def inbox_context(payload: dict, provider: str, command: str
     checked = state.get("checked")
     checked = checked if isinstance(checked, (int, float)) else 0
     started = time.time()
-    due = not 0 <= started - checked < INBOX_INTERVAL
+    due = force or not 0 <= started - checked < INBOX_INTERVAL
     if due or ids != known:
       state.update(checked=started if due else checked, ids=ids)
       write_state(path, state)
@@ -675,13 +686,105 @@ def emit(event: str, context: str) -> bool:
   return True
 
 
+def agy_context(mode):
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+  try:
+    from agent_records_core import agy_session
+  finally:
+    sys.path.pop(0)
+  payload = json.load(sys.stdin)
+  session = agy_session(payload)
+  events = {"session-start": "SessionStart", "post-tool": "PostToolUse",
+            "pre-invocation": "PreInvocation"}
+  if not session or events[mode] != payload.get("hookEventName") or not configured():
+    return "", None, None
+  mapped = {"session_id": session}
+  if mode == "session-start":
+    paths = payload.get("workspacePaths")
+    for cwd in (payload.get("cwd"), paths[0] if isinstance(paths, list)
+                and paths else None):
+      if isinstance(cwd, str) and os.path.isabs(cwd):
+        mapped["cwd"] = cwd
+        break
+    return session_context(mapped, "agy"), None, None
+
+  path = session_state(session, "agy")
+  with state_lock(path) as locked:
+    if not locked:
+      return "", None, None
+    state = read_state(path)
+    pending = state.get("pending", {})
+    if mode == "post-tool":
+      call = payload["toolCall"]
+      if call.get("name") == "run_command":
+        command = call["args"]["CommandLine"]
+        explicit = explicit_ids(command)
+        state["ids"] = [i for i in remembered_ids(state)
+                        if i not in explicit] + explicit
+        if not payload.get("error"):
+          # A later command of the same kind must survive an earlier flush.
+          for kind, message in reminders(command):
+            pending[kind] = [time.time_ns(), message]
+        state["pending"] = pending
+        write_state(path, state)
+      return "", None, None
+
+  number = payload.get("invocationNum")
+  if type(number) is not int or number < 0:
+    return "", None, None
+  messages, delivery = inbox_context(mapped, "agy", "", force=number == 0)
+  texts = [item[1] for item in pending.values()]
+  if messages:
+    texts.append(messages)
+  return "\n".join(texts), delivery, (path, pending)
+
+
+def emit_agy(context):
+  value = {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+  try:
+    print(json.dumps(value if context else {}), flush=True)
+    return True
+  except OSError:
+    return False
+
+
+def agy_main(mode):
+  try:
+    context, delivery, snapshot = agy_context(mode)
+  except Exception:
+    context, delivery, snapshot = "", None, None
+  if not emit_agy(context):
+    return 1
+  try:
+    if snapshot and snapshot[1]:
+      path, delivered = snapshot
+      with state_lock(path) as locked:
+        if locked:
+          state = read_state(path)
+          pending = state.get("pending", {})
+          for kind, item in delivered.items():
+            if pending.get(kind) == item:
+              del pending[kind]
+          write_state(path, state)
+    if delivery is not None:
+      save_delivery(*delivery)
+  except Exception:
+    pass
+  return 0
+
+
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  parser.add_argument("mode", choices=("post-tool", "session-start"))
-  parser.add_argument("--provider", choices=("claude", "codex"),
+  parser.add_argument("mode", choices=("post-tool", "session-start",
+                                      "pre-invocation"))
+  parser.add_argument("--provider", choices=("claude", "codex", "agy"),
                       default="claude",
                       help="which tool runs the hook, for the agent ID")
   args = parser.parse_args(argv)
+  if args.provider == "agy":
+    return agy_main(args.mode)
+  if args.mode == "pre-invocation":
+    parser.error("pre-invocation requires agy")
   try:
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict) or not configured():

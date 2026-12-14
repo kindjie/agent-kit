@@ -614,6 +614,12 @@ stubbed scripts; nothing touches real instruction files.
 
 ## Records Hook
 
+For agy adapters run the records discovery suite and
+`python3 -m unittest tests.test_agent_attention tests.test_agent_records_privacy`.
+The four provider test classes exercise old hooks, mixed session identity,
+strict JSON events, pending reminders, inbox timing and pane suppression
+using synthetic sessions. No CLI account or model is required.
+
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_records_hook
 ```

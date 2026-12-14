@@ -229,5 +229,78 @@ class HookTests(unittest.TestCase):
     self.assertIn("agent-records skill", text)
 
 
+class ProviderTest(unittest.TestCase):
+  def invoke(self, provider, mode, payload):
+    output = io.StringIO()
+    with (patch("sys.stdin", io.StringIO(json.dumps(payload))),
+          patch("sys.stdout", output)):
+      self.assertEqual(HOOK.main([mode, "--provider", provider]), 0)
+    return output.getvalue()
+
+  def test_legacy_hook_contract(self):
+    for provider in ("claude", "codex"):
+      with (patch.object(HOOK, "configured", return_value=True),
+            patch("shutil.which", return_value="tool"),
+            patch("subprocess.run") as run):
+        run.return_value = subprocess.CompletedProcess([], 0,
+                                                      '{"tasks":[],"records":[]}')
+        output = self.invoke(provider, "session-start",
+                             {"session_id": "test", "cwd": "/"})
+        me = provider + "-9f86d081884c7d65"
+        expected = (f"Your agent ID is {me}; pass `--agent {me}` to every "
+                    "agent-task and agent-changelog call that writes.\n"
+                    "Records rules and commands: the agent-records skill.")
+        self.assertEqual(output, json.dumps({"hookSpecificOutput": {
+          "hookEventName": "SessionStart", "additionalContext": expected}}))
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+          ["agent-task", "--wait", "2", "list", "--json"],
+          ["agent-task", "--wait", "2", "list", "--here", "--json"],
+          ["agent-changelog", "--wait", "2", "list", "--open", "--machine",
+           "--here", "--json"]])
+        self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list],
+                         [8, 8, 8])
+        self.assertEqual(self.invoke(provider, "post-tool", {}), "")
+        self.assertEqual(run.call_count, 3)
+      with patch.object(HOOK, "configured", return_value=False):
+        self.assertEqual(self.invoke(provider, "session-start", {}), "")
+
+  def test_agy_contract(self):
+    session = "11111111-1111-4111-8111-111111111111"
+    data = dict(hookEventName="SessionStart", conversationId=session,
+                rootConversationId=session, cwd="relative", workspacePaths=["/"])
+    with (patch.dict(os.environ, {"AGENT_TASKS_DIR": "/"}, clear=True),
+          patch("shutil.which", return_value="tool"),
+          patch("subprocess.run") as run):
+      run.return_value = subprocess.CompletedProcess([], 0,
+                                                   '{"tasks":[],"records":[]}')
+      for mode in ("off", "unknown", "records-only", None):
+        os.environ.pop("AGENT_KIT_HOOKS", None)
+        if mode:
+          os.environ["AGENT_KIT_HOOKS"] = mode
+        value = json.loads(self.invoke("agy", "session-start", data))
+        if mode in ("off", "unknown"):
+          self.assertEqual(value, {})
+          run.assert_not_called()
+        else:
+          self.assertEqual(set(value), {"injectSteps"})
+          step, = value["injectSteps"]
+          self.assertIn(HOOK.records_id("agy", session),
+                        step["systemMessage"]["systemMessage"])
+          self.assertEqual(run.call_count, 3)
+          self.assertEqual(run.call_args.kwargs["cwd"], "/")
+          run.reset_mock()
+      for change in ({"rootConversationId": ""}, {"conversationId": "bad"},
+                     {"rootConversationId": session.replace("1", "2")},
+                     {"hookEventName": "Stop"}):
+        self.assertEqual(json.loads(self.invoke("agy", "session-start",
+                                               data | change)), {})
+      os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "other"
+      self.assertEqual(json.loads(self.invoke("agy", "session-start", data)), {})
+      run.assert_not_called()
+      os.environ.clear()
+      os.environ["XDG_CONFIG_HOME"] = "/nonexistent"
+      self.assertEqual(json.loads(self.invoke("agy", "session-start", data)), {})
+
+
 if __name__ == "__main__":
   unittest.main()

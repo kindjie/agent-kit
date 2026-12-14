@@ -299,3 +299,29 @@ tmux cuts `status-right` at `status-right-length`, 40 columns by default.
 `--max-width` makes the component switch to its compact form when the wide
 one would be longer; keep it no larger than the length, less anything else
 on the right.
+
+### Antigravity CLI hooks
+
+Use command hooks with these arguments and timeouts. On shared events run
+records first. Only enable them in workspaces and accounts allowed to see
+task and changelog context.
+
+| Event | Command | Seconds |
+| --- | --- | --- |
+| SessionStart | `agent-records-hook session-start --provider agy` | 20 |
+| SessionStart | `agent-attention hook --provider agy` | 5 |
+| PostToolUse matching run_command | `agent-records-hook post-tool --provider agy` | 10 |
+| PreInvocation | `agent-records-hook pre-invocation --provider agy` | 10 |
+| PreInvocation | `agent-attention hook --provider agy` | 5 |
+
+Leave `AGENT_KIT_HOOKS` unset for both hooks. Use `records-only` for
+headless sessions and `off` to disable both. Unknown values disable both.
+This switch applies only to agy. Nested or inconsistent identities yield
+an empty object. Clear inherited provider session variables before launching
+a different CLI. Mixed sessions require an explicitly assigned identity.
+
+Startup listings share 16 seconds. Only successful shell calls queue
+reminders. The next invocation delivers them and polls for addressed
+messages, even on resume at invocation zero. Later polls are at most once
+a minute. Delivery leaves messages unread. Neither hook wakes a blocked
+tool or stops a run. Attention clears only on startup or invocation zero.

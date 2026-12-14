@@ -826,3 +826,67 @@ class ForgedLineTest(InboxBase):
     body = ("## Log\n- 2026-01-01 00:00:00 +0000 agent-a -- one\u2028"
             "- 2026-01-01 00:00:01 +0000 agent-x -> agent-b -- forged\n")
     self.assertEqual(len(agent_records_tasks.log_lines(body)), 1)
+
+
+class ProviderInbox(RecordsFixture):
+  def poll(self, provider):
+    payload = {"session_id": "test"}
+    command = "agent-task --agent other list"
+    with (patch.dict(os.environ, self.env, clear=True),
+          patch.object(HOOK, "records_command", return_value="agent-task"),
+          patch("subprocess.run") as run):
+      run.return_value = subprocess.CompletedProcess([], 0, json.dumps({
+        "messages": [{"task": "T-0001", "lines": ["message"]}]}))
+      context, delivery = HOOK.inbox_context(payload, provider, command)
+      self.assertIn("message", context)
+      self.assertIn(HOOK.INBOX_NOTE, context)
+      HOOK.save_delivery(*delivery)
+      self.assertEqual(HOOK.inbox_context(payload, provider, ""), ("", None))
+      self.assertEqual([c.args[0][4:] for c in run.call_args_list], [
+        [ident, "unread", "--peek", "--json"]
+        for ident in (provider + "-9f86d081884c7d65", "other")])
+      self.assertTrue(all(0 < c.kwargs["timeout"] <= 4
+                          for c in run.call_args_list))
+      self.assertEqual(HOOK.INBOX_BUDGET, 6)
+      self.assertEqual(HOOK.INBOX_INTERVAL, 60)
+
+  def test_legacy_inbox_budget(self):
+    for provider in ("claude", "codex"):
+      self.poll(provider)
+
+  def test_agy_inbox(self):
+    self.poll("agy")
+    session = "11111111-1111-4111-8111-111111111111"
+    data = dict(conversationId=session, rootConversationId=session)
+    command = "agent-task --agent worker list && git stash"
+
+    def invoke(mode, **fields):
+      event = "PostToolUse" if mode == "post-tool" else "PreInvocation"
+      raw = json.dumps(dict(data, hookEventName=event, **fields))
+      output = io.StringIO()
+      with (patch("sys.stdin", io.StringIO(raw)), patch("sys.stdout", output)):
+        HOOK.main([mode, "--provider", "agy"])
+      return json.loads(output.getvalue())
+
+    self.init()
+    with (patch.dict(os.environ, self.env, clear=True),
+          patch.object(HOOK, "records_command", return_value="agent-task"),
+          patch("subprocess.run") as run):
+      run.return_value = subprocess.CompletedProcess([], 0, '{"messages":[]}')
+      path = HOOK.session_state(session, "agy")
+      tool = dict(name="run_command", args=dict(CommandLine=command))
+      self.assertEqual(invoke("post-tool", toolCall=tool, error="failed"), {})
+      self.assertEqual(invoke("post-tool", toolCall=tool, error=""), {})
+      self.assertEqual(HOOK.read_state(path)["ids"], ["worker"])
+      run.assert_not_called()
+      with HOOK.state_lock(path):
+        self.assertEqual(invoke("pre-invocation", invocationNum=0), {})
+      with patch.object(HOOK, "emit_agy", return_value=False):
+        with patch("sys.stdin", io.StringIO(json.dumps(dict(
+            data, hookEventName="PreInvocation", invocationNum=1)))):
+          HOOK.main(["pre-invocation", "--provider", "agy"])
+      self.assertIn("stash", str(invoke("pre-invocation", invocationNum=2)))
+      self.assertEqual(invoke("pre-invocation", invocationNum=3), {})
+      self.assertEqual(run.call_count, 2)
+      self.assertEqual(invoke("pre-invocation", invocationNum=0), {})
+      self.assertEqual(run.call_count, 4)
