@@ -39,6 +39,7 @@
 | `delegation` | Deciding whether to delegate, to which agent, at what effort |
 | `delivery-evidence` | Deciding what CI evidence should gate delivery |
 | `design-documents` | Deciding whether a design document is warranted |
+| `meta-coordinator` | Coordinating several lanes across sessions |
 | `preview-markdown` | Previewing and visually validating Markdown |
 | [`review-sheet`](../skills/review-sheet/SKILL.md) | Requesting and processing a person's structured review of many items |
 | `profiling` | Collecting or reading a performance profile, CPU, GPU or Wasm |
@@ -47,5 +48,6 @@
 | `agent-records` | Tracking work and lasting machine state with `agent-task` and `agent-changelog` |
 | `estimate-agent-work` | Sizing tracked work and identifying useful decomposition |
 | `repository-records` | Creating changelogs, decisions, ADRs or incident records |
+| `standing-rules` | Writing, auditing and retiring rules for agents |
 | `testing-requirements` | Designing or changing a test strategy |
 | `verification-systems` | Judging whether a green check means the work happened |
