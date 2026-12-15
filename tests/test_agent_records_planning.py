@@ -45,6 +45,19 @@ class PlanningTest(RecordsFixture):
     self.command("dependency", "remove", second, first, code=1)
     self.run_cmd("agent-task", "lint")
 
+  def test_log_lint_keeps_strict_timestamps(self):
+    task = self.task()
+    path = next(self.tasks.glob(task + "-*.md"))
+    original = path.read_text()
+    for stamp in ("2024-02-29 12:00:00 +0545", "2024-02-29 12:00:59 -0330"):
+      path.write_text(original + f"- {stamp} agent-a -- later\n")
+      self.run_cmd("agent-task", "lint")
+    for stamp in ("2023-02-29 01:00:00 +0000", "2024-02-29 12:00:00 +0160",
+                  "2024-02-29 12:00:70 -0300", "2024-02-29 24:00:00 +0000"):
+      path.write_text(original + f"- {stamp} agent-a -- broken\n")
+      self.assertIn("invalid log timestamp",
+                    self.run_cmd("agent-task", "lint", code=1))
+
   def test_invalid_graph_does_not_change_records(self):
     first = self.task("First")
     second = self.task("Second", "--depends-on", first)

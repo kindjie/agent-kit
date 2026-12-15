@@ -1,4 +1,4 @@
-"""Reconcile and publish committed records under the caller's records locks."""
+"""Serialize publication independently of local records transactions."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from typing import NamedTuple
 from agent_records_core import (
   GIT_TIMEOUT, LOG_LINE_RE, PUSH_TIMEOUT, RecordsError, active_hook,
   allowed_path, check_index_lock, copy_signing_config, git, git_path,
-  journal_path, log_line_time, operation_state, push_enabled, read_marker,
-  status,
+  journal_path, locks, log_line_time, operation_state, push_enabled, read_marker,
+  release_for_publication, status,
 )
 
 
@@ -244,13 +244,22 @@ class Publication:
   tip: str = ""
   delivery: str = "not delivered"
 
-  def guard(self):
+  def guard(self, *, refresh=False, ident=None):
     clean(self.root)
-    if oid(self.root) != self.head or upstream(self.root) != self.target:
+    if upstream(self.root) != self.target:
       raise RecordsError("records HEAD or upstream changed", 5)
+    current = oid(self.root)
+    if current == self.head:
+      return
+    # A previous publisher can have replayed our commit while we waited.
+    # In that case its object ID changes but its journal ID must survive.
+    if not refresh or (ident and git(
+        self.root, "merge-base", "--is-ancestor", self.head, current,
+        check=False)[0] and ident not in journals(self.root, current)):
+      raise RecordsError("records HEAD changed during publication", 5)
+    self.head = self.proposed = current
 
   def prepare(self, stack, views, timeout):
-    self.tip = fetch_tip(self.root, self.target, timeout)
     work = candidate(stack, self.root, self.kind, self.head, self.tip, timeout)
     views[self.kind] = work
     self.proposed = oid(work)
@@ -318,42 +327,75 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     if cross:
       sides.sort(key=lambda side: side.kind != "changelog")
     active = [side for side in sides if side.enabled or syncing]
-    with ExitStack() as stack:
-      for side in sides:
-        side.head = side.proposed = oid(side.root)
-      for side in active:
-        if syncing or cross:
-          clean(side.root)
-        side.target = upstream(side.root)
-        if syncing or cross:
-          side.prepare(stack, views, git_timeout)
-        else:
-          linear(side.root, side.target.tracking + ".." + side.head)
-      if (not cross and kind == "tasks" and sides[0].enabled and other and
-          push_enabled(push, other)):
-        check_changelog_first(sides[0], other)
-      validate(views, None if syncing or cross else kind)
-      # A cross-directory operation must be ready on both sides before
-      # publishing either. There is no atomic push across repositories.
-      for side in active:
-        side.guard()
-      for index, side in enumerate(active):
-        if index:
-          side.guard()
-        for attempt in range(2):
-          # Install before sending. If delivery times out after acceptance,
-          # the next sync sees the same commit instead of replaying it.
+    for side in sides:
+      side.head = side.proposed = oid(side.root)
+    for side in active:
+      if syncing or cross:
+        clean(side.root)
+      side.target = upstream(side.root)
+    # Lock order is always publisher(s), then records, tasks first within
+    # each group. Never queue behind a publisher holding a records lock.
+    wait, agent = release_for_publication()
+    roots = [views[k] for k in ("tasks", "changelog") if k in views]
+    writers = [r for r in roots if r == root or cross]
+    with locks(writers, writers, wait, agent, "publish", publication=True):
+      def prepare(batch, retry=False):
+        nonlocal code
+        reconcile = syncing or cross or retry
+        if reconcile:
+          for side in batch:
+            if upstream(side.root) != side.target:
+              raise RecordsError("records upstream changed", 5)
+            side.tip = fetch_tip(side.root, side.target, git_timeout)
+        # Take a fresh local view after the fetch, including writers which
+        # committed during the trip. Never install over a pending journal.
+        with locks(roots, wait=wait), ExitStack() as stack:
+          if any(journal_path(r).exists() for r in roots):
+            raise RecordsError("pending journal needs recovery", 5)
+          proposed = views.copy()
+          for side in active:
+            side.guard(refresh=not (retry and cross), ident=ident)
+          for side in batch:
+            if reconcile:
+              side.prepare(stack, proposed, git_timeout)
+            else:
+              linear(side.root, side.target.tracking + ".." + side.head)
+          if (not cross and kind == "tasks" and sides[0].enabled and other
+              and push_enabled(push, other)):
+            check_changelog_first(sides[0], other)
+          validate(proposed, None if reconcile else kind)
+          if all(side.head == side.proposed for side in batch):
+            for side in active:
+              side.guard()
+            code = 3
+            return
+          # Recheck the entire validated pair across the lock transition,
+          # including any read-only companion used for link validation.
+          companion = {r: oid(r) for r in roots
+                       if not any(side.root == r for side in active)}
+        with locks(roots, writers, wait, agent, "install"):
+          if (any(journal_path(r).exists() for r in roots) or
+              any(oid(r) != head for r, head in companion.items())):
+            raise RecordsError("records changed before installation", 5)
+          for side in active:
+            side.guard()
+          # Install both together before exposing either checkout to
+          # readers. A timeout after acceptance leaves the exact commit.
           code = 5
-          side.install()
-          if not side.enabled:
-            break
+          for side in batch:
+            side.install()
           code = 3
-          if side.send(push_timeout, retry=not attempt):
-            break
-          side.guard()
-          side.prepare(stack, views, git_timeout)
-          validate(views)
-          side.guard()
+
+      prepare(active)
+      for index, side in enumerate(active):
+        if not side.enabled:
+          continue
+        if index:
+          with locks(roots, wait=wait):
+            side.guard()
+        if not side.send(push_timeout, retry=True):
+          prepare([side], retry=True)
+          side.send(push_timeout, retry=False)
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.

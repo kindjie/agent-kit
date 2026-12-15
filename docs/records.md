@@ -528,7 +528,22 @@ or unconfirmed, 4 watch timeout, and 5 recovery needed or Git operation in
 progress. A mutation commits only the named paths. `push` defaults to false,
 including for `sync`. Set it per directory with, for example,
 `"push": {"changelog": true}` to publish changelog records and keep tasks
-local. The records lock covers publication, so readers can wait behind it.
+local.
+
+The writer commits and clears the local recovery journal under the records
+lock. It releases that lock before waiting for a publisher, fetching or
+pushing. Publishers serialize on `records-publish.lock` in each Git directory.
+Readers can see a local commit before it has reached the remote. Other
+writers can commit during a push, then wait their turn to publish. A crash
+in that gap leaves ordinary local commits with `Records-Journal` trailers.
+Use `sync` to deliver them. Do not repeat the original mutation.
+
+Publishers validate the latest local state under shared records locks.
+They replay diverged commits in a temporary repository and recheck the
+local revisions and upstreams under exclusive locks before installing a
+changed checkout. A push sends the validated commit by ID. Reads still use
+shared locks so they see both sides of a transfer together and detect a
+pending journal.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
@@ -558,7 +573,7 @@ A peer can create a task, transfer an open entry to it and close the old
 task. Updating tasks alone would leave the entry pointing at a closed
 task. Updating the changelog alone would point it at a missing task.
 Use either command with `sync --both` to fetch both upstreams and check
-the proposed records together under both locks.
+the proposed records together before installing either side.
 
 ```sh
 agent-task --agent helper sync --both

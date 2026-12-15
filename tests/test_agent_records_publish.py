@@ -1,10 +1,13 @@
 """Publication against real, competing records clones and bare remotes."""
 
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 
 from tests.agent_records_support import BIN, RecordsFixture
 
@@ -66,6 +69,187 @@ class PublishTest(RecordsFixture):
     wrapper.chmod(0o755)
     self.env.update(REAL_GIT=shutil.which("git"), TRACE=str(self.trace),
                     PATH=str(self.base) + os.pathsep + self.env["PATH"])
+
+  def start(self, *args):
+    return subprocess.Popen(
+      [sys.executable, BIN / "agent-task", "--agent", "agent-a", *args],
+      cwd=self.base, env=self.env, text=True, stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE)
+
+  def finish(self, proc):
+    output = proc.communicate(timeout=15)
+    self.assertEqual(proc.returncode, 0, output)
+
+  def until(self, condition, description):
+    deadline = time.monotonic() + 8
+    while not condition():
+      if time.monotonic() >= deadline:
+        self.fail(description)
+      time.sleep(0.025)
+
+  @contextmanager
+  def pause(self, verb, *args, crash=False):
+    # Only the first call pauses. A second publisher entering early is
+    # observable in the trace even if both pushes would otherwise succeed.
+    self.env.update(PAUSE=verb)
+    self.intercept("""
+if [ "$7" = "$PAUSE" ] && mkdir "$TRACE.started" 2>/dev/null; then
+  i=0
+  while [ "$i" -lt 400 ]; do
+    [ -e "$TRACE.release" ] && break
+    sleep 0.05
+    i=$((i+1))
+  done
+  [ ! -e "$TRACE.abort" ] || exit 1
+fi
+""")
+    proc = self.start(*args)
+    try:
+      self.until((self.base / "calls.started").exists, "no " + verb)
+      if verb in ("fetch", "push"):
+        for root in (self.tasks, self.changes):
+          with (root / ".records.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      yield proc
+    finally:
+      if crash:
+        (self.base / "calls.abort").touch()
+        proc.kill()
+      (self.base / "calls.release").touch()
+      if crash:
+        proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, -9)
+      else:
+        self.finish(proc)
+
+  def test_read_and_commit_during_slow_push(self):
+    task = self.task("new", "--title", "Example")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    with self.pause("push", "log", task, "first line", "--to", "agent-b"):
+      self.assertIn("first line", self.task("--wait", "0.1", "show", task))
+      self.assertIn(task, self.task("--wait", "0.1", "list"))
+      self.assertIn("first line", self.task("--wait", "0.1", "unread",
+                                           "--peek", task, actor="agent-b"))
+      second = self.start("log", task, "second line")
+      self.addCleanup(second.communicate, timeout=15)
+      self.until(lambda: "second line" in self.git(
+        self.tasks, "show", "HEAD:T-0001-example.md"), "second commit blocked")
+      self.assertEqual(self.trace.read_text().splitlines().count("push"), 1)
+    self.finish(second)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
+                     self.git(self.tasks, "rev-parse", "HEAD"))
+    for text in ("first line", "second line"):
+      self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                       .count(text), 1)
+
+  def test_rejection_replays_writer_arriving_during_fetch(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    self.task("log", task, "peer line", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    with self.pause("fetch", "log", task, "first line"):
+      self.assertIn("first line", self.task("--wait", "0.1", "show", task))
+      second = self.start("log", task, "second line")
+      self.addCleanup(second.communicate, timeout=15)
+      self.until(lambda: "second line" in self.git(
+        self.tasks, "show", "HEAD:T-0001-example.md"), "second commit blocked")
+    self.finish(second)
+    self.assertFalse(self.git(self.tasks, "status", "--porcelain"))
+    for text in ("peer line", "first line", "second line"):
+      self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                       .count(text), 1)
+    self.assertEqual(self.trace.read_text().splitlines().count("fetch"), 1)
+
+  def test_paired_sync_fetch_allows_reads(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.pair(self.changes)
+    with self.pause("fetch", "sync", "--both"):
+      self.assertIn(task, self.task("--wait", "0.1", "show", task))
+
+  def test_doctor_fetch_allows_reads(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.policy()
+    with self.pause("fetch", "doctor"):
+      self.assertIn(task, self.task("--wait", "0.1", "show", task))
+
+  def test_doctor_lints_the_checkout_after_fetch(self):
+    self.pair(self.tasks)
+    self.policy()
+    self.intercept("""
+if [ "$7" = fetch ]; then
+  echo invalid > "$2/.next-id"
+fi
+""")
+    self.assertIn("invalid .next-id", self.failure("doctor", code=1))
+
+  def test_crash_before_push_leaves_one_syncable_journal_commit(self):
+    task = self.task("new", "--title", "Example")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    with self.pause("push", "log", task, "save once", crash=True):
+      self.assertIn("save once", self.task("--wait", "0.1", "show", task))
+    self.assertNotIn("save once", self.git(remote, "show",
+                                           "HEAD:T-0001-example.md"))
+    self.assertFalse((self.tasks / ".records-journal.json").exists())
+    journal = self.git(self.tasks, "log", "-1", "--format=%b")
+    self.assertIn("Records-Journal:", journal)
+    self.task("recover")
+    self.task("sync")
+    self.task("sync")
+    self.assertEqual(self.git(remote, "log", "--format=%b").count(journal), 1)
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                     .count("save once"), 1)
+
+  def test_publisher_timeout_is_post_commit_and_syncable(self):
+    task = self.task("new", "--title", "Example")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    with self.pause("push", "log", task, "first line"):
+      error = self.failure("--wait", "0.1", "log", task, "queued line")
+      self.assertIn("Records-Journal:", error)
+      self.assertIn("Do not repeat", error)
+    self.task("sync")
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                     .count("queued line"), 1)
+
+  def test_read_during_replay_sees_original_checkout(self):
+    task = self.task("new", "--title", "Example")
+    _, peer = self.pair(self.tasks)
+    self.task("log", task, "peer line", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    with self.pause("checkout", "log", task, "local line"):
+      shown = self.task("--wait", "0.1", "show", task)
+      self.assertIn("local line", shown)
+      self.assertNotIn("peer line", shown)
+    self.assertIn("peer line", self.task("show", task))
+
+  def test_paired_push_allows_reads_of_both_records(self):
+    entry, args = self.transfer()
+    self.pair(self.tasks)
+    self.pair(self.changes)
+    self.policy()
+    with self.pause("push", *args):
+      self.assertIn(entry, self.task("--wait", "0.1", "show", "T-0002"))
+      self.assertIn("tasks: T-0002", self.run_cmd(
+        "agent-changelog", "--wait", "0.1", "show", entry))
+
+  def test_unrelated_lint_error_prevents_commit_and_push(self):
+    task = self.task("new", "--title", "Example")
+    self.task("new", "--title", "Other")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    path = self.tasks / "T-0002-other.md"
+    path.write_text(path.read_text() + "- broken line\n")
+    self.intercept()
+    self.assertIn("lint", self.failure("log", task, "never", code=1))
+    self.assertNotIn("push", self.trace.read_text().splitlines())
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
+                     self.git(self.tasks, "rev-parse", "HEAD"))
 
   def test_stale_write_replays_mixed_writers_and_preserves_fetch_head(self):
     task = self.task("new", "--title", "Example")
