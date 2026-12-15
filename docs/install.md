@@ -236,6 +236,10 @@ CRLF included. The exit status is 1 when any file was refused.
 
 ## Records hooks
 
+With authenticated `gh`, the same hooks also check for
+[post-merge reminders](records.md#post-merge-reminders). Session-start
+PR lookups are opt-in.
+
 Always-loaded rules say when to record work and state; a hook makes the
 moment hard to miss. `agent-records-hook` adds a one-line reminder after a
 shell command that creates lasting state (a worktree, stash, new branch,

@@ -1,0 +1,371 @@
+"""Post-merge delivery through the real provider adapters, with local data."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.agent_records_support import BIN, RecordsFixture
+from tests.test_agent_records_hook import HOOK
+
+
+SESSION = "11111111-1111-4111-8111-111111111111"
+BRANCH = "change/one"
+COMMAND = "gh pr merge 42 --squash --delete-branch"
+
+
+class BranchTest(RecordsFixture):
+  def test_installed_hook_reads_both_local_tools(self):
+    self.init()
+    self.env.update(HOME=str(self.base),
+                    PATH=os.pathsep.join([str(self.base), str(BIN),
+                                          self.env["PATH"]]))
+    repo = self.base / "demo"
+    subprocess.run(["git", "init", "-q", "-b", BRANCH, str(repo)],
+                   env=self.env, check=True)
+    subprocess.run(["git", "remote", "add", "origin",
+                    "https://github.com/org/demo.git"],
+                   env=self.env, cwd=repo, check=True)
+    gh = self.base / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$RESULT"\n')
+    gh.chmod(0o700)
+    self.env["RESULT"] = json.dumps(dict(
+      url="https://github.com/org/demo/pull/42", number=42, headRefName=BRANCH,
+      mergedAt=datetime.now(timezone.utc).isoformat(), state="MERGED"))
+    me = HOOK.records_id("codex", SESSION)
+    task = self.run_cmd("agent-task", "--agent", me, "new", "--title", "Demo",
+                        "--no-changes", "--claim", cwd=repo).strip()
+    entry = self.run_cmd(
+      "agent-changelog", "--agent", "creator", "new", "--scope", "demo",
+      "--kind", "worktree", "--slug", "example", "--branch", BRANCH,
+      "--location", str(repo), "--why", "review", "--cleanup-when", "merged",
+      "--cleanup-how", "verify first", "--task", task, cwd=repo).strip()
+    event = dict(session_id=SESSION, cwd=str(repo), tool_name="Bash",
+                 hook_event_name="PostToolUse", tool_input={"command": COMMAND},
+                 tool_response="")
+    result = subprocess.run(
+      [str(BIN / "agent-records-hook"), "post-tool", "--provider", "codex"],
+      env=self.env, cwd=repo, capture_output=True, text=True,
+      input=json.dumps(event), timeout=10, check=True)
+    self.assertIn(task, result.stdout)
+    self.assertIn(entry, result.stdout)
+
+  def test_optional_header_survives_update_and_lint(self):
+    self.init()
+    args = ("agent-changelog", "--agent", "worker")
+    new = (*args, "new", "--scope", "demo", "--kind", "worktree",
+           "--location", "./example", "--why", "test", "--cleanup-when",
+           "merged", "--cleanup-how", "verify first", "--slug")
+    old = self.run_cmd(*new, "old").strip()
+    self.assertNotIn("branch:", (self.changes / old).read_text())
+    entry = self.run_cmd(*new, "new", "--branch", BRANCH).strip()
+    self.run_cmd(*args, "update", entry, "--why", "updated")
+    self.assertIn(f"\nbranch: {BRANCH}\n", (self.changes / entry).read_text())
+    self.run_cmd(*args, "lint")
+    for bad in ("a..b", "a b", "x\ny", "", "@{-1}"):
+      self.run_cmd(*new, "bad", "--branch", bad, code=2)
+
+
+class MergeTest(unittest.TestCase):
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.root = Path(tmp.name).resolve()
+    self.repo = self.root / "repo"
+    self.repo.mkdir()
+    stack = ExitStack()
+    self.addCleanup(stack.close)
+    stack.enter_context(patch.dict(os.environ, {
+      "HOME": str(self.root), "XDG_STATE_HOME": str(self.root),
+      "XDG_CONFIG_HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
+      "PATH": str(self.root) + os.pathsep + os.environ["PATH"]}, clear=True))
+    origin = "https://github.com/org/demo.git"
+    for args in (["init", "-q", "-b", BRANCH],
+                 ["remote", "add", "origin", origin]):
+      subprocess.run(["git", *args], cwd=self.repo, check=True)
+    (self.repo / "left.txt").write_text("scratch")
+    self.config()
+    self.calls = self.root / "calls"
+    self.gh = self.root / "gh"
+    self.gh.write_text("""#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["HOME"] + "/calls", "a") as log:
+  print(json.dumps(sys.argv[1:]), file=log)
+rows = json.loads(os.environ["PULLS"])
+print(json.dumps(rows if "list" in sys.argv else rows[0]))
+""")
+    self.gh.chmod(0o700)
+    self.now = datetime.now(timezone.utc)
+    self.pull = dict(number=42, url="https://github.com/org/demo/pull/42",
+                     headRefName=BRANCH, state="MERGED",
+                     mergedAt=self.now.isoformat())
+    self.pulls(self.pull)
+    self.task = dict(id="T-0001", title="One", status="in-progress",
+                     owner="worker", helpers="", links="",
+                     expires=(self.now + timedelta(hours=1)).strftime(
+                       "%Y-%m-%d %H:%M:%S %z"))
+    self.fields = dict(agent="worker", kind="worktree", branch=BRANCH,
+                       location="./elsewhere", tasks="T-0001", status="open",
+                       date=(self.now - timedelta(days=1)).strftime(
+                         "%Y-%m-%d %H:%M:%S %z"))
+    self.records = [{"path": "entries/one.md", "fields": self.fields}]
+    self.tasks = [self.task]
+    stack.enter_context(patch.object(
+      HOOK, "listing", side_effect=lambda tool, *args:
+      self.tasks if tool == "agent-task" else self.records))
+    stack.enter_context(patch.object(
+      HOOK, "inbox_context", return_value=("", None)))
+
+  def config(self, **options):
+    path = self.root / "agent-kit/records.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"merge_reminder": options}))
+
+  def pulls(self, *rows):
+    os.environ["PULLS"] = json.dumps(rows)
+
+  def invoke(self, provider="claude", cmd=COMMAND, mode="post-tool",
+             code=0, **changes):
+    payload = dict(session_id=SESSION, cwd=str(self.repo), tool_name="Bash",
+                   hook_event_name="PostToolUse", tool_input={"command": cmd},
+                   tool_response=dict(stdout="", stderr="", interrupted=False))
+    if provider == "codex":
+      payload["tool_response"] = ""
+    if provider == "agy":
+      payload = dict(conversationId=SESSION, rootConversationId=SESSION,
+                     hookEventName={"post-tool": "PostToolUse",
+                                    "session-start": "SessionStart",
+                                    "pre-invocation": "PreInvocation"}[mode],
+                     cwd=str(self.repo), invocationNum=1, error="",
+                     result="Command exited with code 0.\n\nNo output.",
+                     toolCall={"name": "run_command",
+                               "args": {"CommandLine": cmd}})
+    payload.update(changes)
+    out = io.StringIO()
+    with (patch("sys.stdin", io.StringIO(json.dumps(payload))),
+          patch("sys.stdout", out)):
+      self.assertEqual(HOOK.main([mode, "--provider", provider]), code)
+    data = json.loads(out.getvalue() or "{}")
+    if not data:
+      return ""
+    if provider == "agy":
+      return data["injectSteps"][0]["systemMessage"]["systemMessage"]
+    return data["hookSpecificOutput"]["additionalContext"]
+
+  def own(self, provider="claude"):
+    self.task["owner"] = HOOK.records_id(provider, SESSION)
+
+  def test_claude_once_with_guidance_and_files(self):
+    self.own()
+    self.config(extra_lines=["Retain reports offline."], sweep=True)
+    text = self.invoke()
+    for word in ("#42", "T-0001", "entries/one.md", "left.txt", "evidence",
+                 "merged", "cleanup", "docs", "reviewed", "branches",
+                 "scratch", "Retain reports offline."):
+      self.assertIn(word, text)
+    self.assertLessEqual(len(text.splitlines()), 6)
+    self.assertEqual(self.invoke(), "")
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+    self.assertTrue((self.repo / "left.txt").is_file())
+
+  def test_codex_raw_output_requires_merge_confirmation(self):
+    self.own("codex")
+    for state in ("OPEN", "CLOSED"):
+      self.pulls(dict(self.pull, state=state, mergedAt=None))
+      self.assertEqual(self.invoke("codex"), "")
+    self.pulls(dict(self.pull, mergedAt=(
+      self.now - timedelta(days=1)).isoformat()))
+    self.assertEqual(self.invoke("codex"), "")
+    self.pulls(self.pull)
+    self.assertIn("#42", self.invoke("codex", "bash -lc 'gh pr merge 42'"))
+
+  def test_agy_queues_distinct_merges_until_pre_invocation(self):
+    self.own("agy")
+    self.assertEqual(self.invoke("agy"), "")
+    self.assertEqual(self.invoke("agy"), "")
+    self.pulls(dict(self.pull, number=43, url=self.pull["url"][:-1] + "3"))
+    self.assertEqual(self.invoke("agy", "gh pr merge 43"), "")
+    text = self.invoke("agy", mode="pre-invocation")
+    self.assertEqual(text.count("#42"), 1)
+    self.assertEqual(text.count("#43"), 1)
+    self.assertEqual(self.invoke("agy", mode="pre-invocation"), "")
+
+  def test_ignore_failures_incomplete_commands_and_unrelated_tools(self):
+    for provider, changes in [
+        ("claude", dict(hook_event_name="PostToolUseFailure")),
+        ("claude", dict(tool_response={"interrupted": True})),
+        ("claude", dict(tool_response={"interrupted": False,
+                                       "backgroundTaskId": "a"})),
+        ("claude", dict(tool_response={"interrupted": False, "exitCode": 1})),
+        ("codex", dict(tool_response="GraphQL: Pull request is not mergeable")),
+        ("codex", dict(tool_response={"exit_code": 1})),
+        ("codex", dict(tool_name="apply_patch")),
+        ("agy", dict(error="denied")),
+        ("agy", dict(result="Command exited with code 1.")),
+        ("agy", dict(result="Still running"))]:
+      self.own(provider)
+      self.assertEqual(self.invoke(provider, **changes), "")
+    self.own()
+    for cmd in ("echo gh pr merge 42", "gh pr view", "gh pr merge --help",
+                "cat <<EOF\ngh pr merge 42\nEOF", "gh pr merge 42 || true",
+                "gh pr merge 42; echo done", "# gh pr merge 42", "gh pr merged",
+                "gh pr merge --auto", "gh pr merge --disable-auto",
+                "gh pr merge -R org/elsewhere 42", "gh pr merge $PR",
+                "GH_REPO=org/other gh pr merge 42"):
+      self.assertEqual(self.invoke(cmd=cmd), "", cmd)
+    self.assertFalse(self.calls.exists())
+
+  def test_scope_and_fallback(self):
+    self.assertEqual(self.invoke(), "")
+    self.fields["agent"] = HOOK.records_id("claude", SESSION)
+    self.fields.update(branch="another", why=BRANCH)
+    self.assertEqual(self.invoke(), "")
+    self.fields.pop("branch")
+    self.fields.update(why=BRANCH + "-extra")
+    self.assertEqual(self.invoke(), "")
+    self.fields.update(why="kept " + BRANCH)
+    self.assertIn("entries/one.md", self.invoke())
+
+  def test_path_fallback_and_remembered_helper(self):
+    self.task.update(helpers="worker2, delegate")
+    self.fields.pop("branch")
+    self.fields.update(location=str(self.repo) + " (topic checkout)")
+    state = HOOK.session_state(SESSION, "claude")
+    HOOK.write_state(state, {"ids": ["worker"]})
+    self.task.update(owner="elsewhere")
+    self.fields.update(agent="elsewhere")
+    self.assertEqual(self.invoke(), "")
+    HOOK.write_state(state, {"ids": ["delegate"]})
+    self.assertIn("entries/one.md", self.invoke())
+
+  def test_no_work_or_expired_claim_then_matching_task_only(self):
+    self.records.clear()
+    self.assertEqual(self.invoke(), "")
+    self.own()
+    expiry = self.task.pop("expires")
+    self.task["expires"] = self.fields["date"]
+    self.assertEqual(self.invoke(), "")
+    self.task.update(expires=expiry, links=self.pull["url"])
+    self.tasks.append(dict(self.task, id="T-0002", links=""))
+    text = self.invoke()
+    self.assertIn("T-0001", text)
+    self.assertNotIn("T-0002", text)
+
+  def test_custom_prefix_and_branch_target(self):
+    self.own()
+    self.config(commands=["review finish"])
+    self.assertEqual(self.invoke(), "")
+    cmd = "review finish --subject 'a b' " + BRANCH
+    self.assertIn("#42", self.invoke(cmd=cmd))
+
+  def test_sweep_opt_in_bounded_cached_and_once(self):
+    self.own()
+    self.invoke(mode="session-start")
+    self.assertFalse(self.calls.exists())
+    self.config(sweep=True)
+    text = self.invoke(mode="session-start")
+    self.assertIn("Merged #42", text)
+    self.assertIn("entries/one.md", text.split("Merged #42")[1])
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+    args, = map(json.loads, self.calls.read_text().splitlines())
+    self.assertIn("list", args)
+    self.assertEqual(args[args.index("--limit") + 1], "30")
+    self.assertEqual(self.invoke(), "")
+
+  def test_sweep_skip_missing_gh_and_cache_negative(self):
+    self.own()
+    self.config(sweep=True)
+    with patch("shutil.which", return_value=None):
+      self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+    self.assertFalse(self.calls.exists())
+    self.pulls()
+    for _ in range(2):
+      self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+    self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+  def test_sweep_no_foreign_entry_or_reused_branch(self):
+    self.config(sweep=True)
+    self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+    self.assertFalse(self.calls.exists())
+    self.own()
+    self.pulls(dict(self.pull, mergedAt=(
+      self.now - timedelta(days=2)).isoformat()))
+    self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+
+  def test_overlap_and_output_failure_allow_exactly_one_retry(self):
+    self.own()
+    original = HOOK.emit
+    nested = []
+
+    def broken(event, context):
+      with patch.object(HOOK, "emit", original):
+        nested.append(self.invoke())
+      return False
+
+    with patch.object(HOOK, "emit", broken):
+      self.invoke(code=1)
+    self.assertEqual(nested, [""])
+    self.assertIn("Merged #42", self.invoke())
+    self.assertEqual(self.invoke(), "")
+
+  def test_overlapping_agy_flushes_do_not_repeat_a_merge(self):
+    self.own("agy")
+    self.invoke("agy")
+    original = HOOK.emit_agy
+    nested = []
+
+    def overlap(context):
+      with patch.object(HOOK, "emit_agy", original):
+        nested.append(self.invoke("agy", mode="pre-invocation"))
+      return original(context)
+
+    with patch.object(HOOK, "emit_agy", overlap):
+      self.assertIn("Merged #42", self.invoke("agy", mode="pre-invocation"))
+    self.assertEqual(nested, [""])
+
+  def test_timeout_bound_negative_cache_then_expiry(self):
+    self.own()
+    self.config(sweep=True)
+    actual = subprocess.run
+    timeouts = []
+
+    def timeout(args, **kw):
+      if args[0] == "gh":
+        timeouts.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(args, kw["timeout"])
+      return actual(args, **kw)
+
+    with patch("subprocess.run", timeout):
+      for _ in range(2):
+        text = self.invoke(mode="session-start")
+        self.assertIn("Your agent ID", text)
+        self.assertNotIn("Merged #", text)
+    self.assertEqual(len(timeouts), 1)
+    self.assertLessEqual(timeouts[0], 2.5)
+    with patch("time.time", return_value=self.now.timestamp() + 310):
+      self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_wrong_repo_or_selector_never_acknowledged(self):
+    self.own()
+    for command in ("gh pr merge https://github.com/other/demo/pull/42",
+                    "gh pr merge 100", "gh pr merge wrong-branch"):
+      self.assertEqual(self.invoke(cmd=command), "")
+    self.assertIn("#42", self.invoke(
+      cmd="gh pr merge https://github.com/org/demo/pull/42 --repo org/demo"))
+
+  def test_matching_task_brings_its_scratch_but_not_another_branch(self):
+    self.own()
+    for name, branch in (("scratch", ""), ("different", "change/other")):
+      self.records.append({"path": f"entries/{name}.md", "fields": dict(
+        self.fields, kind="scratch", branch=branch)})
+    text = self.invoke()
+    self.assertIn("entries/scratch.md", text)
+    self.assertNotIn("entries/different.md", text)

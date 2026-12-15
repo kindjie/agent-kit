@@ -84,6 +84,7 @@ def parser():
   for name in ("scope", "slug", "kind", "location", "why",
                "cleanup-when", "cleanup-how"):
     new.add_argument("--" + name, required=True)
+  new.add_argument("--branch")
   new.add_argument("--notes")
   new.add_argument("--repo", action="append")
   new.add_argument("--task", action="append")
@@ -182,6 +183,7 @@ def parser():
     "kind": "worktree, stash, branch, scratch, asset, backup, tool, "
             "service or other; combine with spaced + in one quoted value, "
             "e.g. --kind 'backup + scratch'",
+    "branch": "short Git branch name for merge reminders",
     "location": "where the recorded state lives",
     "why": "reason this state exists",
     "cleanup_when": "condition under which cleanup is appropriate",

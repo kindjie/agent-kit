@@ -615,6 +615,12 @@ stubbed scripts; nothing touches real instruction files.
 
 ## Records Hook
 
+Run `python3 -m unittest tests.test_agent_records_merge` for post-merge
+reminders and `agent-changelog new --branch`. Temporary repositories,
+synthetic payloads and a local stand-in for gh exercise completion,
+claim and entry matching, worktree files, duplicate delivery, retries,
+cache expiry and lookup bounds. No live PR or provider is needed.
+
 For agy adapters run the records discovery suite and
 `python3 -m unittest tests.test_agent_attention tests.test_agent_records_privacy`.
 The four provider test classes exercise old hooks, mixed session identity,

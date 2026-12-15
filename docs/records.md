@@ -514,6 +514,61 @@ human owner's explicit instruction, quoted or cited in the reason. It never
 bypasses a completion gate; close as `cancelled` or `superseded` with a reason
 when completion is not appropriate.
 
+## Post-merge reminders
+
+The [records hooks](install.md#records-hooks) can remind the merging agent
+to log a merge, check completion criteria, preserve evidence and verify
+each cleanup candidate. They never edit records or clean up files.
+When creating an entry, add `--branch change/topic` to
+`agent-changelog new` alongside `--task T-0001`. Use the PR's short head
+branch. If absent, the hook looks for the branch name, PR URL or registered
+worktree path in the entry headers. Explicit branch names take precedence.
+
+The hook considers this checkout's live claims (owner or helper) and open
+machine entries created by a session identity or linked to its claims.
+It uses the same session and learned explicit IDs as the inbox. Tasks can
+match by entry association, a task ID in the branch, or a matching title
+or link. A direct merge can also select a sole claim with no eligible
+entries. Linked scratch can appear alongside a match. File names are
+a sample of dirty and untracked files from Git for the registered head
+worktree. Check for ignored files and other state yourself.
+
+These are the public defaults for the optional section of `records.json`:
+
+```json
+{
+  "merge_reminder": {
+    "commands": ["gh pr merge"],
+    "extra_lines": [],
+    "sweep": false
+  }
+}
+```
+
+- `commands` lists literal command prefixes with GitHub CLI merge argument
+  syntax. Use `[]` to disable direct reminders. Run a single foreground
+  command, preferably with a PR number. Compound commands, auto-merge
+  switches and unknown flags are skipped. Without a selector, the hook
+  sees only the branch current after the command.
+- The hook needs authenticated `gh` and a github.com `origin`. It checks
+  [PR state](https://cli.github.com/manual/gh_pr_view) for a merge within
+  five minutes. This excludes queued PRs. Some Codex shell results have
+  only raw output. A silent failure against a PR just merged elsewhere
+  can look identical to success. Missing or slow lookups fail quietly.
+- `extra_lines` appends up to two local guidance lines.
+- With `sweep` enabled, session start checks for merges made elsewhere
+  only when there are eligible entries. It reuses the existing records
+  listings and requests at most 30 merged PRs in one `gh pr list` call
+  (2.5 second timeout). Results, including failures, are cached per
+  repository for five minutes. Up to three matches newer than their
+  entries are shown per start. Older PRs may fall outside this window.
+
+The cache and once-per-PR delivery markers live in
+`${XDG_STATE_HOME:-~/.local/state}/agent-kit/merge-reminders/`. Markers
+are shared across providers and sessions on this machine. agy queues
+the reminder for its next invocation. The hook records delivery after a
+successful output flush or a saved queue update.
+
 ## Publishing records
 
 Use Git 2.41 or newer for remote sync and drift checks. The commands use
