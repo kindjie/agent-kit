@@ -141,7 +141,7 @@ def unwrap(words):
                               "GIT_WORK_TREE=")):
         return []
       words = words[1:]
-    elif (words[0] in ("then", "!", "{") or
+    elif (words[0] in ("!", "{") or
           Path(words[0]).name in ("env", "command", "time", "nohup")):
       words = words[1:]
     elif (len(words) >= 2 and Path(words[0]).name == "timeout" and
@@ -189,34 +189,53 @@ def target(command, commands, cwd=None, depth=0):
   """Find the first literal foreground merge and its effective directory."""
   cwd = cwd or os.getcwd()
   prefixes = [shlex.split(cmd) for cmd in commands if cmd.strip()]
-  groups, dirs = [], []
+  subshell = 0
+  dirs = []
+  directory_guard = False
   for text, before, after in segments(command):
     if not text and after == "(":
-      groups.append((cwd, dirs.copy()))
+      directory_guard = False
+      subshell += 1
       continue
-    if not text and after == ")" and groups:
-      cwd, dirs = groups.pop()
+    if not text and after == ")" and subshell:
+      subshell -= 1
       continue
-    words = unwrap(arguments(text))
+    if subshell:
+      # Neither its directory changes nor its exit status are the parent's.
+      continue
+    args = arguments(text)
+    words = unwrap(args)
+    # A recent merge confirms PR state, not which branch of a shell program
+    # ran. Never carry a speculative directory into a subsequent lookup.
+    if (before == "&&" and not directory_guard or
+        before == "||" or after in ("||", "(") or
+        words and words[0] in ("if", "then", "elif", "else", "case", "while",
+                              "until", "for", "select", "do", "function",
+                              "exit", "return", "exec")):
+      return None
+    directory_guard = False
     if not words:
       continue
-    if words[0] == "popd":
-      if not dirs or len(words) != 1 or before in ("||", "|"):
+    if words[0] in ("cd", "pushd", "popd"):
+      if before == "|" or after in ("&", "|") or args[0] != words[0]:
         return None
-      cwd = dirs.pop()
-      continue
-    if words[0] in ("cd", "pushd"):
+      directory_guard = after == "&&"
+      if words[0] == "popd":
+        if not dirs or len(words) != 1:
+          return None
+        cwd = dirs.pop()
+        continue
       arg = words[-1]
       if arg.startswith("$HOME/"):
         arg = "~/" + arg[6:]
-      if (before in ("||", "|") or not literal(arg) or arg == "-" or
+      if (not literal(arg) or arg == "-" or
           not (len(words) == 2 or len(words) == 3 and words[1] == "--")):
         return None
       if words[0] == "pushd":
         dirs.append(cwd)
       cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(arg)))
       continue
-    if before in ("||", "|", "(") or after in ("&", "||"):
+    if before == "|" or after == "&":
       continue
     words[0] = Path(words[0]).name
     if (depth < 2 and len(words) == 3 and words[1] in ("-c", "-lc")
@@ -257,30 +276,49 @@ def repository(cwd, deadline):
 
 
 def checkout(cwd, requested, deadline):
-  """Resolve -R outside the checkout via a known local repository key.
+  """Return an exact checkout or a qualified key and possible redirects.
 
-  Prefer an exact origin. A same-name candidate needs confirmation via
-  its own origin before its records can be associated with the request.
+  A same-name origin is only a candidate until confirmed by GitHub.
   """
   repo = repository(cwd, deadline)
   if not requested or repo == requested:
-    return cwd, repo
+    return cwd, repo, {}
   name = requested.split("/")[1]
-  candidate = (cwd, repo) if repo and repo.endswith("/" + name) else None
+  candidates = {}
+  if repo and repo.endswith("/" + name):
+    candidates[repo] = cwd
   keys = read_registry(state_path("repo-keys.json"))["keys"]
   for key, path in keys.items():
+    if time.monotonic() >= deadline:
+      break
     if key.lower() != name and Path(path).name.lower() != name:
       continue
     origin = repository(path, deadline)
     if origin == requested:
-      return path, requested
-    if origin and not candidate:
-      candidate = path, origin
-  if candidate:
-    return candidate
-  # With no verified checkout only a fully qualified records key can
-  # establish the association. Never use the caller's worktree here.
-  return None, requested
+      return path, requested, {}
+    if origin:
+      candidates.setdefault(origin, path)
+  return None, requested, candidates
+
+
+def redirect_candidate(candidates, requested, deadline, *, pending_view=True):
+  """Disambiguate competing origins while keeping a single PR state query."""
+  for index, (origin, path) in enumerate(candidates.items(), 1):
+    if time.monotonic() >= deadline:
+      break
+    # The final candidate can be verified by the PR URL itself.
+    if pending_view and index == len(candidates):
+      return path, origin
+    raw = run(path, deadline, "gh", "repo", "view", "github.com/" + origin,
+              "--json", "nameWithOwner", timeout=3)
+    try:
+      data = json.loads(raw)
+    except ValueError:
+      continue
+    if (isinstance(data, dict) and
+        data.get("nameWithOwner", "").lower() == requested):
+      return path, origin
+  return None, None
 
 
 def canonical_repo(pr):
@@ -363,37 +401,90 @@ def timestamp(value, parser=parse_time):
     return 0
 
 
-def eligible(tasks, entries, ids):
+def eligible(tasks, entries, ids, deadline):
   held = {}
   for task in tasks:
+    if time.monotonic() >= deadline:
+      return {}, [], []
     if (task.get("status") in ("in-progress", "in-review", "blocked") and
         timestamp(task.get("expires", "")) > time.time() and
         (task.get("owner") in ids or
          ids.intersection(comma(task.get("helpers", ""))))):
       held[task["id"]] = task
-  owned = []
+  owned, here = [], []
   for row in entries:
+    if time.monotonic() >= deadline:
+      return {}, [], []
     fields = row["fields"]
+    if fields.get("status") != "open":
+      continue
+    here.append(row)
     linked = held.keys() & set(comma(fields.get("tasks", "")))
-    if (fields.get("status") == "open" and
-        (fields.get("agent") in ids or linked)):
+    if fields.get("agent") in ids or linked:
       owned.append(row)
-  return held, owned
+  return held, owned, here
+
+
+def direct(cwd, request, ids, deadline, listing):
+  """Select the records and checkout for one origin-pinned PR lookup."""
+  url = PULL_URL.fullmatch(request.selector)
+  requested = request.repo or (url[1].lower() if url else "")
+  path, repo, alternatives = checkout(cwd, requested, deadline)
+  if not repo or not os.path.isdir(path or cwd):
+    return None
+
+  def records(path):
+    scope = ["--here"] if path else []
+    if requested:
+      scope.extend(["--repo", requested])
+    tasks = listing("agent-task", ["list", *scope], path or cwd, "tasks",
+                    deadline)
+    args = ["list", "--open", "--machine", *scope]
+    rows = listing("agent-changelog", args, path or cwd, "records", deadline)
+    if not path:
+      # Only the exact qualified key is meaningful outside a checkout.
+      tasks = [t for t in tasks if requested in comma(t.get("repos", ""))]
+      rows = [r for r in rows
+              if requested in comma(r["fields"].get("repos", ""))]
+    held, owned, _ = eligible(tasks, rows, ids, deadline)
+    return held, owned
+
+  pulls = None
+  if not path and request.selector:
+    held, owned = records(None)
+    if held or owned:
+      pulls = lookup(cwd, deadline, requested, request)
+      if not pulls or pulls[0].get("state") != "MERGED":
+        return None
+      # A qualified claim alone must not mask a linked local entry.
+      if any(correlate(pulls[0], None, held, owned, False, deadline)):
+        return None, held, owned, pulls
+      requested = canonical_repo(pulls[0])
+
+  if not path:
+    path, repo = redirect_candidate(
+      alternatives, requested, deadline, pending_view=pulls is None)
+    if not path:
+      return None
+  held, owned = records(path)
+  if not held and not owned:
+    return None
+  if pulls is None:
+    pulls = lookup(path, deadline, repo, request)
+  return path, held, owned, pulls
 
 
 def mentions(text, value, *, url=False):
+  # Most entries have no occurrence. Avoid a boundary regex over every
+  # byte of every entry for each of the 30 PRs in a sweep.
+  if url:
+    text, value = text.lower(), value.lower()
+  if value not in text:
+    return False
   # A full stop in a URL or path may also be sentence punctuation.
   return re.search(r"(?<![\w./-])" + re.escape(value) +
                    r"(?=$|[\s,;)\]>\"']|[/.]+(?=$|[\s,;)\]>\"']))",
-                   text, re.I if url else 0)
-
-
-def task_branch(ident, branch):
-  match = re.fullmatch(r"T-(\d+)", ident)
-  if not match:
-    return False
-  number = int(match[1])
-  return re.search(rf"(?<![a-z0-9])t-?0*{number}(?!\d)", branch, re.I)
+                   text)
 
 
 def correlate(pr, path, held, entries, sweep, deadline=float("inf")):
@@ -405,6 +496,15 @@ def correlate(pr, path, held, entries, sweep, deadline=float("inf")):
   paths = [path] if path else []
   if path and path.startswith(str(Path.home()) + "/"):
     paths.append("~" + path[len(str(Path.home())):])
+  numbers = {int(n) for n in re.findall(r"(?<![a-z0-9])t-?(\d+)", branch, re.I)}
+
+  def task_branch(ident):
+    return (bool(numbers) and re.fullmatch(r"T-\d+", ident) and
+            int(ident[2:]) in numbers)
+
+  def predates_merge(fields):
+    return (not sweep or
+            0 < timestamp(fields.get("date"), parse_record_date) <= when)
 
   def matches(fields, keys):
     if fields.get("branch"):
@@ -419,25 +519,31 @@ def correlate(pr, path, held, entries, sweep, deadline=float("inf")):
     if time.monotonic() >= deadline:
       return [], []
     fields = row["fields"]
-    if sweep and not 0 < timestamp(fields.get("date"),
-                                   parse_record_date) <= when:
-      continue
     keys = ("location", "why", "notes", "cleanup-how", "cleanup-when")
     linked = [t for t in comma(fields.get("tasks", ""))
               if re.fullmatch(r"T-\d+", t)]
-    if matches(fields, keys) or (not fields.get("branch") and
-                                 any(task_branch(t, branch) for t in linked)):
-      records.append(row["path"])
-      tasks.update(linked)
+    match = (matches(fields, keys) or
+             not fields.get("branch") and any(map(task_branch, linked)))
+    if match:
+      if predates_merge(fields):
+        records.append(row["path"])
+        tasks.update(linked)
     elif (not fields.get("branch") and
           "scratch" in fields.get("kind", "").split(" + ")):
       scratch.append(row)
   if not sweep:
     for ident, task in held.items():
-      if matches(task, ("title", "links")) or task_branch(ident, branch):
+      if time.monotonic() >= deadline:
+        return [], []
+      if matches(task, ("title", "links")) or task_branch(ident):
         tasks.add(ident)
-  records.extend(row["path"] for row in scratch
-                 if tasks.intersection(comma(row["fields"].get("tasks", ""))))
+  for row in scratch:
+    if time.monotonic() >= deadline:
+      return [], []
+    fields = row["fields"]
+    if (tasks.intersection(comma(fields.get("tasks", ""))) and
+        predates_merge(fields)):
+      records.append(row["path"])
   return sorted(tasks), records
 
 

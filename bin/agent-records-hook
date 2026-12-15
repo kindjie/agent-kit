@@ -38,6 +38,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -706,6 +707,35 @@ def emit(event: str, context: str) -> bool:
   return True
 
 
+class SweepExpired(Exception):
+  """Interrupt a blocking operation even when it has no timeout argument."""
+
+
+@contextlib.contextmanager
+def sweep_budget(end):
+  """Bound the entire optional sweep, including imports and filesystem I/O."""
+
+  def expired(*_):
+    raise SweepExpired
+
+  # The hook runs on the main thread in a standalone POSIX process.
+  # Skip the optional work if an embedding caller already owns the timer.
+  if signal.getitimer(signal.ITIMER_REAL)[0]:
+    raise SweepExpired
+  previous = signal.signal(signal.SIGALRM, expired)
+  try:
+    remaining = end - time.monotonic() - .1
+    if remaining <= 0:
+      raise SweepExpired
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    # Give subprocess timeouts a chance to reap their child before the
+    # backstop, then leave a final 100 ms to unwind and emit the summary.
+    yield end - .2
+  finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
 class MergeDelivery(contextlib.ExitStack):
   """Reserve a PR for this recipient through successful output flush."""
 
@@ -713,16 +743,24 @@ class MergeDelivery(contextlib.ExitStack):
     super().__init__()
     self.markers = []
     self.deadline = time.monotonic() + (18 if mode == "session-start" else 9)
+    self.sweep_end = None
 
   def commit(self):
-    for marker in self.markers:
-      with contextlib.suppress(OSError):
-        write_state(marker, {"delivered": time.time()})
-        # Keep the receipt. Future readers check it before and after
-        # locking, so the lock inode can retire while we still hold it.
-        marker.with_suffix(".lock").unlink(missing_ok=True)
+    if not self.markers:
+      return
+    with contextlib.suppress(SweepExpired), self.budget():
+      for marker in self.markers:
+        with contextlib.suppress(OSError):
+          write_state(marker, {"delivered": time.time()})
+          # Readers recheck the receipt after acquiring the lock.
+          marker.with_suffix(".lock").unlink(missing_ok=True)
 
-  def sweep(self, cache, lookup):
+  def budget(self):
+    if self.sweep_end is not None:
+      return sweep_budget(self.sweep_end)
+    return contextlib.nullcontext(self.deadline)
+
+  def sweep(self, cache, lookup, deadline):
     # Reserve the lookup before releasing the lock. Concurrent starts skip
     # the in-flight request. Retry failures sooner than a valid empty list.
     with state_lock(cache, wait=0) as locked:
@@ -733,46 +771,54 @@ class MergeDelivery(contextlib.ExitStack):
       ttl = 30 if old.get("pulls") is None else 300
       if 0 <= now - old.get("checked", 0) < ttl:
         return old.get("pulls") or []
+      if time.monotonic() >= deadline:
+        return []
       write_state(cache, {"checked": now})
+    if time.monotonic() >= deadline:
+      return []
     pulls = lookup()
-    write_state(cache, {"checked": now, "pulls": pulls})
+    if time.monotonic() < deadline:
+      write_state(cache, {"checked": now, "pulls": pulls})
     return pulls
 
   def messages(self, payload, provider, session, command="", local=None):
+    if local is not None:
+      self.sweep_end = min(self.deadline, time.monotonic() + 3)
     if not session or (not command and not local):
       return {}
     try:
       # Avoid importing the records modules for ordinary shell commands.
-      options = read_state(config_path()).get("merge_reminder", {})
-      commands = options.get("commands", ["gh pr merge"])
-      if local is not None:
-        if options.get("sweep") is not True:
+      with self.budget() as deadline:
+        options = read_state(config_path()).get("merge_reminder", {})
+        commands = options.get("commands", ["gh pr merge"])
+        if local is not None:
+          if options.get("sweep") is not True:
+            return {}
+        elif not any(cmd.split()[-1] in command
+                     for cmd in commands if cmd.strip()):
           return {}
-      elif not any(cmd.split()[-1] in command
-                   for cmd in commands if cmd.strip()):
-        return {}
-      return self.collect(payload, provider, session, command, local, options)
+        if time.monotonic() >= deadline:
+          return {}
+        return self.collect(payload, provider, session, command, local, options,
+                            deadline)
     except Exception:  # independent of inbox and state-creation reminders
       self.markers.clear()
       return {}
 
-  def collect(self, payload, provider, session, command, local, options):
+  def collect(self, payload, provider, session, command, local, options,
+              deadline):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
       import agent_records_merge as merge
-      from agent_records_core import comma, state_path
+      from agent_records_core import state_path
     finally:
       sys.path.pop(0)
     cwd = payload.get("cwd")
-    if not cwd or not os.path.isabs(cwd):
+    if not cwd or not os.path.isabs(cwd) or time.monotonic() >= deadline:
       return {}
     sweep = local is not None
-    deadline = self.deadline
     request = None
-    if sweep:
-      # Leave 100 ms of the three seconds for subprocess cleanup and output.
-      deadline = min(deadline, time.monotonic() + 2.9)
-    else:
+    if not sweep:
       if provider == "agy":
         workdir = payload["toolCall"]["args"].get("Cwd")
       else:
@@ -785,50 +831,41 @@ class MergeDelivery(contextlib.ExitStack):
       request, cwd = match
       if not merge.completed(payload, provider, request):
         return {}
-    requested = request.repo if request else ""
-    checkout, repo = merge.checkout(cwd, requested, deadline)
-    if not repo or not os.path.isdir(checkout or cwd):
-      return {}
-    if not checkout and not request.selector:
-      return {}  # no current branch in an explicitly named remote repo
-    cwd = checkout or cwd
-    if not sweep:
-      scope = ["--here"] if checkout else ["--repo", repo]
-      tasks = listing("agent-task", ["list", *scope], cwd, "tasks", deadline)
-      args = ["list", "--open", "--machine", *scope]
-      entries = listing("agent-changelog", args, cwd, "records", deadline)
-      if not checkout:
-        # A bare name cannot distinguish two owners of same-named repos.
-        tasks = [t for t in tasks if repo in comma(t.get("repos", ""))]
-        entries = [r for r in entries
-                   if repo in comma(r["fields"].get("repos", ""))]
-      local = tasks, entries
     ids = set(remembered_ids(read_state(session_state(session, provider))))
     recipient = records_id(provider, session)
     ids.add(recipient)
-    held, entries = merge.eligible(*local, ids)
-    if not sweep and not entries and not held:
-      return {}
     root = state_path("merge-reminders")
-
-    def lookup():
-      return merge.lookup(cwd, deadline, repo, request)
+    if sweep:
+      checkout = cwd
+      repo = merge.repository(cwd, deadline)
+      if not repo or time.monotonic() >= deadline:
+        return {}
+      held, entries, here = merge.eligible(*local, ids, deadline)
+      if not here or time.monotonic() >= deadline:
+        return {}
+      digest = hashlib.sha256(repo.encode()).hexdigest()
+      cache = root / ("recent-" + digest + ".json")
+      pulls = self.sweep(cache, lambda: merge.lookup(cwd, deadline, repo, None),
+                         deadline)
+    else:
+      direct = merge.direct(cwd, request, ids, deadline, listing)
+      if not direct:
+        return {}
+      checkout, held, entries, pulls = direct
+    if not pulls or time.monotonic() >= deadline:
+      return {}
+    paths = merge.worktrees(checkout, deadline) if checkout else {}
 
     def receipt(kind, resource):
       identity = (recipient + "\0" + resource).encode()
       digest = hashlib.sha256(identity).hexdigest()
       return root / f"{kind}-{digest}.json"
 
-    digest = hashlib.sha256(repo.encode()).hexdigest()
-    cache = root / ("recent-" + digest + ".json")
-    pulls = self.sweep(cache, lookup) if sweep else lookup()
-    if not pulls:
-      return {}
-    paths = merge.worktrees(cwd, deadline) if checkout else {}
-    here = [r for r in local[1] if r["fields"].get("status") == "open"]
+    # Stop scanning a little earlier so matches already found can be shown.
+    scan_end = deadline - .05 if sweep else deadline
     candidates = []
     for pr in pulls:
-      if time.monotonic() >= deadline:
+      if time.monotonic() >= scan_end:
         break
       canonical = merge.canonical_repo(pr)
       if (not canonical or pr.get("state") != "MERGED" or
@@ -839,14 +876,14 @@ class MergeDelivery(contextlib.ExitStack):
       if marker.exists():
         continue
       path = paths.get(pr["headRefName"])
-      tasks, records = merge.correlate(pr, path, held, entries, sweep, deadline)
+      tasks, records = merge.correlate(pr, path, held, entries, sweep, scan_end)
       neutral = sweep and not records
       if neutral:
         if len(candidates) >= 3:
           continue
         # The existing session summary already shows this machine's open
         # entries. Give a new session context without assigning it the work.
-        tasks, records = merge.correlate(pr, path, {}, here, True, deadline)
+        tasks, records = merge.correlate(pr, path, {}, here, True, scan_end)
       if tasks or records:
         candidates.append((neutral, pr, path, tasks, records, marker))
         if not entries and len(candidates) >= 3:
@@ -857,6 +894,8 @@ class MergeDelivery(contextlib.ExitStack):
     candidates.sort(key=lambda item: item[0])
     batch = None
     for neutral, pr, path, tasks, records, marker in candidates:
+      if time.monotonic() >= deadline:
+        break
       if neutral and batch is None:
         batch = receipt("neutral", merge.canonical_repo(pr))
         if (batch.exists() or not self.enter_context(state_lock(batch, wait=0))

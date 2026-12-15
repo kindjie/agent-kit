@@ -551,20 +551,24 @@ The optional `records.json` section has these public defaults.
   Use `[]` to disable direct reminders. The hook looks for the first
   supported foreground merge in a command chain, including multiline
   commands, redirects and trailing pipes. Prefer an explicit PR number.
-  The hook never evaluates shell expressions. Dynamic selectors, unknown
-  flags and background jobs are skipped. With no selector only the branch
+  The hook never evaluates shell expressions. It skips dynamic selectors,
+  unknown flags, background jobs, subshells and uncertain control flow
+  such as conditionals and loops. A recent merge alone cannot prove that
+  a conditional command or directory change ran. A literal directory
+  change followed by `&&` is supported. With no selector only the branch
   current after the command is visible. With `--auto`, the hook checks
   once at command completion. If the PR is still open, the optional
   sweep can pick it up later. The hook ignores `--disable-auto`.
 - Lookups use authenticated `gh`. The hook starts at the event's `cwd`,
   accounts for Codex `tool_input.workdir` or agy `Cwd`, then follows literal
   `cd`, `pushd` and `popd`. The default repository comes from the checkout's
-  github.com `origin`. For `-R owner/repo` or `--repo owner/repo` outside
-  that checkout, the hook looks for a registered checkout with a matching
-  origin. A same-name checkout with an old owner also qualifies if the
-  PR URL returned through that origin matches the requested repository.
-  The hook uses this canonical URL for matching and delivery receipts.
-  Without a checkout, only records keyed by the full `owner/repo` qualify.
+  github.com `origin`. For `-R owner/repo`, `--repo owner/repo` or an
+  explicit PR URL, the hook prefers an exact origin or records keyed by
+  the full `owner/repo`. A same-name fork alone cannot establish a match.
+  With competing origins the hook can use `gh repo view` to distinguish
+  a transferred repository from a fork. It makes at most one PR state
+  query and checks the returned PR URL against the requested repository.
+  Matching and delivery receipts use the canonical URL.
 - Direct delivery requires a [confirmed merge](https://cli.github.com/manual/gh_pr_view)
   within five minutes. Queued PRs and explicit failures stay silent. Some
   Codex results supply only raw output. A silent failure against a PR just
@@ -576,8 +580,12 @@ The optional `records.json` section has these public defaults.
   for merges made elsewhere. A fresh session gets a neutral notice about
   matching entries belonging to other agents. This grants no ownership or
   cleanup authority. One `gh pr list` call requests up to 30 merged PRs
-  within the sweep's three-second budget. The list is ordered by creation,
-  so a long-running PR merged recently may be absent. Results, including
+  within the sweep's three-second budget. This includes configuration,
+  imports, filtering and matching the records already listed by the
+  session summary, and writing receipts. The sweep does no additional
+  records listings. It can stop early when time runs out.
+  The list is ordered by creation, so a long-running PR merged recently
+  may be absent. Results, including
   empty lists, are cached per repository for five minutes. Failed lookups
   can retry after 30 seconds. Up to three matches newer than their entries
   appear per start, with owned work first. Each session sees at most one

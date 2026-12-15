@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -112,6 +114,15 @@ import json, os, sys
 with open(os.environ["HOME"] + "/calls", "a") as log:
   print(json.dumps(sys.argv[1:]), file=log)
 rows = json.loads(os.environ["PULLS"])
+if "ORIGINS" in os.environ:
+  origins = json.loads(os.environ["ORIGINS"])
+  if sys.argv[1:3] == ["repo", "view"]:
+    slug = origins[sys.argv[3].removeprefix("github.com/")]
+    print(json.dumps({"nameWithOwner": slug}))
+    sys.exit()
+  origin = sys.argv[sys.argv.index("--repo") + 1].removeprefix("github.com/")
+  for row in rows:
+    row["url"] = f"https://github.com/{origins[origin]}/pull/{row['number']}"
 print(json.dumps(rows if "list" in sys.argv else rows[0]))
 """)
     self.gh.chmod(0o700)
@@ -714,7 +725,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
   def test_other_foreground_shapes(self):
     self.own()
     for i, shape in enumerate((
-        "if ready; then gh pr merge N; fi", "time gh pr merge N",
+        "time gh pr merge N",
         "nohup gh pr merge N", "{ gh pr merge N; }", "! gh pr merge N",
         "gh pr merge N --body-file - <<'EOF'\ntext\nEOF",
         "(cd elsewhere && echo ok); gh pr merge N",
@@ -799,3 +810,218 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     with patch("time.monotonic", return_value=10) as clock:
       self.invoke(mode="session-start")
     self.assertEqual(reads, ["date"])
+
+  def test_uncertain_merge_or_directory_never_consumes_receipt(self):
+    self.own()
+    other = self.root / "other"
+    self.checkout_at(other, "other/demo")
+    for cmd in (
+        "if false; then cd ../other; fi; gh pr merge 42",
+        "if false; then gh pr merge 42; fi; gh pr merge 43",
+        "if ready; then gh pr merge 42; fi",
+        "if true; then :; else gh pr merge 42; fi",
+        "while ready; do gh pr merge 42; done",
+        "case x in y) cd ../other ;; esac; gh pr merge 42",
+        "false && cd ../other; gh pr merge 42",
+        "false && gh pr merge 42; true",
+        "true || echo skip && gh pr merge 42",
+        "false && { cd ../other; gh pr merge 42; }",
+        "bash -lc 'if ready; then gh pr merge 42; fi'",
+        "(cd ../other && gh pr merge 42) &",
+    ):
+      with self.subTest(cmd=cmd):
+        self.assertEqual(self.invoke(cmd=cmd), "")
+        self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+    self.assertIn("Merged #42", self.invoke())
+
+  def checkout_at(self, path, slug):
+    path.mkdir()
+    for args in (["init", "-q", "-b", BRANCH],
+                 ["remote", "add", "origin", f"https://github.com/{slug}.git"]):
+      subprocess.run(["git", *args], cwd=path, check=True)
+
+  def competing_repos(self, *, register=True):
+    self.own()
+    fork = self.root / "fork"
+    self.checkout_at(fork, "fork/demo")
+    (fork / "fork-only.txt").touch()
+    os.environ["ORIGINS"] = json.dumps({
+      "org/demo": "new/demo", "fork/demo": "fork/demo", "new/demo": "new/demo"})
+    if register:
+      registry = self.root / "agent-kit/repo-keys.json"
+      registry.write_text(json.dumps({
+        "keys": {"demo": str(self.repo)}, "events": []}))
+    return fork
+
+  def pr_views(self):
+    calls = map(json.loads, self.calls.read_text().splitlines())
+    return [args for args in calls if args[:2] == ["pr", "view"]]
+
+  def test_fork_cannot_hide_registered_transfer(self):
+    fork = self.competing_repos()
+    text = self.invoke(cmd="gh pr merge 42 -R new/demo", cwd=str(fork))
+    self.assertIn("Merged #42", text)
+    self.assertIn("left.txt", text)
+    self.assertNotIn("fork-only.txt", text)
+    self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+    view, = self.pr_views()
+    self.assertIn("github.com/org/demo", view)
+
+  def test_fork_cannot_hide_qualified_records(self):
+    fork = self.competing_repos(register=False)
+    self.fields["repos"] = self.task["repos"] = "new/demo"
+    self.records.append({"path": "fork.md", "fields": dict(
+      self.fields, repos="demo")})
+    text = self.invoke(cmd="gh pr merge 42 -R new/demo --auto", cwd=str(fork))
+    self.assertIn("Merged #42", text)
+    self.assertNotIn("fork.md", text)
+    self.assertNotIn("fork-only.txt", text)
+    view, = self.pr_views()
+    self.assertIn("github.com/new/demo", view)
+
+  def test_verified_current_origin_beats_registered_fork(self):
+    fork = self.competing_repos(register=False)
+    registry = self.root / "agent-kit/repo-keys.json"
+    registry.write_text(json.dumps({"keys": {"demo": str(fork)}, "events": []}))
+    text = self.invoke(cmd="gh pr merge 42 -R new/demo")
+    self.assertIn("left.txt", text)
+    self.assertNotIn("fork-only.txt", text)
+    view, = self.pr_views()
+    self.assertIn("github.com/org/demo", view)
+
+  def test_no_fork_records_when_candidates_are_unrelated(self):
+    fork = self.competing_repos()
+    os.environ["ORIGINS"] = json.dumps({
+      "org/demo": "org/demo", "fork/demo": "fork/demo", "new/demo": "new/demo"})
+    self.assertEqual(self.invoke(cmd="gh pr merge 42 -R new/demo",
+                                 cwd=str(fork)), "")
+    self.assertLessEqual(len(self.pr_views()), 1)
+
+  def sweep_messages(self):
+    with HOOK.MergeDelivery("session-start") as delivery:
+      return delivery.messages({"cwd": str(self.repo)}, "claude", SESSION,
+                               local=(self.tasks, self.records))
+
+  def test_sweep_charges_import_against_total_timeout(self):
+    self.config(sweep=True)
+    real_import = __import__
+    actual = subprocess.run
+    charges = []
+
+    def cold(name, *args, **kwargs):
+      if name == "agent_records_merge":
+        clock.return_value += .14
+        charges.append("import")
+      return real_import(name, *args, **kwargs)
+
+    def timeout(args, **kwargs):
+      if args[0] == "gh":
+        clock.return_value += kwargs["timeout"]
+        charges.append("gh")
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+      return actual(args, **kwargs)
+
+    with (patch("time.monotonic", return_value=0.) as clock,
+          patch("builtins.__import__", cold), patch("subprocess.run", timeout)):
+      self.assertEqual(self.sweep_messages(), {})
+      self.assertEqual(charges, ["import", "gh"])
+      self.assertLessEqual(clock.return_value, 3)
+
+  def test_sweep_bounds_eligibility_and_open_entry_scan(self):
+    self.config(sweep=True)
+    cost = .032
+
+    class Slow(dict):
+      def get(self, key, default=None):
+        if key == "status":
+          clock.return_value += cost
+        return super().get(key, default)
+
+    for which in ("tasks", "entries"):
+      with self.subTest(which=which), patch("time.monotonic",
+                                             return_value=0.) as clock:
+        self.tasks = [Slow(self.task)] * 100 if which == "tasks" else []
+        self.records = [{"path": "example", "fields": Slow(self.fields)}] * 100
+        self.assertEqual(self.sweep_messages(), {})
+        self.assertLessEqual(clock.return_value, 3)
+        self.assertFalse(self.calls.exists())
+
+  def test_sweep_stops_blocking_setup_and_restores_alarm(self):
+    self.config(sweep=True)
+    before = signal.getsignal(signal.SIGALRM)
+
+    def slow_config(path):
+      time.sleep(4)
+      return {}
+
+    with patch.object(HOOK, "read_state", side_effect=slow_config):
+      start = time.monotonic()
+      self.assertEqual(self.sweep_messages(), {})
+      self.assertLess(time.monotonic() - start, 3)
+    self.assertIs(signal.getsignal(signal.SIGALRM), before)
+    self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+
+  def test_no_date_parsing_for_unrelated_rows(self):
+    self.config(sweep=True)
+    reads = []
+
+    class Entry(dict):
+      def get(self, key, default=None):
+        if key == "date":
+          reads.append(key)
+        return super().get(key, default)
+
+    unrelated = dict(self.records[0], fields=Entry(self.fields, branch="other"))
+    self.records.insert(0, unrelated)
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+    self.assertFalse(reads)
+
+  def test_no_attribution_after_skipped_group_pipeline_or_exit(self):
+    self.own()
+    for cmd in ("(false) && gh pr merge 42; true",
+                "cd . && (false) && gh pr merge 42; true",
+                "echo skip | false && gh pr merge 42; true",
+                "! cd . && gh pr merge 42; true", "exit 0; gh pr merge 42"):
+      with self.subTest(cmd=cmd):
+        self.assertEqual(self.invoke(cmd=cmd), "")
+        self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+
+  def test_unlinked_qualified_claim_does_not_hide_transferred_checkout(self):
+    fork = self.competing_repos()
+    self.task["repos"] = "new/demo"
+    self.task["links"] = "unrelated"
+    text = self.invoke(cmd="gh pr merge 42 -R new/demo", cwd=str(fork))
+    self.assertIn("Merged #42", text)
+    self.assertIn("left.txt", text)
+    self.assertNotIn("fork-only.txt", text)
+    self.assertEqual(len(self.pr_views()), 1)
+
+  def test_sweep_receipt_flush_shares_original_budget(self):
+    self.config(sweep=True)
+    with HOOK.MergeDelivery("session-start") as delivery:
+      with patch("time.monotonic", return_value=1.) as clock:
+        self.assertTrue(delivery.messages(
+          {"cwd": str(self.repo)}, "claude", SESSION,
+          local=(self.tasks, self.records)))
+        clock.return_value += 3
+        with patch.object(HOOK, "write_state") as write:
+          delivery.commit()
+          write.assert_not_called()
+
+  def test_explicit_pr_url_from_a_fork_uses_the_target_checkout(self):
+    fork = self.competing_repos()
+    cmd = "gh pr merge https://github.com/new/demo/pull/42"
+    text = self.invoke(cmd=cmd, cwd=str(fork))
+    self.assertIn("Merged #42", text)
+    self.assertIn("left.txt", text)
+    self.assertNotIn("fork-only.txt", text)
+    self.assertEqual(len(self.pr_views()), 1)
+
+  def test_exact_registered_origin_needs_no_alias_probe(self):
+    fork = self.competing_repos()
+    text = self.invoke(cmd="gh pr merge 42 -R org/demo", cwd=str(fork))
+    self.assertIn("left.txt", text)
+    self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+    self.assertEqual(len(self.pr_views()), 1)
