@@ -153,5 +153,52 @@ class RealTmuxTest(unittest.TestCase):
         tmux('kill-server')
 
 
+class ProviderAttention(unittest.TestCase):
+  def invoke(self, payload, *args, **env):
+    import io
+    import json
+    output = io.StringIO()
+    with (patch.dict(os.environ, dict(TMUX="socket", TMUX_PANE="%7", **env),
+                     clear=True),
+          patch("sys.argv", ["agent-attention", "hook", *args]),
+          patch("sys.stdin", io.StringIO(json.dumps(payload))),
+          patch("sys.stdout", output), patch.object(attention, "tmux") as cmd):
+      self.assertEqual(attention.main(), 0)
+    return output.getvalue(), [c.args[0] for c in cmd.call_args_list]
+
+  def test_legacy_attention(self):
+    for event in ("UserPromptSubmit", "SessionStart"):
+      payload = {"hook_event_name": event}
+      out, calls = self.invoke(payload)
+      self.assertEqual(out, "")
+      self.assertEqual(len(calls), 1)
+      self.assertEqual(calls[0].count("%7"), 3)
+      self.assertEqual(self.invoke(dict(payload, agent_id="child")), ("", []))
+    self.assertEqual(self.invoke(dict(payload, source="compact")), ("", []))
+    self.assertEqual(self.invoke({"hook_event_name": "Stop"}), ("", []))
+
+  def test_agy_attention(self):
+    session = '11111111-1111-4111-8111-111111111111'
+    payload = dict(conversationId=session, rootConversationId=session,
+                   hookEventName='PreInvocation', invocationNum=0)
+
+    def check(data, count=0, **env):
+      out, calls = self.invoke(data, '--provider', 'agy', **env)
+      self.assertEqual(out.strip(), '{}')
+      self.assertEqual(len(calls), count)
+
+    check(payload, 1)
+    check(dict(payload, hookEventName='SessionStart'), 1)
+    for value in (False, None, 1, '0'):
+      check(dict(payload, invocationNum=value))
+    for mode in ('off', 'records-only', 'unknown'):
+      check(payload, AGENT_KIT_HOOKS=mode)
+    check(payload, CODEX_THREAD_ID='parent')
+    check(payload, CLAUDE_CODE_SESSION_ID='parent')
+    check(payload, ANTIGRAVITY_CONVERSATION_ID='different')
+    check(dict(payload, rootConversationId=session.replace('1', '2')))
+    check(dict(payload, conversationId='invalid'))
+
+
 if __name__ == '__main__':
   unittest.main()

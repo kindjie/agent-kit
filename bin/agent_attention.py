@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 STATES = {'needs-you': ('YOU', 'Y'), 'blocked': ('BLOCKED', 'B'),
           'work': ('WORK', 'W'), 'check': ('CHECK', '?')}
@@ -114,6 +115,21 @@ def hook(payload):
     clear_attention()
 
 
+def agy_hook(payload):
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+  try:
+    from agent_records_core import agy_session, session_providers
+  finally:
+    sys.path.pop(0)
+  if not agy_session(payload, attention=True) or session_providers() - {'agy'}:
+    return
+  event = payload.get('hookEventName')
+  number = payload.get('invocationNum')
+  if event == 'SessionStart' or (event == 'PreInvocation' and
+      type(number) is int and number == 0):
+    clear_attention()
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   sub = parser.add_subparsers(dest='mode', required=True)
@@ -121,12 +137,18 @@ def main():
   setter.add_argument('state', choices=STATES)
   setter.add_argument('--bell', action='store_true')
   sub.add_parser('clear')
-  sub.add_parser('hook')
+  sub.add_parser('hook').add_argument('--provider', choices=['agy'])
   args = parser.parse_args()
   if args.mode == 'set':
     set_attention(args.state, args.bell)
   elif args.mode == 'clear':
     clear_attention()
+  elif args.provider == 'agy':
+    try:
+      agy_hook(json.load(sys.stdin))
+    except Exception:
+      pass
+    print('{}', flush=True)
   else:
     try:
       hook(json.load(sys.stdin))

@@ -588,3 +588,30 @@ class SetupTest(RecordsFixture):
     self.assertEqual(registry["keys"]["main-checkout"], str(main.resolve()))
     self.run_cmd("agent-id", "--agent", "agent-a", "repo-rebind",
                  "main-checkout", linked, code=2)
+
+
+class SessionMatrix(RecordsFixture):
+  def matrix(self, provider, key):
+    if not self.tasks.exists():
+      self.init()
+    ident = provider + "-9f86d081884c7d65"
+    env = dict(self.env, **{key: "test"})
+    self.assertEqual(self.run_cmd("agent-id", "show", env=env).strip(), ident)
+    agent = self.run_cmd("agent-id", "new", "worker", env=env).strip()
+    env["AGENT_ID"] = agent
+    self.assertEqual(self.run_cmd("agent-id", "show", env=env).strip(), agent)
+    other = "CODEX_THREAD_ID" if provider == "claude" else "CLAUDE_CODE_SESSION_ID"
+    env[other] = "different"
+    self.run_cmd("agent-id", "show", env=env, code=1)
+    self.run_cmd("agent-task", "--agent", agent, "new", "--title", "Test",
+                 "--no-changes", env=env)
+
+  def test_legacy_session_matrix(self):
+    self.matrix("codex", "CODEX_THREAD_ID")
+    self.matrix("claude", "CLAUDE_CODE_SESSION_ID")
+    env = dict(self.env, CODEX_THREAD_ID="test", CODEX_SESSION_ID="other")
+    self.assertEqual(self.run_cmd("agent-id", "show", env=env).strip(),
+                     "codex-9f86d081884c7d65")
+
+  def test_agy_session_matrix(self):
+    self.matrix("agy", "ANTIGRAVITY_CONVERSATION_ID")

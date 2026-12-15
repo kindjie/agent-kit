@@ -253,7 +253,8 @@ def run(argv, env, fds, deadline, *, limit=131072, probe=False,
   with subprocess.Popen(
       argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
       stderr=subprocess.STDOUT if probe else subprocess.DEVNULL,
-      cwd=tempfile.gettempdir(), env=env, pass_fds=fds,
+      cwd=tempfile.gettempdir(), pass_fds=fds,
+      env=dict(env, AGENT_KIT_HOOKS="off"),
       start_new_session=True) as child:
     try:
       with selectors.DefaultSelector() as selector:

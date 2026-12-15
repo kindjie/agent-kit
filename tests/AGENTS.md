@@ -369,7 +369,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_registered_agy_quota
 ```
 
 Run with the other registered home, quota, status and privacy suites.
-A synthetic CLI checks the real-home environment, qualified executable,
+Synthetic CLIs check hook suppression on registered and standalone probes.
+They check the real-home environment, qualified executable,
 lock inheritance, source selection, cooldowns, identity, last-known and
 duplicate readings, hook filtering, companion and width limits. Include
 multi-lane reads, symlinked default transcripts, helper cleanup after
@@ -613,6 +614,12 @@ update, and ignore marker examples in fenced or inline code. Doctors are
 stubbed scripts; nothing touches real instruction files.
 
 ## Records Hook
+
+For agy adapters run the records discovery suite and
+`python3 -m unittest tests.test_agent_attention tests.test_agent_records_privacy`.
+The four provider test classes exercise old hooks, mixed session identity,
+strict JSON events, pending reminders, inbox timing and pane suppression
+using synthetic sessions. No CLI account or model is required.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_agent_records_hook
