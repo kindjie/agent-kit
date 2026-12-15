@@ -1,21 +1,22 @@
-"""Publish independent writes after commit and linked records under lock."""
+"""Reconcile and publish records, releasing locks for independent writes."""
 
 from __future__ import annotations
 
 import fcntl
 import re
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from agent_records_core import (
-  GIT_TIMEOUT, LOG_LINE_RE, PUSH_TIMEOUT, LockDeadline, LockTimeout,
-  RecordsError, active_hook, allowed_path, check_index_lock,
-  copy_signing_config, git, git_path,
-  journal_path, locks, log_line_time, operation_state, parse_document,
-  push_enabled, read_marker, release_for_publication, status,
+  GIT_TIMEOUT, HELD_LOCKS, LOCAL_PHASE, LOG_LINE_RE, PUSH_TIMEOUT,
+  LockTimeout, RecordsError, active_hook, locks,
+  allowed_path, check_index_lock, copy_signing_config, git, git_path,
+  journal_path, log_line_time, operation_state, push_enabled, read_marker,
+  status,
 )
 
 
@@ -101,89 +102,18 @@ def journals(root, commits):
              "valueonly)", commits)[1].split()
 
 
-@contextmanager
-def announce(root, ident):
-  """Advertise a live attempt, never infer liveness from a leftover file."""
-  path = git_path(root, "records-publishing-" + ident)
-  with path.open("xb") as stream:
-    try:
-      fcntl.flock(stream, fcntl.LOCK_EX)
-      yield
-    finally:
-      try:
-        path.unlink(missing_ok=True)
-      except OSError as exc:
-        raise RecordsError("cannot remove publisher notice: " + str(exc), 5)
-
-
-def publishing(path):
-  try:
-    with path.open("rb") as stream:
-      try:
-        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-      except BlockingIOError:
-        return True
-  except FileNotFoundError:
-    pass
-  return False
-
-
-def live_writer(root, ident):
-  # Trailer text can come from a peer. Only probe generated journal names.
-  if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ident):
-    return publishing(git_path(root, "records-publishing-" + ident))
-  return False
-
-
-def queued_ahead(root, tip, count):
-  """Every ahead commit must have its own live publisher."""
-  rows = git(root, "log", "--format=%H %(trailers:key=Records-Journal,"
-             "valueonly,separator=%x2C)", tip + "..HEAD")[1].splitlines()
-  ids = {line.partition(" ")[2] for line in rows}
-  return len(ids) == count and all(live_writer(root, key) for key in ids)
-
-
-def pending_dependency(root, other, base=None, head="HEAD"):
-  """Inspect the entire outgoing range, including earlier failed commands."""
-  if not base:
-    code, refs, _ = git(root, "rev-parse", "HEAD", "@{upstream}", check=False)
-    if code:
-      return False  # sync will diagnose the missing upstream
-    head, base = refs.split()
-    if head == base:
-      return False
-  commits = base + ".." + head
-  # Some transfers only append a task log. A shared journal still couples
-  # that log to the unpublished changelog edit.
-  if other:
-    code, tip, _ = git(other, "rev-parse", "--verify", "@{upstream}",
-                       check=False)
-    pending = journals(other, "HEAD" if code else tip.strip() + "..HEAD")
-    if pending and set(pending).intersection(journals(root, commits)):
-      return True
-  # An archive needs proof that no open changelog entry still names it.
-  if read_marker(root)["kind"] == "tasks":
-    return bool(git(root, "log", "-1", "--format=%H", "--no-renames",
-                    "--diff-filter=A", commits, "--", "archive/")[1])
-  # Only the header creates links. Notes may contain arbitrary examples
-  # of the same fields. A reopened mistake needs a live task again.
-  for name in changed(root, commits):
-    if not name.startswith(("entries/", "mistakes/")):
-      continue
-    path = root / name
-    if not path.exists():
-      continue
-    fields = parse_document(path.read_bytes())[0]
-    if not fields.get("tasks"):
-      continue
-    code, data, _ = git(root, "show", base + ":" + name, check=False)
-    if code:
-      return True
-    before = parse_document(data.encode())[0]
-    if (before.get("tasks") != fields["tasks"] or
-        (fields.get("status") == "open" and before.get("status") != "open")):
-      return True
-  return False
+def check_changelog_first(side, changes):
+  """A failed transfer can leave both commits pending across invocations."""
+  code, tip, _ = git(changes, "rev-parse", "--verify", "@{upstream}",
+                     check=False)
+  pending = journals(changes, "HEAD" if code else tip.strip() + "..HEAD")
+  if pending:
+    local = (side.tip or side.target.tracking) + ".." + side.head
+    shared = set(pending).intersection(journals(side.root, local))
+    if shared:
+      raise RecordsError("pending changelog for journal " +
+                         ", ".join(sorted(shared)) + ". Run "
+                         "agent-changelog --agent ID sync first.", 3)
 
 
 def overlap(root, kind, base, head, tip):
@@ -272,14 +202,6 @@ def candidate(stack, root, kind, head, tip, timeout):
   base = output.strip()
   if base == tip:
     return root
-  work = checkout(stack, root, tip)
-  if base != head:
-    replay(root, work, kind, base, head, tip, timeout)
-  return work
-
-
-def checkout(stack, root, tip):
-  """Read a pinned Git revision without changing the live checkout."""
   work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
   # Only immutable Git objects are shared. Refs, index, checkout and
   # configuration live in the private temporary repository.
@@ -290,10 +212,12 @@ def checkout(stack, root, tip):
   git(work, "init", "--template=", "--object-format=" + fmt, "-q")
   git(work, "config", "core.hooksPath", str(work / ".git/hooks"))
   git(work, "checkout", "-q", "--detach", tip)
+  if base != head:
+    replay(root, work, kind, base, head, tip, timeout)
   return work
 
 
-def validate(views, only=None, disabled=None):
+def validate(views, only=None):
   from agent_records_changelog import lint_records
   from agent_records_tasks import lint_tasks
 
@@ -308,17 +232,8 @@ def validate(views, only=None, disabled=None):
   if errors:
     if any("open record names archived task" in msg or
            ": missing task " in msg for msg in errors):
-      if disabled:
-        errors.append(disabled + " push is disabled. Publish the required "
-                      "changes there before syncing this store.")
-      else:
-        errors.append("For linked changes, run agent-changelog "
-                      "--agent ID sync --both.")
+      errors.append("For linked changes, run sync --both.")
     raise RecordsError("records lint failed: " + "; ".join(errors), 5)
-
-
-class InstallError(RecordsError):
-  """A local ref or checkout may have changed before failure."""
 
 
 @dataclass
@@ -327,59 +242,18 @@ class Publication:
   root: Path
   enabled: bool
   target: Upstream | None = None
-  committed: str = ""
   head: str = ""
   proposed: str = ""
   tip: str = ""
   delivery: str = "not delivered"
 
-  def delivered(self, ident):
-    """A publisher ahead of us may have sent or replayed our commit."""
-    ref = self.target.tracking
-    code, tip, _ = git(self.root, "rev-parse", "--verify", ref, check=False)
-    if code:
-      return False
-    tip = tip.strip()
-    if git(self.root, "merge-base", "--is-ancestor", self.committed, tip,
-           check=False)[0]:
-      if ident not in journals(self.root, self.committed + ".." + tip):
-        return False
-    if upstream(self.root) != self.target:
-      return False
-    self.delivery = "delivered"
-    return True
-
-  def guard(self, *, refresh=False, ident=None):
+  def guard(self):
     clean(self.root)
-    if upstream(self.root) != self.target:
+    if oid(self.root) != self.head or upstream(self.root) != self.target:
       raise RecordsError("records HEAD or upstream changed", 5)
-    current = oid(self.root)
-    if current == self.head:
-      return
-    advanced = not git(self.root, "merge-base", "--is-ancestor",
-                       self.head, current, check=False)[0]
-    # A previous publisher can have replayed our commit while we waited.
-    # In that case its object ID changes but its journal ID must survive.
-    if not refresh or (ident and not advanced and
-                       ident not in journals(self.root, current)):
-      raise RecordsError("records HEAD changed during publication", 5)
-    self.head = self.proposed = current
-
-  def fetch(self, timeout, optimistic=False):
-    if upstream(self.root) != self.target:
-      raise RecordsError("records upstream changed", 5)
-    # A normal write can push immediately when its known upstream is
-    # already in local history. A stale rejection forces a fresh fetch.
-    if optimistic:
-      code, tip, _ = git(self.root, "rev-parse", "--verify",
-                         self.target.tracking, check=False)
-      if not code and not git(self.root, "merge-base", "--is-ancestor",
-                              tip.strip(), self.head, check=False)[0]:
-        self.tip = tip.strip()
-        return
-    self.tip = fetch_tip(self.root, self.target, timeout)
 
   def prepare(self, stack, views, timeout):
+    self.tip = fetch_tip(self.root, self.target, timeout)
     work = candidate(stack, self.root, self.kind, self.head, self.tip, timeout)
     views[self.kind] = work
     self.proposed = oid(work)
@@ -410,12 +284,6 @@ class Publication:
     raise RecordsError("git push failed: " + err.strip(), 3)
 
   def install(self):
-    try:
-      self.install_revision()
-    except RecordsError as exc:
-      raise InstallError(str(exc), 5) from exc
-
-  def install_revision(self):
     if self.head == self.proposed:
       return
     # Update only the branch we inspected, conditional on its exact old tip.
@@ -437,213 +305,169 @@ class Publication:
     return text
 
 
-def check_journals(roots):
-  if any(journal_path(r).exists() for r in roots):
-    raise RecordsError("pending journal needs recovery", 5)
+def notices(roots):
+  """Snapshot earlier live writers under the ordered records locks."""
+  result = []
+  for root in roots:
+    directory = root / ".git"
+    if not directory.is_dir():
+      directory = git_path(root, "records-publishing").parent
+    result.extend(path for path in directory.glob("records-publishing-*")
+                  if path.is_file() and publishing(path))
+  return result
 
 
-def check_companion(stack, views, side, push):
-  """Check the real published companion when it differs from the local view."""
-  if side.tip == oid(views[side.kind]) and not status(views[side.kind]):
-    return
-  published = checkout(stack, side.root, side.tip)
-  disabled = None if push_enabled(push, side.root) else side.kind
-  try:
-    validate({**views, side.kind: published}, "changelog", disabled)
-  except RecordsError as exc:
-    raise RecordsError(str(exc), 3)
-
-
-def verify_delivery(sent, companion, timeout):
-  """A peer may have moved the first ref while the second was being sent."""
-  expected = companion.proposed if companion.enabled else companion.tip
-  latest = fetch_tip(companion.root, companion.target, timeout)
-  if latest != expected:
-    with ExitStack() as stack:
-      validate({sent.kind: checkout(stack, sent.root, sent.proposed),
-                companion.kind: checkout(stack, companion.root, latest)})
-
-
-def check_pending_transfer(side, companion):
-  pending = journals(companion.root, companion.tip + "..HEAD")
-  if pending and set(pending).intersection(
-      journals(side.root, side.tip + ".." + side.head)):
-    raise RecordsError("pending transfer requires agent-changelog "
-                       "--agent ID sync --both", 3)
-
-
-def delivery_order(active):
-  """Publish a newly allocated task before its link, an archive after."""
-  sending = [s for s in active if s.enabled]
-  if len(sending) == 2:
-    tasks = sending[1]
-    added = git(tasks.root, "diff", "--no-renames", "--diff-filter=A",
-                "--name-only", tasks.tip, tasks.proposed)[1].splitlines()
-    if any(task_id(p) for p in added) and not any(
-        p.startswith("archive/") for p in added):
-      sending.reverse()
-  return sending
-
-
-@dataclass
-class Publisher:
-  """One command's ordered stores, shared lock deadline and Git timeouts."""
-  views: dict
-  roots: list
-  wait: LockDeadline
-  agent: str
-  git_timeout: float
-  push_timeout: float
-
-  def independent(self, side, ident, reconcile):
-    """Prepare under shared locks and push outside the records locks."""
-    root = side.root
-    other = next((r for r in self.roots if r != root), None)
-    for attempt in range(2):
-      if ident and side.delivered(ident):
-        return
-      if reconcile and (attempt or not side.tip):
-        side.fetch(self.git_timeout)
-      while True:
-        with locks(self.roots, wait=self.wait), ExitStack() as stack:
-          check_journals(self.roots)
-          side.guard(refresh=True, ident=ident)
-          base = side.tip or side.target.tracking
-          if side.enabled and pending_dependency(root, other, base, side.head):
-            raise RecordsError("pending linked changes require "
-                               "agent-changelog --agent ID sync --both", 3)
-          proposed = self.views.copy()
-          if reconcile:
-            side.prepare(stack, proposed, self.git_timeout)
-          else:
-            linear(root, base + ".." + side.head)
-          validate(proposed, None if reconcile else side.kind)
-          side.guard()
-          if side.head == side.proposed:
-            break
-          companion = oid(other) if other else None
-        with locks(self.roots, [root], self.wait, self.agent, "install"):
-          check_journals(self.roots)
-          if oid(root) != side.head or (other and oid(other) != companion):
-            # A writer queued behind shared validation won the lock. Reuse
-            # the fetched tip but rebuild against both current checkouts.
-            if self.wait.remaining():
-              continue
-            raise LockTimeout("records changed before installation", 3)
-          side.guard()
-          side.install()
-          break
-      if not side.enabled or side.send(self.push_timeout, retry=not attempt):
-        return
-      reconcile = True
-
-  def drain_queued(self, side, linked):
-    """Deliver queued writes and prerequisites of a new linked operation."""
-    with locks(self.roots, wait=self.wait):
-      check_journals(self.roots)
-      side.head = side.proposed = oid(side.root)
-      if side.head == side.tip:
-        return
-      count = int(git(side.root, "rev-list", "--count",
-                      side.tip + ".." + side.head)[1])
-      if not count:
-        return
-      if not queued_ahead(side.root, side.tip, count):
-        if not linked:
-          return
-        # Only carry an older, unqueued edit when this operation needs it.
-        # For instance, publish a task before an entry that names it.
-        with ExitStack() as stack:
-          try:
-            check_companion(stack, self.views, side, True)
-          except RecordsError:
-            pass
-          else:
-            return
+@contextmanager
+def publication_turn(root, ident, local, wait):
+  """Register in commit order. A crashed writer leaves no live lock."""
+  earlier = notices([root])
+  path = git_path(root, "records-publishing-" + ident)
+  with path.open("xb") as stream:
+    fcntl.flock(stream, fcntl.LOCK_EX)
     try:
-      self.independent(side, None, True)
-    except InstallError:
-      raise
-    except RecordsError:
-      # The queued writer still owns its result. If its work cannot be
-      # sent, check our actual dependency against the published tip.
-      side.tip = fetch_tip(side.root, side.target, self.git_timeout)
-    else:
-      side.tip = side.proposed
+      local.close()
+      # Keep the notice live in mutating Git children even on parent death.
+      token = HELD_LOCKS.set(HELD_LOCKS.get() + (stream.fileno(),))
+      try:
+        wait_for_turn(earlier, wait)
+        yield earlier
+      finally:
+        HELD_LOCKS.reset(token)
+    finally:
+      path.unlink(missing_ok=True)
 
-  def paired(self, active, push, ident, linked):
-    """Both publisher locks span fetch, paired sends and verification."""
-    sending = [s for s in active if s.enabled]
-    companion = None
-    if len(sending) == 1 and len(self.views) == 2:
-      other = "tasks" if sending[0].kind == "changelog" else "changelog"
-      if len(active) == 2:
-        companion = next(s for s in active if not s.enabled)
-      elif git(self.views[other], "remote")[1]:
-        companion = Publication(other, self.views[other], False)
-        companion.target = upstream(companion.root)
-    for attempt in range(2):
-      for side in active:
-        side.fetch(self.git_timeout, optimistic=(
-          not attempt and ident is not None and len(active) == 1))
-      if companion and companion not in active:
-        companion.fetch(self.git_timeout)
-        if push_enabled(push, companion.root):
-          queued = Publication(companion.kind, companion.root, True,
-                               companion.target, tip=companion.tip)
-          self.drain_queued(queued, linked)
-          companion.tip = queued.tip
 
-      # A stale rejection invalidates the pair. Refresh both upstreams
-      # before retrying, including a changelog that already landed.
-      sent = self.send_pair(active, companion, push, ident, retry=not attempt)
-      if sent is None:
-        continue
-      if len(sent) == 2:
-        verify_delivery(sent[1], sent[0], self.git_timeout)
-      elif companion:
-        verify_delivery(sent[0], companion, self.git_timeout)
+def wait_for_turn(earlier, deadline):
+  for path in earlier:
+    while publishing(path):
+      if not deadline.remaining():
+        raise LockTimeout("lock held by earlier records writer; retry", 1)
+      time.sleep(min(0.05, deadline.remaining()))
+
+
+def publishing(path):
+  try:
+    with path.open("rb") as stream:
+      try:
+        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+      except BlockingIOError:
+        return True
+  except FileNotFoundError:
+    pass
+  return False
+
+
+def queued_ahead(root, tip, count):
+  """Every ahead commit must have its own live publisher."""
+  rows = git(root, "log", "--format=%H %(trailers:key=Records-Journal,"
+             "valueonly,separator=%x2C)", tip + "..HEAD")[1].splitlines()
+  ids = {line.partition(" ")[2] for line in rows}
+  # Compare trailer text to live filenames without using it as a path.
+  live = {p.name.removeprefix("records-publishing-") for p in notices([root])}
+  return len(ids) == count and ids <= live
+
+
+def independent_history(root):
+  """Keep unknown work (including failed paired writes) on the locked path."""
+  code, refs, _ = git(root, "rev-parse", "HEAD", "@{upstream}", check=False)
+  if code:
+    return False
+  head, tip = refs.split()
+  if head == tip:
+    return True
+  count = int(git(root, "rev-list", "--count", tip + ".." + head)[1])
+  return not count or queued_ahead(root, tip, count)
+
+
+def delivered(side, commit, ident):
+  """A preceding writer can deliver the commit or a replay of its journal."""
+  root = side.root
+  code, tip, _ = git(root, "rev-parse", "--verify", side.target.tracking,
+                     check=False)
+  if code or upstream(root) != side.target:
+    return False
+  tip = tip.strip()
+  if not git(root, "merge-base", "--is-ancestor", commit, tip, check=False)[0]:
+    return True
+  return ident in journals(root, commit + ".." + tip)
+
+
+class InstallError(RecordsError):
+  """A local ref or checkout may have changed before failure."""
+
+
+def prepare_independent(side, views, commit, ident, git_timeout, agent, wait):
+  """Validate a stable view. Only a replay needs an exclusive install."""
+  root = side.root
+  roots = [views[k] for k in ("tasks", "changelog") if k in views]
+  while True:
+    with locks(roots, wait=wait), ExitStack() as stack:
+      if any(journal_path(r).exists() for r in roots):
+        raise RecordsError("pending journal needs recovery", 5)
+      side.head = side.proposed = oid(root)
+      if (side.head != commit and git(root, "merge-base", "--is-ancestor",
+                                      commit, side.head, check=False)[0] and
+          ident not in journals(root, side.head)):
+        raise RecordsError("records HEAD changed during publication", 5)
+      side.guard()
+      proposed = views.copy()
+      if side.tip:
+        work = candidate(stack, root, side.kind, side.head, side.tip,
+                         git_timeout)
+        proposed[side.kind] = work
+        side.proposed = oid(work)
+      else:
+        linear(root, side.target.tracking + ".." + side.head)
+      validate(proposed, None if side.tip else side.kind)
+      side.guard()
+      if side.head == side.proposed:
+        return
+      heads = [oid(r) for r in roots]
+    with locks(roots, [root], wait, agent, "install"):
+      if any(journal_path(r).exists() for r in roots):
+        raise RecordsError("pending journal needs recovery", 5)
+      if heads != [oid(r) for r in roots]:
+        if wait.remaining():
+          continue
+        raise LockTimeout("records changed before installation", 3)
+      side.guard()
+      try:
+        side.install()
+      except RecordsError as exc:
+        raise InstallError(str(exc), 5) from exc
       return
 
-  def send_pair(self, active, companion, push, ident, retry):
-    writers = [side.root for side in active]
-    while True:
-      with locks(self.roots, wait=self.wait), ExitStack() as stack:
-        check_journals(self.roots)
-        heads = {r: oid(r) for r in self.roots}
-        proposed = self.views.copy()
-        for side in active:
-          side.guard(refresh=True, ident=ident)
-          side.prepare(stack, proposed, self.git_timeout)
-        sending = delivery_order(active)
-        validate(proposed)
-        if companion:
-          if companion not in active and push_enabled(push, companion.root):
-            check_pending_transfer(sending[0], companion)
-          check_companion(stack, proposed, companion, push)
-      with locks(self.roots, writers, self.wait, self.agent, "install"):
-        check_journals(self.roots)
-        if any(oid(r) != heads[r] for r in self.roots):
-          if self.wait.remaining():
-            continue
-          raise LockTimeout("records changed before installation", 3)
-        for side in active:
-          side.guard()
-        for side in active:
-          side.install()
-        for side in sending:
-          side.guard()
-          if not side.send(self.push_timeout, retry=retry):
-            return None
-        return sending
+
+def publish_independent(side, views, ident, git_timeout, push_timeout, phase):
+  """Only independent mutations enter here. All syncs use locked publish."""
+  local, wait, agent = phase
+  root = side.root
+  commit = side.head
+  side.target = upstream(root)
+  try:
+    with publication_turn(root, ident, local, wait) as earlier:
+      if earlier and delivered(side, commit, ident):
+        return
+      for attempt in range(2):
+        if attempt:
+          if upstream(root) != side.target:
+            raise RecordsError("records upstream changed", 5)
+          side.tip = fetch_tip(root, side.target, git_timeout)
+        prepare_independent(side, views, commit, ident, git_timeout, agent, wait)
+        if side.send(push_timeout, retry=not attempt):
+          return
+  except LockTimeout:
+    if delivered(side, commit, ident):
+      return
+    side.delivery = "delivery unknown"
+    raise
 
 
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
             push_timeout=PUSH_TIMEOUT, cross=False):
-  """Hold records locks for local changes and paired sends."""
+  """Sync or publish once, reconciling at most one stale push per side."""
   syncing = operation is None
   sides = []
-  notices = ExitStack()
   code = None if syncing else 3
   try:
     kind = read_marker(root)["kind"]
@@ -655,36 +479,48 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     if cross:
       sides.sort(key=lambda side: side.kind != "changelog")
     active = [side for side in sides if side.enabled or syncing]
-    for side in sides:
-      side.committed = side.head = side.proposed = oid(side.root)
-    for side in active:
-      if syncing or cross:
-        clean(side.root)
-      side.target = upstream(side.root)
-      if ident:
-        notices.enter_context(announce(side.root, ident))
-    wait, agent, mode = release_for_publication()
-    roots = [views[k] for k in ("tasks", "changelog") if k in views]
-    publisher = Publisher(views, roots, wait, agent, git_timeout, push_timeout)
-    if mode != "independent":
-      publisher.paired(active, push, ident, linked=mode == "linked")
-      return
-    if cross:
-      raise RecordsError("paired publication requires both publisher locks", 5)
-    side, = active
-    try:
-      with locks([root], [root], wait, agent, "publish", publication=True):
-        publisher.independent(side, ident, syncing)
-    except LockTimeout:
-      if ident and side.delivered(ident):
-        return
-      side.delivery = "delivery unknown"
-      raise
+    with ExitStack() as stack:
+      for side in sides:
+        side.head = side.proposed = oid(side.root)
+      if ident and not cross and (phase := LOCAL_PHASE.get()):
+        return publish_independent(sides[0], views, ident, git_timeout,
+                                   push_timeout, phase)
+      for side in active:
+        if syncing or cross:
+          clean(side.root)
+        side.target = upstream(side.root)
+        if syncing or cross:
+          side.prepare(stack, views, git_timeout)
+        else:
+          linear(side.root, side.target.tracking + ".." + side.head)
+      if (not cross and kind == "tasks" and sides[0].enabled and other and
+          push_enabled(push, other)):
+        check_changelog_first(sides[0], other)
+      validate(views, None if syncing or cross else kind)
+      # A cross-directory operation must be ready on both sides before
+      # publishing either. There is no atomic push across repositories.
+      for side in active:
+        side.guard()
+      for index, side in enumerate(active):
+        if index:
+          side.guard()
+        for attempt in range(2):
+          # Install before sending. If delivery times out after acceptance,
+          # the next sync sees the same commit instead of replaying it.
+          code = 5
+          side.install()
+          if not side.enabled:
+            break
+          code = 3
+          if side.send(push_timeout, retry=not attempt):
+            break
+          side.guard()
+          side.prepare(stack, views, git_timeout)
+          validate(views)
+          side.guard()
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.
-    if any(s.delivery != "not delivered" for s in sides):
-      code = 3
     if isinstance(exc, InstallError):
       code = 5
     if code is None:
@@ -701,5 +537,3 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
                 "Do not repeat the mutation.")
     raise RecordsError(f"{description}: {exc}\n{details}\n{guidance}",
                        code) from exc
-  finally:
-    notices.close()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 from agent_records_core import (
-  push_policy,
+  push_enabled, push_policy,
   EXIT_TEXT, FORCE_TEXT, PENDING_WAIT, RecordsError, config, directory,
   doctor, init_repo,
   refuse_pinned_init,
@@ -21,7 +21,7 @@ from agent_records_core import (
 from agent_records_cli import Parser, parse
 from agent_records_changelog import (
   lint_records, lint_warnings, list_records, migrate, new_entry, show_record,
-  update_record,
+  read_record, record_path, update_record,
   watch_record,
 )
 
@@ -286,12 +286,19 @@ def main():
     writes.append(tasks)
   if args.command == "recover" and tasks:
     writes.append(tasks)
-  paired = not read and (naming_task or (
-    args.command == "mistake" and args.mistake_command == "update" and
-    getattr(args, "status", None) == "open"))
+
+  def unlinked():
+    # Inspect existing associations only after acquiring both records locks.
+    if getattr(args, "entry", None):
+      fields, _, _ = read_record(record_path(root, args.entry))
+      return not fields.get("tasks")
+    return True
+
+  independent = (not naming_task and args.command in ("new", "update", "mistake")
+                 and push_enabled(push_policy(cfg, tasks, root), root))
   with record_locks(tasks, root, writes, args.wait, agent,
                     args.command, args.unlocked,
-                    paired=paired,
+                    independent=unlinked if independent else False,
                     auto_recover=args.command != "recover") as authoritative:
     if args.command == "new":
       new_entry(root, tasks, args, agent, push_policy(cfg, tasks, root))

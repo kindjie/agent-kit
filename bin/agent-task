@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 from agent_records_cli import Parser, parse
 from agent_records_core import (
-  push_policy,
+  push_enabled, push_policy,
   EXIT_TEXT, FORCE_TEXT, PENDING_WAIT, RecordsError, config, directory,
   doctor, init_repo,
   refuse_pinned_init,
@@ -479,9 +479,13 @@ def main():
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
   inbox = pending = None
+  independent = args.command in (
+    "log", "claim", "estimate", "release", "handoff", "helper", "status",
+    "set", "check", "uncheck")
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
-                    paired=args.command == "close",
+                    independent=independent and push_enabled(
+                      push_policy(cfg, root, changes), root),
                     auto_recover=args.command != "recover") as authoritative:
     if not read and getattr(args, "task", None):
       # Unread messages for the writer, read before its own entry lands.
