@@ -369,7 +369,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_registered_agy_quota
 ```
 
 Run with the other registered home, quota, status and privacy suites.
-A synthetic CLI checks the real-home environment, qualified executable,
+Synthetic CLIs check hook suppression on registered and standalone probes.
+They check the real-home environment, qualified executable,
 lock inheritance, source selection, cooldowns, identity, last-known and
 duplicate readings, hook filtering, companion and width limits. Include
 multi-lane reads, symlinked default transcripts, helper cleanup after

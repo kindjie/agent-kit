@@ -314,6 +314,7 @@ class AntigravityQuotaTests(unittest.TestCase):
       self.assertEqual(AGENT_QUOTA.agy_run(sys.executable, ["-c", script], 5), "ok")
     self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
     self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+    self.assertEqual(run.call_args.kwargs["env"]["AGENT_KIT_HOOKS"], "off")
     self.assertEqual(run.call_args.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"],
                      "true")
 

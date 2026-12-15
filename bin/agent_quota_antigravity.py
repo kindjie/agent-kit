@@ -62,7 +62,8 @@ def agy_run(executable: str, arguments: list[str], timeout: int) -> str:
   with subprocess.Popen(
     argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL, cwd=tempfile.gettempdir(),
-    env=dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true"),
+    env=dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true",
+             AGENT_KIT_HOOKS="off"),
   ) as process:
     try:
       with selectors.DefaultSelector() as selector:

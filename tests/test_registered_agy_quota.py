@@ -22,6 +22,7 @@ from pathlib import Path
 
 root = Path(os.environ["FIXTURE"])
 assert Path.home() == root
+assert os.environ["AGENT_KIT_HOOKS"] == "off"
 assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
 args = sys.argv[1:]
 lane = args[0].startswith("--gemini_dir=")
