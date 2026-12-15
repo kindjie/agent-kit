@@ -138,6 +138,11 @@ def target(command, cwd, payload, provider):
   if not re.fullmatch(r"[ \t]*gh[ \t]+pr[ \t]+merge[ \t]+"
                       r"""[\w./:@%+'",= \t-]+""", lines[-1]):
     return None
+  # zsh can expand a leading '=' before gh runs. Mask quoted spans before
+  # shlex removes the distinction. The allowlist above excludes escapes.
+  plain = re.sub(r"""(?:'[^']*'|"[^"]*")""", "_", lines[-1])
+  if re.search(r"[ \t]=", plain):
+    return None
   try:
     request = parse_args(shlex.split(lines[-1])[3:])
   except ValueError:

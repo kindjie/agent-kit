@@ -212,6 +212,26 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.pulls(self.pull)
     self.assertIn("#42", self.invoke("codex", "gh pr merge 42"))
 
+  def test_codex_zsh_equals_expansion_leaves_sweep_available(self):
+    self.own("codex")
+    self.config(sweep=True)
+    error = "zsh:1: missing_example_binary not found"
+    for args in ("42 --subject =missing_example_binary",
+                 "--body\t=missing_example_binary 42",
+                 "=missing_example_binary",
+                 "42 --subject 'a b' -F =missing_example_binary"):
+      with self.subTest(args=args):
+        text = self.invoke("codex", "gh pr merge " + args, tool_response=error)
+        self.assertEqual(text, "")
+    self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+    self.assertIn("Merged #42", self.invoke("codex", mode="session-start"))
+
+  def test_quoted_equals_and_attached_flag_values_are_literal(self):
+    self.own("codex")
+    cmd = "gh pr merge 42 --repo=org/demo --subject '=ok' --body \"a = b\""
+    self.assertIn("Merged #42", self.invoke("codex", cmd))
+
   def test_agy_queues_distinct_merges_until_pre_invocation(self):
     self.own("agy")
     self.assertEqual(self.invoke("agy"), "")
