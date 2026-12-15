@@ -562,9 +562,11 @@ The optional `records.json` section has these public defaults.
   no merge receipt, so the sweep can still report linked open entries.
 - Lookups use authenticated `gh`. The hook starts at the event's `cwd`,
   accounts for Codex `tool_input.workdir` or agy `Cwd`, then applies the
-  optional `cd`. The default repository comes from the checkout's
-  github.com `origin`. For `-R owner/repo`, `--repo owner/repo` or an
-  explicit PR URL, the hook prefers an exact origin or records keyed by
+  optional `cd`. For a bare number or branch, `gh pr view` resolves the
+  repository there using the same `GH_REPO`, `gh repo set-default` and
+  remote selection as `gh pr merge`. If resolution fails, the hook leaves
+  delivery to the optional sweep. For the returned PR URL or an explicit
+  `-R`, `--repo` or PR URL, it prefers an exact origin or records keyed by
   the full `owner/repo`. A same-name fork alone cannot establish a match.
   With competing origins the hook can use `gh repo view` to distinguish
   a transferred repository from a fork. It makes at most one PR state

@@ -165,7 +165,7 @@ def run(cwd, deadline, *args, timeout=2.5):
 
 
 def repository(cwd, deadline):
-  """Pin lookups to this checkout. Never pass a URL from a record to gh."""
+  """Identify the checkout's origin for record matching and sweeps."""
   if not shutil.which("gh"):
     return None
   remote = run(cwd, deadline, "git", "remote", "get-url", "origin").strip()
@@ -174,19 +174,18 @@ def repository(cwd, deadline):
   return match[1].lower() if match else None
 
 
-def checkout(cwd, requested, deadline, *, url_selector=False):
+def checkout(cwd, requested, deadline, *, from_url=False):
   """Return an exact checkout or a qualified key and possible redirects.
 
   A same-name origin is only a candidate until confirmed by GitHub.
   """
   repo = repository(cwd, deadline)
-  if not requested or repo == requested:
+  if repo == requested:
     return cwd, repo, {}
   name = requested.split("/")[1]
   candidates = {}
-  # A canonical URL can change both owner and name. The origin-pinned
-  # response must still confirm the explicit URL before we can deliver.
-  if repo and (url_selector or repo.endswith("/" + name)):
+  # A PR URL can reflect a change of both owner and repository name.
+  if repo and (from_url or repo.endswith("/" + name)):
     candidates[repo] = cwd
   keys = read_registry(state_path("repo-keys.json"))["keys"]
   for key, path in keys.items():
@@ -223,7 +222,7 @@ def redirect_candidate(candidates, requested, deadline, *, pending_view=True):
 
 
 def canonical_repo(pr):
-  """Take the canonical repository from gh's origin-pinned response."""
+  """Take the canonical repository from gh's PR URL."""
   if not isinstance(pr, dict) or type(pr.get("number")) is not int:
     return None
   url = PULL_URL.fullmatch(str(pr.get("url")))
@@ -234,7 +233,9 @@ def canonical_repo(pr):
 
 def lookup(cwd, deadline, repo, request):
   """Return confirmed rows, distinguishing a failed query from no matches."""
-  args = ["--repo", "github.com/" + repo, "--json", FIELDS]
+  args = ["--json", FIELDS]
+  if repo:
+    args = ["--repo", "github.com/" + repo, *args]
   if request is None:
     args = ["list", "--state", "merged", "--limit", str(LIMIT), *args]
   else:
@@ -325,18 +326,26 @@ def eligible(tasks, entries, ids, deadline):
 
 
 def direct(cwd, request, ids, deadline, listing):
-  """Select the records and checkout for one origin-pinned PR lookup."""
+  """Select the records and checkout for one PR lookup."""
   url = PULL_URL.fullmatch(request.selector)
   requested = request.repo or (url[1].lower() if url else "")
+  pulls = None
+  if not requested:
+    # Bare merge and view share gh's PR finder. Resolve in the merge
+    # directory before selecting records: GH_REPO, a configured default
+    # or gh's remote selection can all point away from origin.
+    pulls = lookup(cwd, deadline, None, request)
+    if not pulls or pulls[0].get("state") != "MERGED":
+      return None
+    requested = canonical_repo(pulls[0])
   path, repo, alternatives = checkout(cwd, requested, deadline,
-                                      url_selector=bool(url))
+                                      from_url=bool(url or pulls))
   if not repo or not os.path.isdir(path or cwd):
     return None
 
   def records(path):
     scope = ["--here"] if path else []
-    if requested:
-      scope.extend(["--repo", requested])
+    scope.extend(["--repo", requested])
     tasks = listing("agent-task", ["list", *scope], path or cwd, "tasks",
                     deadline)
     args = ["list", "--open", "--machine", *scope]
@@ -349,13 +358,13 @@ def direct(cwd, request, ids, deadline, listing):
     held, owned, _ = eligible(tasks, rows, ids, deadline)
     return held, owned
 
-  pulls = None
   if not path:
     held, owned = records(None)
     if held or owned:
-      pulls = lookup(cwd, deadline, requested, request)
-      if not pulls or pulls[0].get("state") != "MERGED":
-        return None
+      if pulls is None:
+        pulls = lookup(cwd, deadline, requested, request)
+        if not pulls or pulls[0].get("state") != "MERGED":
+          return None
       # A qualified claim alone must not mask a linked local entry.
       if any(correlate(pulls[0], None, held, owned, False, deadline)):
         return None, held, owned, pulls

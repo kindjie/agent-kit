@@ -120,7 +120,13 @@ if "ORIGINS" in os.environ:
     slug = origins[sys.argv[3].removeprefix("github.com/")]
     print(json.dumps({"nameWithOwner": slug}))
     sys.exit()
-  origin = sys.argv[sys.argv.index("--repo") + 1].removeprefix("github.com/")
+  if "--repo" in sys.argv:
+    origin = sys.argv[sys.argv.index("--repo") + 1].removeprefix("github.com/")
+  else:
+    defaults = json.loads(os.environ.get("GH_DEFAULTS", "{}"))
+    origin = os.environ.get("GH_REPO") or defaults.get(os.getcwd())
+    if not origin:
+      sys.exit(1)  # Cannot resolve the base repository non-interactively.
   for row in rows:
     row["url"] = f"https://github.com/{origins[origin]}/pull/{row['number']}"
 print(json.dumps(rows if "list" in sys.argv else rows[0]))
@@ -197,6 +203,8 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
                  "scratch", "Retain reports offline."):
       self.assertIn(word, text)
     self.assertLessEqual(len(text.splitlines()), 6)
+    view, = self.pr_views()
+    self.assertNotIn("--repo", view)
     self.assertEqual(self.invoke(), "")
     self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
     self.assertTrue((self.repo / "left.txt").is_file())
@@ -650,12 +658,14 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
   def test_redirected_origin_canonical_url_and_receipt(self):
     self.own()
     canonical = "https://github.com/new/team/pull/42"
-    self.pulls(dict(self.pull, url=canonical))
+    os.environ["GH_DEFAULTS"] = json.dumps({str(self.repo): "org/demo"})
+    os.environ["ORIGINS"] = json.dumps({"org/demo": "new/team"})
     self.fields.pop("branch")
     self.fields["why"] = "Retain until " + canonical
     self.assertIn("Merged #42", self.invoke())
-    args, = map(json.loads, self.calls.read_text().splitlines())
-    self.assertIn("github.com/org/demo", args)
+    view, verify = map(json.loads, self.calls.read_text().splitlines())
+    self.assertNotIn("--repo", view)
+    self.assertEqual(verify[:3], ["repo", "view", "github.com/org/demo"])
     subprocess.run(["git", "remote", "set-url", "origin",
                     "https://github.com/new/team.git"],
                    cwd=self.repo, check=True)
@@ -876,6 +886,38 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
   def pr_views(self):
     calls = map(json.loads, self.calls.read_text().splitlines())
     return [args for args in calls if args[:2] == ["pr", "view"]]
+
+  def test_bare_number_uses_gh_default_in_merge_directory(self):
+    fork = self.competing_repos()
+    os.environ["GH_DEFAULTS"] = json.dumps({str(fork): "new/demo"})
+    text = self.invoke(cmd="cd fork\ngh pr merge 42", cwd=str(self.root))
+    self.assertIn("left.txt", text)
+    self.assertNotIn("fork-only.txt", text)
+    view, = self.pr_views()
+    self.assertNotIn("--repo", view)
+    self.assertEqual(self.invoke(cmd="gh pr merge 42 -R new/demo"), "")
+
+  def test_bare_branch_honors_gh_repo_over_default(self):
+    fork = self.competing_repos(register=False)
+    os.environ["GH_DEFAULTS"] = json.dumps({str(fork): "fork/demo"})
+    os.environ["GH_REPO"] = "new/demo"
+    self.fields["repos"] = self.task["repos"] = "new/demo"
+    text = self.invoke(cmd="gh pr merge " + BRANCH, cwd=str(fork))
+    self.assertIn("entries/one.md", text)
+    self.assertNotIn("fork-only.txt", text)
+    self.assertIn("new/demo", self.listing.call_args.args[1])
+    view, = self.pr_views()
+    self.assertNotIn("--repo", view)
+
+  def test_unresolved_or_unlinked_default_leaves_fork_receipt_for_sweep(self):
+    fork = self.competing_repos(register=False)
+    self.config(sweep=True)
+    self.assertEqual(self.invoke(cwd=str(fork)), "")
+    os.environ["GH_DEFAULTS"] = json.dumps({str(fork): "new/demo"})
+    self.assertEqual(self.invoke(cwd=str(fork)), "")
+    self.assertEqual(len(self.pr_views()), 2)
+    self.assertIn("fork-only.txt", self.invoke(mode="session-start",
+                                               cwd=str(fork)))
 
   def test_fork_cannot_hide_registered_transfer(self):
     fork = self.competing_repos()

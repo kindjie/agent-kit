@@ -621,7 +621,8 @@ synthetic payloads and a local stand-in for gh exercise completion,
 single merges, a plain preceding cd, skipped chains and scripts, zsh
 equals expansion versus literal flag values, immediate
 and deferred auto-merge, renamed repositories and same-name forks,
-explicit repository and working-directory selection, claim and entry
+gh defaults, GH_REPO, explicit repository and working-directory selection,
+unresolved targets leaving sweep receipts available, claim and entry
 matching, worktree files, per-recipient delivery, fresh-session notices,
 receipt pruning, cache expiry and lookup bounds. Sweep timing tests
 charge cold imports and record scans to a simulated clock and interrupt
