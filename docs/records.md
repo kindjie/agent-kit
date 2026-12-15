@@ -538,11 +538,15 @@ Other independent writers can commit during the push. A crash in this gap
 leaves ordinary commits with `Records-Journal` trailers. Use `sync` to
 deliver them. Do not repeat the original mutation.
 
-Transfers, task closures, edits to task associations and `sync --both`
-take both publisher locks first, then hold both records locks through
-delivery. Reads and writes may have to wait through a paired push.
-Publishers serialize on `records-publish.lock` in each Git directory.
-Within each lock group, tasks come first.
+Creating a linked entry with `agent-changelog new --task`, changing a
+task association, closing a task, transferring records and running
+`sync --both` are paired operations. They take both publisher locks
+before the records locks. They release the records locks after the local
+transaction and fetch under the publisher locks alone. They take shared
+locks for validation and reacquire the records locks to install and push.
+Reads and writes may have to wait through the paired sends. Publishers
+serialize on `records-publish.lock` in each Git directory. Within each
+lock group, tasks come first.
 
 `--wait` sets one deadline for lock contention across the local transaction,
 publication and installation. Uncontended locks can still be taken after
@@ -558,12 +562,15 @@ file left by a crash has no effect. `doctor` reports queued work without
 failing when every ahead commit has a live publisher and the checkout
 is not behind.
 
-An independent publisher checks the outgoing history, including commits
-left by earlier writers. It refuses to carry a pending archive, a new task
-association or a transfer with an unpublished companion. A plain `sync`
-with pending archives or links keeps both records locks and checks the
-companion against its upstream. Use `sync --both` when the stores need to
-advance together.
+A pending archive or task association makes the next write or sync check
+the linked stores together. A paired writer can publish queued independent
+commits and deliver a prerequisite such as a new task before sending an
+entry that names it. If one store keeps local changes, the publisher checks
+whether the outgoing records are valid with the other store's published
+revision. An unrelated local log can stay local. If the entry requires a
+task that exists only locally and task pushing is disabled, publish the
+required task before syncing the entry. Use `sync --both` for a pending
+transfer with changes in both stores.
 
 An independent publisher validates the latest local state under shared
 records locks, then sends the validated commit by ID. A stale push can
@@ -574,10 +581,14 @@ task log appends keep both sides' lines in time order. Conflicting edits
 or deletions require manual resolution. Authentication errors, timeouts
 and server hook rejections do not trigger automatic retries.
 
-A paired push stops on rejection. The local locks cannot exclude another
-clone. The publisher checks for movement of the companion remote across
-delivery and reports uncertainty if it changed. The two repositories
-cannot be updated atomically.
+If a local writer commits between validation and installation, the
+publisher rebuilds the proposed revisions within the lock deadline.
+On a stale paired push it refreshes both upstreams outside the records
+locks and validates the pair before one retry. The local locks cannot
+exclude other clones. After releasing the records locks the publisher
+checks whether the companion remote moved during delivery. If it did,
+the publisher checks the actual commits together. A valid pair succeeds.
+The two repositories cannot be updated atomically.
 
 **On exit 3, keep the local commit.** Repeating `new`, `log` or another
 mutation can duplicate a record. Check the reported task or entry and
@@ -589,8 +600,9 @@ agent-task --agent helper sync
 agent-changelog --agent helper sync
 ```
 
-A transfer can commit in both repositories. The changelog publishes first.
-The two pushes are separate. If only the task push failed, sync tasks.
+A transfer can commit in both repositories. The changelog goes first for
+an archive. When sending a new task and its linked entry without an
+archive, the task goes first. If only the task push failed, sync tasks.
 If neither side was delivered or newer linked edits are pending locally,
 sync both together. A repository with pushing disabled never publishes
 its local commits.

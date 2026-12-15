@@ -796,13 +796,16 @@ push. Reads must succeed during replay, a second writer can commit before
 publication finishes, and a killed or timed-out publisher leaves a commit
 that sync delivers once. Unrelated lint errors still prevent a task commit.
 
-Socket barriers check that transfers, task closure and joint sync keep
-both records locks through delivery, including recovery of a pending
-archive. Advance the peer changelog and task after the first send. Verify
-that a stale task push stops, and that a later independent write cannot
-publish a refused archive or an unsent link. Lint fresh clones before any
-repair sync. Also exercise delivery by another publisher, drift during
-doctor and a shared lock deadline with a virtual clock.
+Socket barriers exercise creation with `--task`, task closure, transfer
+and joint sync. Probe both records locks at every network call. For an
+uncontended paired write, only one push per changed store may hold them.
+Queue an independent commit in the companion store, advance a peer during
+a paired send and commit locally between validation and installation.
+Check both mixed push settings. Valid links must publish, and a disabled
+prerequisite must identify the affected store. Lint fresh clones before
+any repair sync. Cover delivery by another publisher, drift during doctor
+and a shared lock deadline with a virtual clock.
+
 The planning suite checks reciprocal links, log prefixes and timestamp
 parsing, including hour 24 and invalid offset minutes. Check that the installer
 accepts drift alone and still reports setup failures.
