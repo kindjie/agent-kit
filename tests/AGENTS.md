@@ -791,15 +791,18 @@ For publication changes, exercise both commands against isolated local
 remotes. Cover a stale push, concurrent log appends, duplicate allocations,
 partial delivery, joint sync of a transfer to a new task and recovery
 without repeating the original write. The publication suite pauses Git to
-check that fetch and push hold neither records lock, reads succeed during
-replay, a second writer can commit before publication finishes, and a killed
-or timed-out publisher leaves a commit that sync delivers once. It also
-checks that unrelated lint errors still prevent a task commit. Socket
-barriers exercise paired sends and retries, queued transfers, delivery by
-another publisher and drift during doctor. Lint fresh clones of both
-remotes before any repair sync. Cover a newer transfer to a fresh task
-during a rejected changelog push and an unpublished close during a
-rejected task push. A virtual clock checks the shared lock deadline.
+check that independent writes release both records locks during fetch and
+push. Reads must succeed during replay, a second writer can commit before
+publication finishes, and a killed or timed-out publisher leaves a commit
+that sync delivers once. Unrelated lint errors still prevent a task commit.
+
+Socket barriers check that transfers, task closure and joint sync keep
+both records locks through delivery, including recovery of a pending
+archive. Advance the peer changelog and task after the first send. Verify
+that a stale task push stops, and that a later independent write cannot
+publish a refused archive or an unsent link. Lint fresh clones before any
+repair sync. Also exercise delivery by another publisher, drift during
+doctor and a shared lock deadline with a virtual clock.
 The planning suite checks reciprocal links, log prefixes and timestamp
 parsing, including hour 24 and invalid offset minutes. Check that the installer
 accepts drift alone and still reports setup failures.

@@ -1,11 +1,10 @@
-"""Serialize publication independently of local records transactions."""
+"""Publish independent writes after commit and linked records under lock."""
 
 from __future__ import annotations
 
 import fcntl
 import re
 import tempfile
-import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,8 +13,8 @@ from typing import NamedTuple
 from agent_records_core import (
   GIT_TIMEOUT, LOG_LINE_RE, PUSH_TIMEOUT, LockTimeout, RecordsError, active_hook,
   allowed_path, check_index_lock, copy_signing_config, git, git_path,
-  journal_path, locks, log_line_time, operation_state, push_enabled, read_marker,
-  release_for_publication, status,
+  journal_path, locks, log_line_time, operation_state, parse_document,
+  push_enabled, read_marker, release_for_publication, status,
 )
 
 
@@ -145,31 +144,46 @@ def queued_ahead(root, tip, count):
   return len(ids) == count and all(live_writer(root, key) for key in ids)
 
 
-class QueuedTransfer(Exception):
-  """Yield the task publisher lock so this transfer can go first."""
-
-  def wait(self, deadline):
-    while publishing(self.args[0]):
-      if not deadline.remaining():
-        raise LockTimeout("waiting for queued transfer", 3)
-      time.sleep(min(0.05, deadline.remaining()))
-
-
-def check_changelog_first(side, changes):
-  """A failed transfer can leave both commits pending across invocations."""
-  code, tip, _ = git(changes, "rev-parse", "--verify", "@{upstream}",
-                     check=False)
-  pending = journals(changes, "HEAD" if code else tip.strip() + "..HEAD")
-  if pending:
-    local = (side.tip or side.target.tracking) + ".." + side.head
-    shared = set(pending).intersection(journals(side.root, local))
-    if shared:
-      for key in shared:
-        if path := live_writer(changes, key):
-          raise QueuedTransfer(path)
-      raise RecordsError("pending changelog for journal " +
-                         ", ".join(sorted(shared)) + ". Run "
-                         "agent-changelog --agent ID sync first.", 3)
+def pending_dependency(root, other, base=None, head="HEAD"):
+  """Inspect the entire outgoing range, including earlier failed commands."""
+  if not base:
+    code, tip, _ = git(root, "rev-parse", "--verify", "@{upstream}",
+                       check=False)
+    if code:
+      return False  # sync will diagnose the missing upstream
+    base = tip.strip()
+  commits = base + ".." + head
+  # Some transfers only append a task log. A shared journal still couples
+  # that log to the unpublished changelog edit.
+  if other:
+    code, tip, _ = git(other, "rev-parse", "--verify", "@{upstream}",
+                       check=False)
+    pending = journals(other, "HEAD" if code else tip.strip() + "..HEAD")
+    if pending and set(pending).intersection(journals(root, commits)):
+      return True
+  # An archive needs proof that no open changelog entry still names it.
+  if read_marker(root)["kind"] == "tasks":
+    return bool(git(root, "log", "-1", "--format=%H", "--no-renames",
+                    "--diff-filter=A", commits, "--", "archive/")[1])
+  # Only the header creates links. Notes may contain arbitrary examples
+  # of the same fields. A reopened mistake needs a live task again.
+  for name in changed(root, commits):
+    if not name.startswith(("entries/", "mistakes/")):
+      continue
+    path = root / name
+    if not path.exists():
+      continue
+    fields = parse_document(path.read_bytes())[0]
+    if not fields.get("tasks"):
+      continue
+    code, data, _ = git(root, "show", base + ":" + name, check=False)
+    if code:
+      return True
+    before = parse_document(data.encode())[0]
+    if (before.get("tasks") != fields["tasks"] or
+        (fields.get("status") == "open" and before.get("status") != "open")):
+      return True
+  return False
 
 
 def overlap(root, kind, base, head, tip):
@@ -258,14 +272,6 @@ def candidate(stack, root, kind, head, tip, timeout):
   base = output.strip()
   if base == tip:
     return root
-  work = checkout(stack, root, tip)
-  if base != head:
-    replay(root, work, kind, base, head, tip, timeout)
-  return work
-
-
-def checkout(stack, root, tip):
-  """Materialize exactly one revision for replay or paired validation."""
   work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
   # Only immutable Git objects are shared. Refs, index, checkout and
   # configuration live in the private temporary repository.
@@ -276,6 +282,8 @@ def checkout(stack, root, tip):
   git(work, "init", "--template=", "--object-format=" + fmt, "-q")
   git(work, "config", "core.hooksPath", str(work / ".git/hooks"))
   git(work, "checkout", "-q", "--detach", tip)
+  if base != head:
+    replay(root, work, kind, base, head, tip, timeout)
   return work
 
 
@@ -326,7 +334,7 @@ class Publication:
     self.delivery = "delivered"
     return True
 
-  def guard(self, *, refresh=False, ident=None, pinned=False):
+  def guard(self, *, refresh=False, ident=None):
     clean(self.root)
     if upstream(self.root) != self.target:
       raise RecordsError("records HEAD or upstream changed", 5)
@@ -335,8 +343,6 @@ class Publication:
       return
     advanced = not git(self.root, "merge-base", "--is-ancestor",
                        self.head, current, check=False)[0]
-    if pinned and advanced:
-      return  # Send the validated object, never a later local successor.
     # A previous publisher can have replayed our commit while we waited.
     # In that case its object ID changes but its journal ID must survive.
     if not refresh or (ident and not advanced and
@@ -396,9 +402,40 @@ class Publication:
     return text
 
 
+def paired_companion(active, views, push, timeout):
+  """Return the peer revision that must remain stable across a send."""
+  sending = [side for side in active if side.enabled]
+  if not sending or len(views) == 1:
+    return None
+  if len(sending) == 2:
+    # The changelog goes first. Its proposed commit must still be current
+    # once the task send finishes.
+    first = sending[0]
+    return first.root, first.target, first.proposed
+
+  # With only one push, a pending companion edit cannot justify delivery.
+  # Joint sync may have already prepared an incoming fast-forward.
+  if len(active) == 2:
+    other = next(side for side in active if not side.enabled)
+    path, target, tip = other.root, other.target, other.tip
+    expected = other.proposed
+  else:
+    path = views["changelog" if sending[0].kind == "tasks" else "tasks"]
+    if not push_enabled(push, path) and not git(path, "remote")[1]:
+      return None  # A local-only store needs no remote.
+    clean(path)
+    target = upstream(path)
+    tip = fetch_tip(path, target, timeout)
+    expected = oid(path)
+  if tip != expected:
+    raise RecordsError("companion differs from upstream. Run "
+                       "agent-changelog --agent ID sync --both", 3)
+  return path, target, tip
+
+
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
             push_timeout=PUSH_TIMEOUT, cross=False):
-  """Sync or publish once, reconciling at most one stale push per side."""
+  """Retry only independent writes. Paired publication keeps both locks."""
   syncing = operation is None
   sides = []
   notices = ExitStack()
@@ -421,111 +458,88 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
       side.target = upstream(side.root)
       if ident:
         notices.enter_context(announce(side.root, ident))
-    # Lock order is always publisher(s), then records, tasks first within
-    # each group. Never queue behind a publisher holding a records lock.
-    wait, agent = release_for_publication()
-    roots = [views[k] for k in ("tasks", "changelog") if k in views]
-    writers = [r for r in roots if r == root or cross]
-
-    def already_sent():
-      if not ident:
-        return False
-      # Check every side for an accurate partial-delivery diagnostic.
-      delivered = [side.delivered(ident) for side in active]
-      return all(delivered)
-
-    def prepare(batch, retry=False):
-      nonlocal code
-      reconcile = syncing or cross or retry
-      if reconcile:
-        for side in batch:
-          if upstream(side.root) != side.target:
-            raise RecordsError("records upstream changed", 5)
+    released = release_for_publication()
+    if released is None:
+      # All local writers are excluded until both sends finish. A peer
+      # clone is independent, so never retry one half of a rejected pair.
+      with ExitStack() as stack:
+        for side in active:
           side.tip = fetch_tip(side.root, side.target, git_timeout)
-      # Take a fresh local view after the fetch, including writers which
-      # committed during the trip. Never install over a pending journal.
+          side.prepare(stack, views, git_timeout)
+        companion = paired_companion(active, views, push, git_timeout)
+        validate(views)
+        for side in active:
+          side.guard()
+        code = 5
+        for side in active:
+          side.install()
+        code = 3
+        for side in active:
+          if side.enabled:
+            side.guard()
+            side.send(push_timeout, retry=False)
+        if companion:
+          path, target, expected = companion
+          if fetch_tip(path, target, git_timeout) != expected:
+            raise RecordsError("companion changed during publication. "
+                               "Verify both remotes and run sync --both", 3)
+      return
+
+    if cross:
+      raise RecordsError("paired publication requires both records locks", 5)
+    wait, agent = released
+    roots = [views[k] for k in ("tasks", "changelog") if k in views]
+    side, = active
+
+    def prepare(reconcile):
+      nonlocal code
+      if reconcile:
+        if upstream(root) != side.target:
+          raise RecordsError("records upstream changed", 5)
+        side.tip = fetch_tip(root, side.target, git_timeout)
       with locks(roots, wait=wait), ExitStack() as stack:
         if any(journal_path(r).exists() for r in roots):
           raise RecordsError("pending journal needs recovery", 5)
+        side.guard(refresh=True, ident=ident)
+        # A paired command could have committed and failed while we
+        # waited for publication. Check the actual range we would send.
+        base = side.tip or side.target.tracking
+        if side.enabled and pending_dependency(root, other, base, side.head):
+          raise RecordsError("pending linked changes require agent-changelog "
+                             "--agent ID sync --both", 3)
         proposed = views.copy()
-        delivered = {}
-        for side in active:
-          if side not in batch:
-            # The changelog was already accepted. A later local edit
-            # cannot justify a task update on the remote.
-            side.guard(pinned=True)
-            if oid(side.root) != side.proposed:
-              delivered[side.kind] = checkout(stack, side.root, side.proposed)
-          else:
-            side.guard(refresh=True, ident=ident)
-        for side in batch:
-          if reconcile:
-            side.prepare(stack, proposed, git_timeout)
-          else:
-            linear(side.root, side.target.tracking + ".." + side.head)
-        if (not cross or retry) and (batch[0].kind == "tasks" and
-            batch[0].enabled and "changelog" in views and
-            push_enabled(push, views["changelog"])):
-          check_changelog_first(batch[0], views["changelog"])
+        if reconcile:
+          side.prepare(stack, proposed, git_timeout)
+        else:
+          linear(root, side.target.tracking + ".." + side.head)
         validate(proposed, None if reconcile else kind)
-        if delivered:
-          # Both the checkout left by install and the pair sent upstream
-          # must lint, even when their changelogs differ.
-          validate({**proposed, **delivered})
-        if all(side.head == side.proposed for side in batch):
-          for side in active:
-            side.guard(pinned=side not in batch)
+        side.guard()
+        if side.head == side.proposed:
           code = 3
           return
-        # Recheck the entire validated pair across the lock transition,
-        # including any read-only companion used for link validation.
-        companion = {r: oid(r) for r in roots
-                     if not any(side.root == r for side in batch)}
-      with locks(roots, writers, wait, agent, "install"):
+        companion = oid(other) if other else None
+      with locks(roots, [root], wait, agent, "install"):
         if (any(journal_path(r).exists() for r in roots) or
-            any(oid(r) != head for r, head in companion.items())):
+            (other and oid(other) != companion)):
           raise RecordsError("records changed before installation", 5)
-        for side in active:
-          side.guard(pinned=side not in batch)
-        # Install both together before exposing either checkout to
-        # readers. A timeout after acceptance leaves the exact commit.
+        side.guard()
         code = 5
-        for side in batch:
-          side.install()
+        side.install()
         code = 3
 
-    queued = None
-    while True:
-      try:
-        if queued:
-          queued.wait(wait)
-        with locks(writers, writers, wait, agent, "publish", publication=True):
-          if already_sent():
-            return
-          prepare(active)
-          for index, side in enumerate(active):
-            if not side.enabled:
-              continue
-            if index:
-              with locks(roots, wait=wait):
-                side.guard(pinned=True)
-            if not side.send(push_timeout, retry=True):
-              # Rebuild every unsent side together. A stale changelog
-              # retry can pick up a transfer to a newly allocated task.
-              prepare(active[index:], retry=True)
-              side.send(push_timeout, retry=False)
+    try:
+      with locks([root], [root], wait, agent, "publish", publication=True):
+        if ident and side.delivered(ident):
           return
-      except QueuedTransfer as transfer:
-        # A task-only writer may win the lock ahead of a paired one.
-        # Never wait for that transfer while holding any publisher lock.
-        queued = transfer
-      except LockTimeout:
-        if already_sent():
-          return
-        for side in active:
-          if side.delivery != "delivered":
-            side.delivery = "delivery unknown"
-        raise
+        prepare(syncing)
+        if side.enabled and not side.send(push_timeout, retry=True):
+          prepare(True)
+          side.send(push_timeout, retry=False)
+    except LockTimeout:
+      if ident and side.delivered(ident):
+        return
+      side.delivery = "delivery unknown"
+      raise
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.

@@ -35,9 +35,14 @@ if point == 'queued':
     return result
   publish.release_for_publication = release
 else:
+  tasks_only = point == 'task-send'
+  if tasks_only:
+    point = 'send'
   owner = publish.Publication if point == 'send' else publish
   original = getattr(owner, point)
   def before(*args, **kwargs):
+    if tasks_only and args[0].kind != 'tasks':
+      return original(*args, **kwargs)
     setattr(owner, point, original)
     pause()
     return original(*args, **kwargs)
@@ -132,6 +137,12 @@ class PublishTest(RecordsFixture):
       finally:
         parent.sendall(b"G")
 
+  def assert_records_locked(self):
+    for root in (self.tasks, self.changes):
+      with (root / ".records.lock").open("rb") as lock:
+        with self.assertRaises(BlockingIOError, msg=str(root)):
+          fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
   def paired_race(self, sync=False, reject=None):
     entry, transfer = self.transfer()
     tasks, task_peer = self.pair(self.tasks)
@@ -141,48 +152,51 @@ class PublishTest(RecordsFixture):
     self.policy()
     args = ("sync", "--both") if sync else transfer
     with self.gate("send", *args) as paired:
-      # Commit a later edit locally. The pair should still send its own
-      # validated task revision, even when a peer forces reconciliation.
-      self.policy(False)
-      self.task("log", "T-0002", "later edit")
-      self.policy()
+      self.assert_records_locked()
+      self.assertIn("lock held", self.failure(
+        "--wait", "0.1", "log", "T-0002", "later edit", code=1))
       if reject:
         peer = task_peer if reject == "tasks" else change_peer
         self.git(peer, "commit", "-qm", "advance", "--allow-empty")
         self.git(peer, "push", "-q")
-    self.finish(paired)
+    if reject:
+      _, error = paired.communicate(timeout=15)
+      self.assertEqual(paired.returncode, 3, error)
+      self.assertIn(reject + ": not delivered", error)
+      self.lint_remote_pair(tasks, changes)
+      self.task("sync", "--both")
+    else:
+      self.finish(paired)
+    self.task("log", "T-0002", "later edit")
     self.assertIn("tasks: T-0002", self.git(changes, "show", "HEAD:" + entry))
     path = "HEAD:T-0002-target.md"
     self.assertEqual(self.git(tasks, "show", path).count("Transferred"), 1)
-    if not reject:
-      self.assertNotIn("later edit", self.git(tasks, "show", path))
-    self.task("sync")
     self.assertEqual(self.git(tasks, "show", path).count("later edit"), 1)
 
-  def test_transfer_keeps_validated_task_tip(self):
+  def test_transfer_holds_both_locks_through_delivery(self):
     self.paired_race()
 
-  def test_joint_sync_keeps_validated_task_tip(self):
+  def test_joint_sync_holds_both_locks_through_delivery(self):
     self.paired_race(sync=True)
 
-  def test_paired_retry_after_local_commit(self):
+  def test_stale_paired_changelog_stops_until_joint_sync(self):
     self.paired_race(reject="changelog")
 
-  def test_paired_task_retry_after_local_commit(self):
+  def test_stale_paired_task_stops_until_joint_sync(self):
     self.paired_race(reject="tasks")
 
-  def lint_remote_pair(self, tasks, changes):
+  def lint_remote_pair(self, tasks, changes, prefix="fresh-"):
     env = self.env.copy()
     for remote, key in ((tasks, "AGENT_TASKS_DIR"),
                         (changes, "AGENT_CHANGELOG_DIR")):
-      fresh = self.base / ("fresh-" + remote.stem)
+      fresh = self.base / (prefix + remote.stem)
       self.git(self.base, "clone", "-q", remote, fresh)
       (fresh / ".records.lock").touch()
       env[key] = str(fresh)
     for command in ("agent-task", "agent-changelog"):
       self.run_cmd(command, "lint", env=env)
 
-  def test_stale_changelog_rebuilds_pair_with_later_transfer(self):
+  def test_stale_changelog_cannot_pick_up_a_later_transfer(self):
     source = self.task("new", "--title", "Source")
     first = self.task("new", "--title", "First")
     entry = self.entry(source)
@@ -192,62 +206,211 @@ class PublishTest(RecordsFixture):
     self.policy()
     with self.gate("send", "update", entry, "--transfer", first,
                    "--reason", "first", command="agent-changelog") as paired:
-      # The publisher owns both publication locks, so the next two
-      # commands commit but time out before they can send anything.
-      self.failure("--wait", "0.1", "new", "--title", "Later")
-      path = next(self.tasks.glob("T-*-later.md"))
-      later = path.name.removesuffix("-later.md")
-      self.failure("--wait", "0.1", "update", entry, "--transfer", later,
-                   "--reason", "second", command="agent-changelog")
-      transfers = self.git(self.changes, "log", "-2",
-                           "--format=%(trailers:key=Records-Journal,valueonly)")
+      self.assert_records_locked()
+      self.failure("--wait", "0.1", "new", "--title", "Later", code=1)
+      self.failure("--wait", "0.1", "update", entry, "--transfer", source,
+                   "--reason", "second", command="agent-changelog", code=1)
       with (peer / note).open("a") as stream:
         stream.write("Peer note\n")
       self.git(peer, "commit", "-qam", "Advance changelog")
       self.git(peer, "push", "-q")
-    self.finish(paired)
-    # Inspect real remote checkouts before any sync can repair a torn pair.
+    _, error = paired.communicate(timeout=15)
+    self.assertEqual(paired.returncode, 3, error)
     self.lint_remote_pair(tasks, changes)
-    self.assertIn("tasks: " + later, self.git(changes, "show", "HEAD:" + entry))
+    self.assertIn("tasks: " + source,
+                  self.git(changes, "show", "HEAD:" + entry))
     self.assertIn("Peer note", self.git(changes, "show", "HEAD:" + note))
-    self.assertEqual(len(set(transfers.split())), 2)
-    for remote in (tasks, changes):
-      history = self.git(remote, "log", "--format=%b")
-      for journal in transfers.split():
-        self.assertEqual(history.count(journal), 1)
+    self.task("sync", "--both")
+    later = self.task("new", "--title", "Later")
+    self.run_cmd("agent-changelog", "--agent", "agent-a", "update", entry,
+                 "--transfer", later, "--reason", "second")
+    self.lint_remote_pair(tasks, changes, "final-")
+    self.assertIn("tasks: " + later, self.git(changes, "show", "HEAD:" + entry))
+    journals = self.git(changes, "log", "-2",
+                        "--format=%(trailers:key=Records-Journal,valueonly)")
+    self.assertEqual(len(set(journals.split())), 2)
     for root, remote in ((self.tasks, tasks), (self.changes, changes)):
+      history = self.git(remote, "log", "--format=%b")
+      for journal in journals.split():
+        self.assertEqual(history.count(journal), 1)
       self.assertEqual(self.git(root, "rev-parse", "HEAD"),
                        self.git(remote, "rev-parse", "HEAD"))
       self.assertFalse(self.git(root, "status", "--porcelain"))
 
-  def test_task_retry_cannot_rely_on_unpublished_changelog_close(self):
+  def test_peer_links_task_after_changelog_acceptance(self):
+    entry, transfer = self.transfer()
+    tasks, peer_tasks = self.pair(self.tasks)
+    changes, peer_changes = self.pair(self.changes)
+    self.policy()
+    with self.gate("task-send", *transfer) as paired:
+      self.assert_records_locked()
+      self.failure("--wait", "0.1", "close", entry, "--what", "removed",
+                   command="agent-changelog", code=1)
+      self.git(peer_changes, "pull", "--ff-only", "-q")
+      self.assertIn("tasks: T-0002", (peer_changes / entry).read_text())
+      peer = dict(self.env, AGENT_TASKS_DIR=str(peer_tasks),
+                  AGENT_CHANGELOG_DIR=str(peer_changes))
+      self.run_cmd("agent-changelog", "--agent", "agent-b", "new",
+                   "--scope", "demo", "--slug", "later", "--kind", "scratch",
+                   "--location", "other", "--why", "needed", "--cleanup-when",
+                   "later", "--cleanup-how", "remove", "--task", "T-0001",
+                   env=peer)
+      self.run_cmd("agent-task", "--agent", "agent-b", "log", "T-0002",
+                   "peer after acceptance", env=peer)
+    _, error = paired.communicate(timeout=15)
+    self.lint_remote_pair(tasks, changes)
+    self.assertEqual(paired.returncode, 3, error)
+    self.assertIn("changelog: delivered", error)
+    self.assertIn("tasks: not delivered", error)
+    self.assertIn("peer after acceptance",
+                  self.git(tasks, "show", "HEAD:T-0002-target.md"))
+    self.assertIn("sync --both", self.failure("log", "T-0002", "later"))
+    self.lint_remote_pair(tasks, changes, "after-log-")
+
+  def test_paired_send_reports_remote_companion_movement(self):
+    _, transfer = self.transfer()
+    tasks, _ = self.pair(self.tasks)
+    changes, peer = self.pair(self.changes)
+    self.policy()
+    with self.gate("task-send", *transfer) as paired:
+      self.git(peer, "pull", "--ff-only", "-q")
+      self.git(peer, "commit", "-qm", "advance", "--allow-empty")
+      self.git(peer, "push", "-q")
+    _, error = paired.communicate(timeout=15)
+    self.assertEqual(paired.returncode, 3, error)
+    self.assertIn("companion changed", error)
+    self.lint_remote_pair(tasks, changes)
+
+  def test_unrelated_log_cannot_ship_refused_archive(self):
     source = self.task("new", "--title", "Source")
-    target = self.task("new", "--title", "Target")
     other = self.task("new", "--title", "Other", "--claim")
-    entry = self.entry(source)
     linked = self.entry(other, "linked")
     tasks, peer = self.pair(self.tasks)
     changes, _ = self.pair(self.changes)
     self.policy()
-    with self.gate("send", "update", entry, "--transfer", target,
-                   "--reason", "move", command="agent-changelog") as paired:
-      self.failure("--wait", "0.1", "close", linked, "--what", "removed",
-                   command="agent-changelog")
-      self.failure("--wait", "0.1", "close", other, "cancelled",
-                   "--reason", "finished")
-      self.task("log", source, "peer message", root=peer)
-    _, error = paired.communicate(timeout=15)
-    self.assertEqual(paired.returncode, 3, error)
-    self.assertIn("changelog: delivered", error)
-    self.assertIn("tasks: not delivered", error)
+    # Recreate the two independent pending commits after a refusal.
+    # Their journals differ, so matching transfer trailers cannot help.
+    for remote in (changes, tasks):
+      hook = remote / "hooks/pre-receive"
+      hook.write_text("#!/bin/sh\nexit 1\n")
+      hook.chmod(0o755)
+    self.failure("close", linked, "--what", "removed",
+                 command="agent-changelog")
+    self.failure("close", other, "cancelled", "--reason", "finished")
+    for remote in (changes, tasks):
+      (remote / "hooks/pre-receive").unlink()
+    self.assertTrue((self.tasks / "archive" / (other + "-other.md")).exists())
+    self.task("log", source, "peer message", root=peer)
     self.lint_remote_pair(tasks, changes)
+    follow = self.start("log", source, "unrelated following log")
+    _, error = follow.communicate(timeout=15)
+    self.lint_remote_pair(tasks, changes, "after-log-")
+    self.assertEqual(follow.returncode, 3, error)
+    self.assertIn("sync --both", error)
+    self.assertIn("sync --both", self.failure("sync"))
     self.assertIn("status: open", self.git(changes, "show", "HEAD:" + linked))
-    self.assertIn("peer message",
-                  self.git(tasks, "show", "HEAD:" + source + "-source.md"))
     self.task("sync", "--both")
-    for root, remote in ((self.tasks, tasks), (self.changes, changes)):
-      self.assertEqual(self.git(root, "rev-parse", "HEAD"),
-                       self.git(remote, "rev-parse", "HEAD"))
+    self.lint_remote_pair(tasks, changes, "final-")
+    body = self.git(tasks, "show", "HEAD:" + source + "-source.md")
+    for line in ("peer message", "unrelated following log"):
+      self.assertEqual(body.count(line), 1)
+
+  def test_pending_new_link_cannot_ride_a_changelog_note(self):
+    source = self.task("new", "--title", "Source")
+    note = self.entry(source)
+    tasks, _ = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    later = self.task("new", "--title", "Later")
+    entry = self.entry(later, "pending")
+    self.policy()
+    error = self.failure("update", note, "--notes", "another note",
+                         command="agent-changelog")
+    self.assertIn("sync --both", error)
+    self.lint_remote_pair(tasks, changes)
+    self.task("sync", "--both")
+    self.lint_remote_pair(tasks, changes, "final-")
+    self.assertIn("tasks: " + later, self.git(changes, "show", "HEAD:" + entry))
+
+  def test_disabled_changelog_push_cannot_justify_archive(self):
+    task = self.task("new", "--title", "Other", "--claim")
+    entry = self.entry(task)
+    tasks, _ = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy({"tasks": True})
+    self.run_cmd("agent-changelog", "--agent", "agent-a", "close", entry,
+                 "--what", "removed")
+    self.failure("close", task, "cancelled", "--reason", "finished")
+    self.failure("sync")
+    self.failure("sync", "--both")
+    self.lint_remote_pair(tasks, changes)
+    self.policy()
+    self.task("sync", "--both")
+    self.lint_remote_pair(tasks, changes, "final-")
+
+  def test_joint_sync_can_receive_changes_with_push_disabled(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    changes, peer = self.pair(self.changes)
+    entry = self.entry(task, root=peer)
+    self.git(peer, "push", "-q")
+    self.policy({"tasks": True})
+    self.task("sync", "--both")
+    self.assertTrue((self.changes / entry).exists())
+    self.assertEqual(self.git(self.changes, "rev-parse", "HEAD"),
+                     self.git(changes, "rev-parse", "HEAD"))
+
+  def test_transfer_log_without_archive_still_needs_its_changelog(self):
+    task = self.task("new", "--title", "Example")
+    target = self.task("new", "--title", "Target")
+    entry = self.entry(task)
+    tasks, _ = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    before = self.git(tasks, "rev-parse", "HEAD")
+    self.run_cmd("agent-changelog", "--agent", "agent-a", "update", entry,
+                 "--transfer", target, "--reason", "move")
+    self.policy()
+    self.assertIn("sync --both", self.failure("log", task, "later"))
+    with self.gate("fetch_tip", "sync") as sync:
+      self.assert_records_locked()
+    _, error = sync.communicate(timeout=15)
+    self.assertEqual(sync.returncode, 3, error)
+    self.assertIn("sync --both", error)
+    self.assertEqual(self.git(tasks, "rev-parse", "HEAD"), before)
+    self.lint_remote_pair(tasks, changes)
+    self.task("sync", "--both")
+    self.lint_remote_pair(tasks, changes, "final-")
+
+  def test_waiting_log_rechecks_history_after_failed_pair(self):
+    _, args = self.transfer()
+    tasks, _ = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy()
+    hook = changes / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    with self.gate("queued", "log", "T-0002", "queued") as queued:
+      self.failure(*args)
+    _, error = queued.communicate(timeout=15)
+    self.assertEqual(queued.returncode, 3, error)
+    self.assertIn("sync --both", error)
+    self.lint_remote_pair(tasks, changes)
+    hook.unlink()
+    self.task("sync", "--both")
+    self.assertEqual(self.git(tasks, "show", "HEAD:T-0002-target.md")
+                     .count("queued"), 1)
+
+  def test_unlinked_mistake_is_independent(self):
+    self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy()
+    entry = self.run_cmd(
+      "agent-changelog", "--agent", "agent-a", "mistake", "new", "--slug",
+      "example", "--severity", "low", "--scope", "demo", "--summary",
+      "problem", "--impact", "none", "--cause", "unknown", "--detection",
+      "review", "--cleanup-options", "inspect", "--prevention", "check",
+      "--status", "mitigated").strip()
+    self.assertIn("status: mitigated",
+                  self.git(changes, "show", "HEAD:" + entry))
 
   def test_queued_delivery_skips_redundant_push(self):
     task = self.task("new", "--title", "Example")
@@ -271,16 +434,16 @@ class PublishTest(RecordsFixture):
         self.git(self.tasks, "push", "-q")
       self.finish(proc)
 
-  def test_queued_transfer_gets_priority_over_log(self):
+  def test_transfer_waits_for_publisher_before_taking_records_locks(self):
     _, transfer = self.transfer()
     remote, _ = self.pair(self.tasks)
     self.pair(self.changes)
     self.policy()
-    with self.gate("queued", *transfer) as paired:
-      with self.gate("check_changelog_first", "log", "T-0002", "once") as log:
-        pass
-    self.finish(paired)
+    with self.gate("send", "log", "T-0002", "once") as log:
+      self.failure("--wait", "0.1", *transfer, code=1)
+      self.assertIn("once", self.task("--wait", "0.1", "show", "T-0002"))
     self.finish(log)
+    self.task(*transfer)
     self.assertEqual(self.git(remote, "show", "HEAD:T-0002-target.md")
                      .count("once"), 1)
 
@@ -358,7 +521,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
       time.sleep(0.025)
 
   @contextmanager
-  def pause(self, verb, *args, crash=False):
+  def pause(self, verb, *args, crash=False, paired=False):
     # Only the first call pauses. A second publisher entering early is
     # observable in the trace even if both pushes would otherwise succeed.
     self.env.update(PAUSE=verb)
@@ -376,7 +539,9 @@ fi
     proc = self.start(*args)
     try:
       self.until((self.base / "calls.started").exists, "no " + verb)
-      if verb in ("fetch", "push"):
+      if paired:
+        self.assert_records_locked()
+      elif verb in ("fetch", "push"):
         for root in (self.tasks, self.changes):
           with (root / ".records.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -435,12 +600,12 @@ fi
     # Its original commit ID is no longer an ancestor of the tracking tip.
     self.assertEqual(self.trace.read_text().splitlines().count("push"), 2)
 
-  def test_paired_sync_fetch_allows_reads(self):
+  def test_paired_sync_fetch_keeps_both_locks(self):
     task = self.task("new", "--title", "Example")
     self.pair(self.tasks)
     self.pair(self.changes)
-    with self.pause("fetch", "sync", "--both"):
-      self.assertIn(task, self.task("--wait", "0.1", "show", task))
+    with self.pause("fetch", "sync", "--both", paired=True):
+      self.failure("--wait", "0.1", "show", task, code=1)
 
   def test_doctor_fetch_allows_reads(self):
     task = self.task("new", "--title", "Example")
@@ -502,15 +667,54 @@ fi
       self.assertNotIn("peer line", shown)
     self.assertIn("peer line", self.task("show", task))
 
-  def test_paired_push_allows_reads_of_both_records(self):
+  def test_paired_push_keeps_both_locks(self):
     entry, args = self.transfer()
     self.pair(self.tasks)
     self.pair(self.changes)
     self.policy()
-    with self.pause("push", *args):
-      self.assertIn(entry, self.task("--wait", "0.1", "show", "T-0002"))
-      self.assertIn("tasks: T-0002", self.run_cmd(
-        "agent-changelog", "--wait", "0.1", "show", entry))
+    with self.pause("push", *args, paired=True):
+      self.failure("--wait", "0.1", "show", "T-0002", code=1)
+      self.failure("--wait", "0.1", "show", entry, code=1,
+                   command="agent-changelog")
+
+  def test_archive_without_transfer_keeps_both_locks(self):
+    task = self.task("new", "--title", "Example", "--claim")
+    self.pair(self.tasks)
+    self.pair(self.changes)
+    self.policy()
+    with self.gate("send", "close", task, "cancelled",
+                   "--reason", "finished") as close:
+      self.assert_records_locked()
+    self.finish(close)
+
+  def test_archive_after_peer_log_checks_the_changelog(self):
+    task = self.task("new", "--title", "Example", "--claim")
+    other = self.task("new", "--title", "Other")
+    tasks, peer = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.task("log", other, "peer message", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    self.task("close", task, "cancelled", "--reason", "finished")
+    self.lint_remote_pair(tasks, changes)
+    self.assertIn("peer message",
+                  self.git(tasks, "show", "HEAD:T-0002-other.md"))
+    self.assertIn("status: cancelled", self.git(
+      tasks, "show", "HEAD:archive/T-0001-example.md"))
+
+  def test_changelog_note_releases_both_locks(self):
+    task = self.task("new", "--title", "Example")
+    entry = self.entry(task)
+    self.pair(self.tasks)
+    self.pair(self.changes)
+    self.policy()
+    with self.gate("send", "update", entry, "--notes", "tasks: example",
+                   command="agent-changelog") as note:
+      self.assertIn(entry, self.task("--wait", "0.1", "show", task))
+      for root in (self.tasks, self.changes):
+        with (root / ".records.lock").open("rb") as lock:
+          fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    self.finish(note)
 
   def test_unrelated_lint_error_prevents_commit_and_push(self):
     task = self.task("new", "--title", "Example")
@@ -719,7 +923,9 @@ fi
     self.assertIn("status: in-progress", self.git(tasks, "show",
                                                  "HEAD:T-0001-source.md"))
     hook.unlink()
-    self.task("sync")
+    with self.gate("task-send", "sync") as recovery:
+      self.assert_records_locked()
+    self.finish(recovery)
     self.assertEqual(self.trace.read_text().splitlines().count("push"), 3)
     self.assertEqual(self.git(tasks, "show", "HEAD:T-0002-target.md")
                      .count("Transferred from T-0001"), 1)

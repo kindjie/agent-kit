@@ -286,8 +286,12 @@ def main():
     writes.append(tasks)
   if args.command == "recover" and tasks:
     writes.append(tasks)
+  paired = not read and (naming_task or (
+    args.command == "mistake" and args.mistake_command == "update" and
+    getattr(args, "status", None) == "open"))
   with record_locks(tasks, root, writes, args.wait, agent,
                     args.command, args.unlocked,
+                    paired=paired,
                     auto_recover=args.command != "recover") as authoritative:
     if args.command == "new":
       new_entry(root, tasks, args, agent, push_policy(cfg, tasks, root))

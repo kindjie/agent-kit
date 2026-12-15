@@ -530,13 +530,19 @@ including for `sync`. Set it per directory with, for example,
 `"push": {"changelog": true}` to publish changelog records and keep tasks
 local.
 
-The writer commits and clears the local recovery journal under the records
-lock. It releases that lock before waiting for a publisher, fetching or
-pushing. Publishers serialize on `records-publish.lock` in each Git directory.
-Readers can see a local commit before it has reached the remote. Other
-writers can commit during a push, then wait their turn to publish. A crash
-in that gap leaves ordinary local commits with `Records-Journal` trailers.
-Use `sync` to deliver them. Do not repeat the original mutation.
+A writer commits and clears the recovery journal under the records lock.
+For independent writes such as task logs, claims and changelog notes, it
+then releases the records locks before waiting for the publisher, fetching
+or pushing. Readers can see a local commit before it reaches the remote.
+Other independent writers can commit during the push. A crash in this gap
+leaves ordinary commits with `Records-Journal` trailers. Use `sync` to
+deliver them. Do not repeat the original mutation.
+
+Transfers, task closures, edits to task associations and `sync --both`
+take both publisher locks first, then hold both records locks through
+delivery. Reads and writes may have to wait through a paired push.
+Publishers serialize on `records-publish.lock` in each Git directory.
+Within each lock group, tasks come first.
 
 `--wait` sets one deadline for lock contention across the local transaction,
 publication and installation. Uncontended locks can still be taken after
@@ -547,31 +553,31 @@ including when another publisher has already sent the write. Unconfirmed
 publication exits 3.
 
 While waiting or publishing, a writer holds an advisory lock on
-`records-publishing-<journal-id>` inside the Git directory. A task publisher
-that encounters a queued transfer yields to it so the changelog can go
-first. If the transfer fails, the pending changelog still blocks task
-publication. An unlocked file left by a crash has no effect. `doctor`
-reports queued work without failing when every ahead commit has a live
-publisher and the checkout is not behind.
+`records-publishing-<journal-id>` inside the Git directory. An unlocked
+file left by a crash has no effect. `doctor` reports queued work without
+failing when every ahead commit has a live publisher and the checkout
+is not behind.
 
-Publishers validate the latest local state under shared records locks.
-They replay diverged commits in a temporary repository and recheck the
-local revisions and upstreams under exclusive locks before installing a
-changed checkout. A push sends the validated commit by ID. A paired push
-keeps that task commit even if another writer appends while the changelog
-is in flight. Reads use shared locks so they see both sides of a transfer
-together and detect a pending journal.
+An independent publisher checks the outgoing history, including commits
+left by earlier writers. It refuses to carry a pending archive, a new task
+association or a transfer with an unpublished companion. A plain `sync`
+with pending archives or links keeps both records locks and checks the
+companion against its upstream. Use `sync --both` when the stores need to
+advance together.
 
-When another writer advances the upstream branch, a rejected push can be
-retried once. The command reconciles the existing local commits with the
-fetched tip and validates the result before retrying. A rejected changelog
-push in a pair rebuilds both revisions together, including any later
-transfer. Once the changelog has landed, a task retry must also pass lint
-against that exact changelog revision. If it cannot, the command reports
-incomplete delivery. Concurrent task log appends keep both sides' lines in
-time order. Conflicting edits or deletions require manual resolution.
-Authentication errors, timeouts and server hook rejections do not trigger
-automatic retries.
+An independent publisher validates the latest local state under shared
+records locks, then sends the validated commit by ID. A stale push can
+be retried once. The command fetches outside the records locks, replays
+diverged commits in a temporary repository and rechecks local revisions
+and upstreams under lock before installing a changed checkout. Concurrent
+task log appends keep both sides' lines in time order. Conflicting edits
+or deletions require manual resolution. Authentication errors, timeouts
+and server hook rejections do not trigger automatic retries.
+
+A paired push stops on rejection. The local locks cannot exclude another
+clone. The publisher checks for movement of the companion remote across
+delivery and reports uncertainty if it changed. The two repositories
+cannot be updated atomically.
 
 **On exit 3, keep the local commit.** Repeating `new`, `log` or another
 mutation can duplicate a record. Check the reported task or entry and

@@ -1548,7 +1548,7 @@ def mutate_cross(tasks, changes, task_changes, change_changes, operation,
 @contextmanager
 def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
                  operation="read", unlocked=False, auto_recover=True,
-                 pending_wait=0.0):
+                 pending_wait=0.0, paired=False):
   """Hold ordered records locks, refusing or recovering a pending journal.
 
   A reader holds shared locks, so a journal it sees has no live writer:
@@ -1564,9 +1564,15 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
       validate_root(root, "tasks")
     else:
       validate_root(root, "changelog")
+  paired = paired or (len(writes) == 2 and operation != "recover")
   pending_since = None
   while True:
     with ExitStack() as local:
+      # A paired writer must never queue behind a publisher while holding
+      # the records locks that publisher needs for validation or install.
+      if paired:
+        local.enter_context(locks(roots, roots, wait, agent, operation,
+                                  publication=True))
       authoritative = local.enter_context(
         locks(roots, writes, wait, agent, operation, unlocked))
       journals = [read_journal(root) for root in roots]
@@ -1601,9 +1607,14 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
                              "--agent ID recover or agent-changelog --agent "
                              "ID recover explicitly", 5)
       elif not pending or not auto_recover:
-        # A publishing mutation ends the local phase at commit. Only
-        # reporting (no further checkout access) may follow it.
-        token = LOCAL_PHASE.set((local, wait, agent))
+        if not paired and operation == "sync" and len(roots) == 2:
+          from agent_records_publish import pending_dependency
+          other = changes if writes[0] == tasks else tasks
+          if pending_dependency(writes[0], other):
+            # Restart in publisher-first order, then re-read both stores.
+            paired = True
+            continue
+        token = LOCAL_PHASE.set((None if paired else local, wait, agent))
         try:
           yield authoritative
         finally:
@@ -1624,11 +1635,13 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
 
 
 def release_for_publication():
-  """End the caller's local transaction before waiting on any publisher."""
+  """Release ordinary writers. Paired writers already own both lock sets."""
   phase = LOCAL_PHASE.get()
   if phase is None:
     raise RecordsError("publication requires a local records transaction", 5)
   local, wait, agent = phase
+  if local is None:
+    return None
   local.close()
   if HELD_LOCKS.get():
     raise RecordsError("cannot publish inside another records lock", 5)

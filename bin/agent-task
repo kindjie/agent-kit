@@ -481,6 +481,7 @@ def main():
   inbox = pending = None
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
+                    paired=args.command == "close",
                     auto_recover=args.command != "recover") as authoritative:
     if not read and getattr(args, "task", None):
       # Unread messages for the writer, read before its own entry lands.
