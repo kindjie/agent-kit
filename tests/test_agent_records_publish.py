@@ -115,13 +115,13 @@ class PublishTest(RecordsFixture):
     self.assertEqual(proc.returncode, 0, output)
 
   @contextmanager
-  def gate(self, point, *args):
+  def gate(self, point, *args, command="agent-task"):
     parent, child = socket.socketpair()
     with parent, child:
       parent.settimeout(15)
       fd = child.fileno()
       proc = subprocess.Popen(
-        [sys.executable, "-c", GATED, str(fd), point, BIN / "agent-task",
+        [sys.executable, "-c", GATED, str(fd), point, BIN / command,
          "--agent", "agent-a", *args], pass_fds=(fd,), cwd=self.base,
         env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
       child.close()
@@ -170,6 +170,84 @@ class PublishTest(RecordsFixture):
 
   def test_paired_task_retry_after_local_commit(self):
     self.paired_race(reject="tasks")
+
+  def lint_remote_pair(self, tasks, changes):
+    env = self.env.copy()
+    for remote, key in ((tasks, "AGENT_TASKS_DIR"),
+                        (changes, "AGENT_CHANGELOG_DIR")):
+      fresh = self.base / ("fresh-" + remote.stem)
+      self.git(self.base, "clone", "-q", remote, fresh)
+      (fresh / ".records.lock").touch()
+      env[key] = str(fresh)
+    for command in ("agent-task", "agent-changelog"):
+      self.run_cmd(command, "lint", env=env)
+
+  def test_stale_changelog_rebuilds_pair_with_later_transfer(self):
+    source = self.task("new", "--title", "Source")
+    first = self.task("new", "--title", "First")
+    entry = self.entry(source)
+    note = self.entry(source, "unrelated")
+    tasks, _ = self.pair(self.tasks)
+    changes, peer = self.pair(self.changes)
+    self.policy()
+    with self.gate("send", "update", entry, "--transfer", first,
+                   "--reason", "first", command="agent-changelog") as paired:
+      # The publisher owns both publication locks, so the next two
+      # commands commit but time out before they can send anything.
+      self.failure("--wait", "0.1", "new", "--title", "Later")
+      path = next(self.tasks.glob("T-*-later.md"))
+      later = path.name.removesuffix("-later.md")
+      self.failure("--wait", "0.1", "update", entry, "--transfer", later,
+                   "--reason", "second", command="agent-changelog")
+      transfers = self.git(self.changes, "log", "-2",
+                           "--format=%(trailers:key=Records-Journal,valueonly)")
+      with (peer / note).open("a") as stream:
+        stream.write("Peer note\n")
+      self.git(peer, "commit", "-qam", "Advance changelog")
+      self.git(peer, "push", "-q")
+    self.finish(paired)
+    # Inspect real remote checkouts before any sync can repair a torn pair.
+    self.lint_remote_pair(tasks, changes)
+    self.assertIn("tasks: " + later, self.git(changes, "show", "HEAD:" + entry))
+    self.assertIn("Peer note", self.git(changes, "show", "HEAD:" + note))
+    self.assertEqual(len(set(transfers.split())), 2)
+    for remote in (tasks, changes):
+      history = self.git(remote, "log", "--format=%b")
+      for journal in transfers.split():
+        self.assertEqual(history.count(journal), 1)
+    for root, remote in ((self.tasks, tasks), (self.changes, changes)):
+      self.assertEqual(self.git(root, "rev-parse", "HEAD"),
+                       self.git(remote, "rev-parse", "HEAD"))
+      self.assertFalse(self.git(root, "status", "--porcelain"))
+
+  def test_task_retry_cannot_rely_on_unpublished_changelog_close(self):
+    source = self.task("new", "--title", "Source")
+    target = self.task("new", "--title", "Target")
+    other = self.task("new", "--title", "Other", "--claim")
+    entry = self.entry(source)
+    linked = self.entry(other, "linked")
+    tasks, peer = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy()
+    with self.gate("send", "update", entry, "--transfer", target,
+                   "--reason", "move", command="agent-changelog") as paired:
+      self.failure("--wait", "0.1", "close", linked, "--what", "removed",
+                   command="agent-changelog")
+      self.failure("--wait", "0.1", "close", other, "cancelled",
+                   "--reason", "finished")
+      self.task("log", source, "peer message", root=peer)
+    _, error = paired.communicate(timeout=15)
+    self.assertEqual(paired.returncode, 3, error)
+    self.assertIn("changelog: delivered", error)
+    self.assertIn("tasks: not delivered", error)
+    self.lint_remote_pair(tasks, changes)
+    self.assertIn("status: open", self.git(changes, "show", "HEAD:" + linked))
+    self.assertIn("peer message",
+                  self.git(tasks, "show", "HEAD:" + source + "-source.md"))
+    self.task("sync", "--both")
+    for root, remote in ((self.tasks, tasks), (self.changes, changes)):
+      self.assertEqual(self.git(root, "rev-parse", "HEAD"),
+                       self.git(remote, "rev-parse", "HEAD"))
 
   def test_queued_delivery_skips_redundant_push(self):
     task = self.task("new", "--title", "Example")

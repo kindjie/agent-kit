@@ -39,6 +39,10 @@ FIXED = (
 )
 LIVE = ("open", "in-progress", "in-review", "blocked")
 CLOSED = ("done", "cancelled", "abandoned", "superseded")
+LOG_PREFIX = re.compile(
+  r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) "
+  r"[A-Za-z0-9._@:-]{1,64}"
+  r"(?: -> [A-Za-z0-9._@:-]{1,64}(?:,[A-Za-z0-9._@:-]{1,64})*)?")
 
 
 def dependency_ids(value):
@@ -1391,14 +1395,12 @@ def lint_tasks(root, changes=None, overrides=None):
       paths.pop(relative, None)
     else:
       paths[relative] = root / relative
-  virtual = list(paths.values())
-  def read_current(path):
-    relative = path.relative_to(root).as_posix()
-    return read_task(path, overrides.get(relative))
-
-  for path in sorted(virtual):
+  relations = {}
+  for relative, path in sorted(paths.items()):
     try:
-      fields, _, body = read_current(path)
+      fields, _, body = read_task(path, overrides.get(relative))
+      relations.setdefault(fields["id"], []).append(
+        (path, comma(fields.get("related", ""))))
       for key in ORDER:
         if key not in fields and key not in OPTIONAL:
           errors.append(str(path) + ": missing " + key)
@@ -1473,32 +1475,30 @@ def lint_tasks(root, changes=None, overrides=None):
         if not re.fullmatch(r"(?:pr|ref|doc):.+", link):
           errors.append(str(path) + ": invalid link")
       for line in log_lines(body):
-        prefix, separator, message = line[2:].partition(" -- ")
-        match = re.fullmatch(
-          r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) "
-          r"[A-Za-z0-9._@:-]{1,64}"
-          r"(?: -> [A-Za-z0-9._@:-]{1,64}"
-          r"(?:,[A-Za-z0-9._@:-]{1,64})*)?", prefix)
-        if not separator or not message or not match:
+        # Validate the prefix without copying the entire message twice.
+        end = line.find(" -- ", 2)
+        match = LOG_PREFIX.fullmatch(line, 2, end) if end >= 0 else None
+        if not match or end + 4 == len(line):
           errors.append(str(path) + ": invalid log line")
         else:
           try:
             parse_time(match.group(1))
           except RecordsError:
             errors.append(str(path) + ": invalid log timestamp")
-      for related in comma(fields.get("related", "")):
-        try:
-          matches = [p for p in virtual
-                     if p.name.startswith(related + "-")]
-          if len(matches) != 1:
-            raise RecordsError("missing related task", 1)
-          other, _, _ = read_current(matches[0])
-          if fields["id"] not in comma(other.get("related", "")):
-            errors.append(str(path) + ": asymmetric related")
-        except RecordsError:
-          errors.append(str(path) + ": missing related task")
     except (RecordsError, KeyError) as exc:
       errors.append(str(path) + ": " + str(exc))
+  # Resolve links against the same post-edit view, including archived tasks.
+  # Keep duplicates visible without scanning every filename for each link.
+  for ident, sources in relations.items():
+    for path, links in sources:
+      for related in links:
+        matches = relations.get(related, ())
+        if len(matches) != 1:
+          errors.append(str(path) + ": missing related task")
+          continue
+        _, reverse = matches[0]
+        if ident not in reverse:
+          errors.append(str(path) + ": asymmetric related")
   # Iterative traversal keeps long dependency chains independent of recursion.
   visited = set()
   active = set()

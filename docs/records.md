@@ -559,16 +559,19 @@ They replay diverged commits in a temporary repository and recheck the
 local revisions and upstreams under exclusive locks before installing a
 changed checkout. A push sends the validated commit by ID. A paired push
 keeps that task commit even if another writer appends while the changelog
-is in flight. Reads still use
-shared locks so they see both sides of a transfer together and detect a
-pending journal.
+is in flight. Reads use shared locks so they see both sides of a transfer
+together and detect a pending journal.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
-fetched tip and validates the result before retrying. Concurrent task log
-appends keep both sides' lines in time order. Conflicting edits or deletions
-require manual resolution. Authentication errors, timeouts and server hook
-rejections do not trigger automatic retries.
+fetched tip and validates the result before retrying. A rejected changelog
+push in a pair rebuilds both revisions together, including any later
+transfer. Once the changelog has landed, a task retry must also pass lint
+against that exact changelog revision. If it cannot, the command reports
+incomplete delivery. Concurrent task log appends keep both sides' lines in
+time order. Conflicting edits or deletions require manual resolution.
+Authentication errors, timeouts and server hook rejections do not trigger
+automatic retries.
 
 **On exit 3, keep the local commit.** Repeating `new`, `log` or another
 mutation can duplicate a record. Check the reported task or entry and
@@ -582,8 +585,9 @@ agent-changelog --agent helper sync
 
 A transfer can commit in both repositories. The changelog publishes first.
 The two pushes are separate. If only the task push failed, sync tasks.
-If neither side was delivered, sync both together. A repository with
-pushing disabled never publishes its local commits.
+If neither side was delivered or newer linked edits are pending locally,
+sync both together. A repository with pushing disabled never publishes
+its local commits.
 
 ### Sync linked changes together
 

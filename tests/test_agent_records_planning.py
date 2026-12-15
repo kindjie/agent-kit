@@ -58,6 +58,40 @@ class PlanningTest(RecordsFixture):
       self.assertIn("invalid log timestamp",
                     self.run_cmd("agent-task", "lint", code=1))
 
+  def test_log_lint_checks_prefix_and_requires_message(self):
+    task = self.task()
+    path = next(self.tasks.glob(task + "-*.md"))
+    original = path.read_text() + "- 2024-02-29 12:00:00 +0000 "
+    path.write_text(original + "agent-a -> b,c -- text -- more\n")
+    self.run_cmd("agent-task", "lint")
+    for line in ("agent-a -- ", "agent-a", "agent-a -> b,,c -- text",
+                 "agent-a -> b, -- text", "a" * 65 + " -- text"):
+      path.write_text(original + line + "\n")
+      self.assertIn("invalid log line",
+                    self.run_cmd("agent-task", "lint", code=1))
+
+  def test_related_lint_requires_one_reciprocal_target(self):
+    first = self.task("First")
+    second = self.task("Second", "--claim")
+    self.command("link", first, "--related", second)
+    self.command("close", second, "cancelled", "--reason", "finished")
+    self.run_cmd("agent-task", "lint")
+    path = next((self.tasks / "archive").glob(second + "-*.md"))
+    original = path.read_text()
+    path.write_text(original.replace("related: " + first, "related: "))
+    self.assertIn("asymmetric related",
+                  self.run_cmd("agent-task", "lint", code=1))
+    path.write_text(original)
+    duplicate = path.with_name(second + "-duplicate.md")
+    duplicate.write_text(original)
+    errors = self.run_cmd("agent-task", "lint", code=1)
+    self.assertIn("duplicate task ID", errors)
+    self.assertIn("missing related task", errors)
+    duplicate.unlink()
+    path.unlink()
+    self.assertIn("missing related task",
+                  self.run_cmd("agent-task", "lint", code=1))
+
   def test_invalid_graph_does_not_change_records(self):
     first = self.task("First")
     second = self.task("Second", "--depends-on", first)

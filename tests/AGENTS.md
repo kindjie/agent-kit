@@ -796,9 +796,12 @@ replay, a second writer can commit before publication finishes, and a killed
 or timed-out publisher leaves a commit that sync delivers once. It also
 checks that unrelated lint errors still prevent a task commit. Socket
 barriers exercise paired sends and retries, queued transfers, delivery by
-another publisher and drift during doctor. A virtual clock checks the
-shared lock deadline. The planning suite checks log timestamp parsing,
-including hour 24 and invalid offset minutes. Check that the installer
+another publisher and drift during doctor. Lint fresh clones of both
+remotes before any repair sync. Cover a newer transfer to a fresh task
+during a rejected changelog push and an unpublished close during a
+rejected task push. A virtual clock checks the shared lock deadline.
+The planning suite checks reciprocal links, log prefixes and timestamp
+parsing, including hour 24 and invalid offset minutes. Check that the installer
 accepts drift alone and still reports setup failures.
 
 ```bash

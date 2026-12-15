@@ -258,6 +258,14 @@ def candidate(stack, root, kind, head, tip, timeout):
   base = output.strip()
   if base == tip:
     return root
+  work = checkout(stack, root, tip)
+  if base != head:
+    replay(root, work, kind, base, head, tip, timeout)
+  return work
+
+
+def checkout(stack, root, tip):
+  """Materialize exactly one revision for replay or paired validation."""
   work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
   # Only immutable Git objects are shared. Refs, index, checkout and
   # configuration live in the private temporary repository.
@@ -268,8 +276,6 @@ def candidate(stack, root, kind, head, tip, timeout):
   git(work, "init", "--template=", "--object-format=" + fmt, "-q")
   git(work, "config", "core.hooksPath", str(work / ".git/hooks"))
   git(work, "checkout", "-q", "--detach", tip)
-  if base != head:
-    replay(root, work, kind, base, head, tip, timeout)
   return work
 
 
@@ -442,9 +448,14 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
         if any(journal_path(r).exists() for r in roots):
           raise RecordsError("pending journal needs recovery", 5)
         proposed = views.copy()
+        delivered = {}
         for side in active:
-          if retry and side not in batch:
+          if side not in batch:
+            # The changelog was already accepted. A later local edit
+            # cannot justify a task update on the remote.
             side.guard(pinned=True)
+            if oid(side.root) != side.proposed:
+              delivered[side.kind] = checkout(stack, side.root, side.proposed)
           else:
             side.guard(refresh=True, ident=ident)
         for side in batch:
@@ -457,21 +468,25 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
             push_enabled(push, views["changelog"])):
           check_changelog_first(batch[0], views["changelog"])
         validate(proposed, None if reconcile else kind)
+        if delivered:
+          # Both the checkout left by install and the pair sent upstream
+          # must lint, even when their changelogs differ.
+          validate({**proposed, **delivered})
         if all(side.head == side.proposed for side in batch):
           for side in active:
-            side.guard(pinned=retry and side not in batch)
+            side.guard(pinned=side not in batch)
           code = 3
           return
         # Recheck the entire validated pair across the lock transition,
         # including any read-only companion used for link validation.
         companion = {r: oid(r) for r in roots
-                     if not any(side.root == r for side in active)}
+                     if not any(side.root == r for side in batch)}
       with locks(roots, writers, wait, agent, "install"):
         if (any(journal_path(r).exists() for r in roots) or
             any(oid(r) != head for r, head in companion.items())):
           raise RecordsError("records changed before installation", 5)
         for side in active:
-          side.guard(pinned=retry and side not in batch)
+          side.guard(pinned=side not in batch)
         # Install both together before exposing either checkout to
         # readers. A timeout after acceptance leaves the exact commit.
         code = 5
@@ -495,7 +510,9 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
               with locks(roots, wait=wait):
                 side.guard(pinned=True)
             if not side.send(push_timeout, retry=True):
-              prepare([side], retry=True)
+              # Rebuild every unsent side together. A stale changelog
+              # retry can pick up a transfer to a newly allocated task.
+              prepare(active[index:], retry=True)
               side.send(push_timeout, retry=False)
           return
       except QueuedTransfer as transfer:
