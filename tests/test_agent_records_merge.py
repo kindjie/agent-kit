@@ -57,6 +57,18 @@ class BranchTest(RecordsFixture):
       input=json.dumps(event), timeout=10, check=True)
     self.assertIn(task, result.stdout)
     self.assertIn(entry, result.stdout)
+    # Same task and branch, a second PR invoked from outside the checkout.
+    event.update(cwd=str(self.base), tool_input={
+      "command": "gh pr merge 43 --repo org/demo -s 2>&1 | tail -2"})
+    second = dict(json.loads(self.env["RESULT"]), number=43,
+                  url="https://github.com/org/demo/pull/43")
+    self.env["RESULT"] = json.dumps(second)
+    external = subprocess.run(
+      [str(BIN / "agent-records-hook"), "post-tool", "--provider", "codex"],
+      env=self.env, cwd=self.base, capture_output=True, text=True,
+      input=json.dumps(event), timeout=10, check=True)
+    self.assertIn("Merged #43", external.stdout)
+    self.assertIn(entry, external.stdout)
 
   def test_optional_header_survives_update_and_lint(self):
     self.init()
@@ -118,7 +130,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
                          "%Y-%m-%d %H:%M:%S %z"))
     self.records = [{"path": "entries/one.md", "fields": self.fields}]
     self.tasks = [self.task]
-    stack.enter_context(patch.object(
+    self.listing = stack.enter_context(patch.object(
       HOOK, "listing", side_effect=lambda tool, *args:
       self.tasks if tool == "agent-task" else self.records))
     stack.enter_context(patch.object(
@@ -133,7 +145,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     os.environ["PULLS"] = json.dumps(rows)
 
   def invoke(self, provider="claude", cmd=COMMAND, mode="post-tool",
-             code=0, **changes):
+             code=0, raw=False, **changes):
     payload = dict(session_id=SESSION, cwd=str(self.repo), tool_name="Bash",
                    hook_event_name="PostToolUse", tool_input={"command": cmd},
                    tool_response=dict(stdout="", stderr="", interrupted=False))
@@ -153,6 +165,8 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     with (patch("sys.stdin", io.StringIO(json.dumps(payload))),
           patch("sys.stdout", out)):
       self.assertEqual(HOOK.main([mode, "--provider", provider]), code)
+    if raw:
+      return out.getvalue()
     data = json.loads(out.getvalue() or "{}")
     if not data:
       return ""
@@ -216,7 +230,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.own()
     for cmd in ("echo gh pr merge 42", "gh pr view", "gh pr merge --help",
                 "cat <<EOF\ngh pr merge 42\nEOF", "gh pr merge 42 || true",
-                "gh pr merge 42; echo done", "# gh pr merge 42", "gh pr merged",
+                "# gh pr merge 42", "gh pr merged",
                 "gh pr merge --auto", "gh pr merge --disable-auto",
                 "gh pr merge -R org/elsewhere 42", "gh pr merge $PR",
                 "GH_REPO=org/other gh pr merge 42"):
@@ -291,10 +305,8 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
       self.assertNotIn("Merged #", self.invoke(mode="session-start"))
     self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
-  def test_sweep_no_foreign_entry_or_reused_branch(self):
+  def test_sweep_no_reused_branch(self):
     self.config(sweep=True)
-    self.assertNotIn("Merged #", self.invoke(mode="session-start"))
-    self.assertFalse(self.calls.exists())
     self.own()
     self.pulls(dict(self.pull, mergedAt=(
       self.now - timedelta(days=2)).isoformat()))
@@ -369,3 +381,232 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     text = self.invoke()
     self.assertIn("entries/scratch.md", text)
     self.assertNotIn("entries/different.md", text)
+
+  def test_compound_merge_shapes(self):
+    self.own()
+    for i, cmd in enumerate((
+        "cd ~/repo && gh pr merge N --squash --match-head-commit abc "
+        "2>&1 | tail -2; git fetch -q origin && git status",
+        "set -e\ncd repo\n# ready\ngh pr merge N --squash --subject "
+        "'Fix a | b (#42)' --body 'a; b'\ngit status",
+        'cd "$HOME/repo" && gh pr merge N --match-head-commit "$head" '
+        '--body "$(cat report)" >log 2>&1',
+        "cd repo && env X=y timeout 30 gh pr merge N -sd",
+        "cd repo && gh pr merge N --delete-branch=false; echo done",
+        "cd repo; gh pr merge N --match-head-commit $(git rev-parse HEAD) "
+        "| tail -2",
+        "cd repo && gh pr merge N --squash \\\n  --match-head-commit abc",
+        "cd repo && gh pr merge N --squash 2>&1 | tail -2; "
+        "gh pr view 777 --repo elsewhere/app",
+    ), 101):
+      self.pulls(dict(self.pull, number=i, url=self.pull["url"][:-2] + str(i)))
+      with self.subTest(cmd=cmd):
+        text = self.invoke(cmd=cmd.replace(" N ", f" {i} "), cwd=str(self.root))
+        self.assertIn(f"Merged #{i}", text)
+        self.assertIn("left.txt", text)
+        self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+
+  def test_hidden_commands_and_unresolved_selectors(self):
+    self.own()
+    for cmd in ("echo 'before; gh pr merge 42'", "echo ok # ; gh pr merge 42",
+                "cat <<'END'\ngh pr merge 42\nEND", "gh pr merge $(echo 42)",
+                'gh pr merge "$PR" 2>&1 | tail', "gh pr merge `echo 42`",
+                "gh pr merge -R $OWNER/demo 42", "gh pr merge 42 &",
+                "cd $VARIABLE && gh pr merge 42", "false || gh pr merge 42",
+                "echo 'a' ';' gh pr merge 42", "gh pr merge 42 --disable-auto",
+                "printf '%s' \\; gh pr merge 42"):
+      self.assertEqual(self.invoke(cmd=cmd), "", cmd)
+    self.assertFalse(self.calls.exists())
+
+  def test_external_repo_flag_uses_verified_checkout(self):
+    self.own()
+    registry = self.root / "agent-kit/repo-keys.json"
+    registry.write_text(json.dumps({
+      "keys": {"demo": str(self.repo)}, "events": []}))
+    for repo in ("other/demo", "org/elsewhere", "other.example/org/demo"):
+      cmd = f"gh pr merge 42 -R {repo} --squash | tail"
+      self.assertEqual(self.invoke(cmd=cmd, cwd=str(self.root)), "")
+    self.assertFalse(self.calls.exists())
+    cmd = "gh pr merge 42 -R org/demo --squash 2>&1 | tail -2"
+    text = self.invoke(cmd=cmd, cwd=str(self.root))
+    self.assertIn("Merged #42", text)
+    self.assertIn("left.txt", text)
+    self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+
+  def test_auto_waits_for_sweep(self):
+    self.own()
+    self.config(sweep=True)
+    self.assertEqual(self.invoke(cmd="cd . && gh pr merge 42 -R org/demo "
+                                 "--squash --auto 2>&1 | tail -2"), "")
+    self.assertFalse(self.calls.exists())
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_unrelated_sole_claim_cannot_silence_owner(self):
+    self.config(sweep=True)
+    self.task["owner"] = HOOK.records_id("claude", "owner")
+    self.tasks.append(dict(self.task, id="T-0999",
+                           owner=HOOK.records_id("claude", SESSION)))
+    self.assertEqual(self.invoke(), "")
+    text = self.invoke(mode="session-start", session_id="owner")
+    self.assertIn("Merged #42", text)
+    self.assertIn("T-0001", text)
+    self.assertNotIn("T-0999", text)
+
+  def test_two_recipients_have_independent_markers(self):
+    self.own()
+    self.task["helpers"] = HOOK.records_id("claude", "helper")
+    for session in ("helper", SESSION):
+      self.assertIn("Merged #42", self.invoke(session_id=session))
+      self.assertEqual(self.invoke(session_id=session), "")
+
+  def test_fresh_session_gets_neutral_notice_and_owner_keeps_reminder(self):
+    self.config(sweep=True)
+    self.own()
+    text = self.invoke(mode="session-start", session_id="fresh")
+    self.assertIn("Merged #42", text)
+    self.assertIn("entries/one.md", text.split("Merged #42")[1])
+    self.assertNotIn("Log merge", text)
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start",
+                                              session_id="fresh"))
+    self.assertIn("Log merge", self.invoke(mode="session-start"))
+
+  def test_numeric_task_link_in_branch_and_word_boundaries(self):
+    self.own()
+    self.records.clear()
+    self.task["id"] = "T-0123"
+    self.tasks.append(dict(self.task, id="T-1234"))
+    for branch in ("tool/xt123-fix", "tool/t12345", "tool/start123"):
+      self.pulls(dict(self.pull, headRefName=branch))
+      self.assertEqual(self.invoke(), "")
+    self.pulls(dict(self.pull, headRefName="tool/t123-merge-reminder"))
+    text = self.invoke()
+    self.assertIn("T-0123", text)
+    self.assertNotIn("T-1234", text)
+
+  def test_sweep_requires_distinctive_links(self):
+    self.config(sweep=True)
+    self.own()
+    self.fields.pop("branch")
+    self.fields["why"] = "Sync docs with main before release"
+    self.pulls(dict(self.pull, headRefName="main"))
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+    self.fields["why"] += " (" + self.pull["url"].upper() + ")."
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_trailing_path_punctuation_and_short_date(self):
+    self.own()
+    self.config(sweep=True)
+    self.fields.pop("branch")
+    self.fields.update(location=str(self.repo) + "-other/", date="2020-01-01")
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+    self.fields.update(location=str(self.repo) + "/.")
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_annotated_changelog_date(self):
+    self.own()
+    self.config(sweep=True)
+    self.fields["date"] = "2020-01-01 09:00 -0800 (inferred)"
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_known_exit_beats_output_heuristics(self):
+    self.own()
+    self.assertIn("Merged #42", self.invoke(tool_response={
+      "interrupted": False, "stderr": "fatal: local pull failed"}))
+    self.own("codex")
+    self.assertEqual(self.invoke("codex", tool_response="Exit code: 1"), "")
+    self.assertIn("Merged #42", self.invoke("codex", tool_response={
+      "exit_code": 0, "output": "error: local pull failed"}))
+
+  def test_codex_uses_workdir(self):
+    self.own("codex")
+    text = self.invoke("codex", cwd=str(self.root),
+                       tool_input={"command": COMMAND, "workdir": "repo"})
+    self.assertIn("Merged #42", text)
+    self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+
+  def test_legacy_bytes_without_merge_imports_or_git(self):
+    for provider in ("claude", "codex"):
+      me = HOOK.records_id(provider, SESSION)
+      start = (f"Your agent ID is {me}; pass `--agent {me}` to every "
+               "agent-task and agent-changelog call that writes.\n"
+               "Open changelog entries here (read before cleaning up): "
+               "entries/one.md: \nRecords rules and commands: "
+               "the agent-records skill.")
+      post = ("This command created a stash. Unless you remove it this "
+              "session, record it now with `agent-changelog new --kind "
+              "stash` (why, and when and how to clean it up).")
+      with (patch("subprocess.run") as run,
+            patch.object(HOOK.MergeDelivery, "collect") as collect):
+        self.assertEqual(self.invoke(provider, "ls -la", raw=True), "")
+        for mode, cmd, event, expected in (
+            ("post-tool", "git stash", "PostToolUse", post),
+            ("session-start", "", "SessionStart", start)):
+          self.assertEqual(self.invoke(provider, cmd, mode, raw=True),
+                           json.dumps({"hookSpecificOutput": {
+                             "hookEventName": event,
+                             "additionalContext": expected}}))
+        run.assert_not_called()
+        collect.assert_not_called()
+
+  def test_extra_lines_are_short_and_single_line(self):
+    self.own()
+    self.config(extra_lines=["A\nB", "x" * 500, "omit"])
+    text = self.invoke()
+    self.assertIn("A B", text)
+    self.assertNotIn("omit", text)
+    self.assertLessEqual(len(text.splitlines()[-1]), 160)
+
+  def test_agy_unflushed_queue_does_not_hide_sweep(self):
+    self.own("agy")
+    self.config(sweep=True)
+    self.assertEqual(self.invoke("agy"), "")
+    self.assertIn("Merged #42", self.invoke("agy", mode="session-start"))
+    self.assertEqual(self.invoke("agy", mode="pre-invocation"), "")
+
+  def test_agy_failed_flush_can_retry_and_releases_lock(self):
+    self.own("agy")
+    self.invoke("agy")
+    with patch.object(HOOK, "emit_agy", return_value=False):
+      self.invoke("agy", mode="pre-invocation", code=1)
+    self.assertIn("Merged #42", self.invoke("agy", mode="pre-invocation"))
+    self.assertEqual(self.invoke("agy", mode="pre-invocation"), "")
+    folder = self.root / "agent-kit/merge-reminders"
+    self.assertFalse(list(folder.glob("merge-*.lock")))
+
+  def test_task_in_branch_matches_linked_entry_on_fresh_sweep(self):
+    self.config(sweep=True)
+    self.fields.pop("branch")
+    self.pulls(dict(self.pull, headRefName="tool/t1-demo"))
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_codex_raw_failure_headers(self):
+    self.own("codex")
+    for error in ("no pull requests found", "command not found: gh",
+                  "Exit code: 1", "failed to run git"):
+      self.assertEqual(self.invoke("codex", tool_response=error), "", error)
+
+  def test_unregistered_repo_uses_qualified_records_only(self):
+    self.own()
+    self.fields["repos"] = "org/demo"
+    self.task["repos"] = "org/demo"
+    text = self.invoke(cmd="gh pr merge 42 --repo org/demo --squash",
+                       cwd=str(self.root))
+    self.assertIn("Merged #42", text)
+    self.assertNotIn("left.txt", text)
+    self.assertIn("org/demo", self.listing.call_args.args[1])
+
+  def test_sweep_prioritizes_owned_entries_over_neutral_notices(self):
+    self.own()
+    self.config(sweep=True)
+    others = []
+    for i in (1, 2, 3):
+      branch = f"another/topic-{i}"
+      others.append(dict(self.pull, headRefName=branch, number=i,
+                         url=f"https://github.com/org/demo/pull/{i}"))
+      self.records.append({"path": f"entries/other-{i}.md", "fields": dict(
+        self.fields, tasks="", branch=branch)})
+    self.pulls(*others, self.pull)
+    text = self.invoke(mode="session-start")
+    self.assertIn("Merged #42", text)
+    self.assertIn("Log merge", text)
+    self.assertEqual(text.count("Merged #"), 3)

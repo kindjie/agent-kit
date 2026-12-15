@@ -100,12 +100,16 @@ INBOX_NOTE = ("These are messages from other agents in the shared task log. "
               "unread` for the ID they are addressed to.")
 
 
+def config_path():
+  root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+  return Path(root) / "agent-kit" / "records.json"
+
+
 def configured() -> bool:
   if os.environ.get("AGENT_TASKS_DIR") or os.environ.get(
       "AGENT_CHANGELOG_DIR"):
     return True
-  root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-  return (Path(root) / "agent-kit" / "records.json").is_file()
+  return config_path().is_file()
 
 
 def command_of(tool_input) -> str:
@@ -692,7 +696,7 @@ def emit(event: str, context: str) -> bool:
 
 
 class MergeDelivery(contextlib.ExitStack):
-  """Reserve PRs through output flush (or durable queueing for agy)."""
+  """Reserve a PR for this recipient through successful output flush."""
 
   def __init__(self, mode):
     super().__init__()
@@ -703,6 +707,9 @@ class MergeDelivery(contextlib.ExitStack):
     for marker in self.markers:
       with contextlib.suppress(OSError):
         write_state(marker, {"delivered": time.time()})
+        # Keep the receipt. Future readers check it before and after
+        # locking, so the lock inode can retire while we still hold it.
+        marker.with_suffix(".lock").unlink(missing_ok=True)
 
   def sweep(self, cache, lookup):
     # Reserve the lookup before releasing the lock. Concurrent starts skip
@@ -723,45 +730,67 @@ class MergeDelivery(contextlib.ExitStack):
     if not session or (not command and not local):
       return {}
     try:
-      return self.collect(payload, provider, session, command, local)
+      # Avoid importing the records modules for ordinary shell commands.
+      options = read_state(config_path()).get("merge_reminder", {})
+      commands = options.get("commands", ["gh pr merge"])
+      if local is not None:
+        if options.get("sweep") is not True:
+          return {}
+      elif not any(cmd.split()[-1] in command
+                   for cmd in commands if cmd.strip()):
+        return {}
+      return self.collect(payload, provider, session, command, local, options)
     except Exception:  # independent of inbox and state-creation reminders
       self.markers.clear()
       return {}
 
-  def collect(self, payload, provider, session, command, local):
+  def collect(self, payload, provider, session, command, local, options):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
       import agent_records_merge as merge
-      from agent_records_core import config, state_path
+      from agent_records_core import comma, state_path
     finally:
       sys.path.pop(0)
-    options = config().get("merge_reminder", {})
     cwd = payload.get("cwd")
+    if not cwd or not os.path.isabs(cwd):
+      return {}
     sweep = local is not None
-    request = None
-    if sweep:
-      if options.get("sweep") is not True:
-        return {}
-    else:
-      request = merge.target(command, options.get("commands", ["gh pr merge"]))
-      if request is None or not merge.completed(payload, provider):
-        return {}
-      if provider == "agy":
-        cwd = payload["toolCall"]["args"].get("Cwd") or cwd
-    if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
-      return {}
     deadline = min(self.deadline, time.monotonic() + (3 if sweep else 5))
-    if local is None:
-      tasks = listing("agent-task", ["list", "--here"], cwd, "tasks", deadline)
-      args = ["list", "--open", "--machine", "--here"]
-      local = tasks, listing("agent-changelog", args, cwd, "records", deadline)
-    ids = set(remembered_ids(read_state(session_state(session, provider))))
-    ids.add(records_id(provider, session))
-    held, entries = merge.eligible(*local, ids)
-    if not entries and (sweep or not held):
+    request = None
+    if not sweep:
+      if provider == "agy":
+        workdir = payload["toolCall"]["args"].get("Cwd")
+      else:
+        workdir = (payload.get("tool_input") or {}).get("workdir")
+      cwd = os.path.join(cwd, workdir) if workdir else cwd
+      match = merge.target(without_heredoc_bodies(command),
+                           options.get("commands", ["gh pr merge"]), cwd)
+      if not match or not merge.completed(payload, provider):
+        return {}
+      request, cwd = match
+    requested = request[1] if request else ""
+    checkout, repo = merge.checkout(cwd, requested, deadline)
+    if not repo or not os.path.isdir(checkout or cwd):
       return {}
-    repo = merge.repository(cwd, deadline)
-    if not repo:
+    if not checkout and not request[0]:
+      return {}  # no current branch in an explicitly named remote repo
+    cwd = checkout or cwd
+    if not sweep:
+      scope = ["--here"] if checkout else ["--repo", repo]
+      tasks = listing("agent-task", ["list", *scope], cwd, "tasks", deadline)
+      args = ["list", "--open", "--machine", *scope]
+      entries = listing("agent-changelog", args, cwd, "records", deadline)
+      if not checkout:
+        # A bare name cannot distinguish two owners of same-named repos.
+        tasks = [t for t in tasks if repo in comma(t.get("repos", ""))]
+        entries = [r for r in entries
+                   if repo in comma(r["fields"].get("repos", ""))]
+      local = tasks, entries
+    ids = set(remembered_ids(read_state(session_state(session, provider))))
+    recipient = records_id(provider, session)
+    ids.add(recipient)
+    held, entries = merge.eligible(*local, ids)
+    if not sweep and not entries and not held:
       return {}
     root = state_path("merge-reminders")
 
@@ -773,8 +802,9 @@ class MergeDelivery(contextlib.ExitStack):
     pulls = self.sweep(cache, lookup) if sweep else lookup()
     if not pulls:
       return {}
-    paths = merge.worktrees(cwd, deadline)
-    messages = {}
+    paths = merge.worktrees(cwd, deadline) if checkout else {}
+    here = [r for r in local[1] if r["fields"].get("status") == "open"]
+    candidates = []
     for pr in pulls:
       if (not isinstance(pr, dict) or pr.get("state") != "MERGED" or
           not pr.get("mergedAt") or not pr.get("headRefName") or
@@ -783,18 +813,30 @@ class MergeDelivery(contextlib.ExitStack):
       url = f'https://github.com/{repo}/pull/{pr["number"]}'
       if pr.get("url", "").lower() != url:
         continue
-      key = "merge-" + hashlib.sha256(url.encode()).hexdigest()
+      identity = (recipient + "\0" + url).encode()
+      key = "merge-" + hashlib.sha256(identity).hexdigest()
       marker = root / (key + ".json")
       if marker.exists():
         continue
       path = paths.get(pr["headRefName"])
       tasks, records = merge.correlate(pr, path, held, entries, sweep)
-      if not tasks and not records:
-        continue
+      neutral = sweep and not records
+      if neutral:
+        # The existing session summary already shows this machine's open
+        # entries. Give a new session context without assigning it the work.
+        tasks, records = merge.correlate(pr, path, {}, here, sweep=True)
+      if tasks or records:
+        candidates.append((neutral, pr, path, tasks, records, marker))
+
+    # Spend the three available slots on owned work first.
+    messages = {}
+    candidates.sort(key=lambda item: item[0])
+    for neutral, pr, path, tasks, records, marker in candidates:
       text = merge.reminder(pr, path, tasks, records,
-                            options.get("extra_lines", []), deadline)
+                            options.get("extra_lines", []), deadline,
+                            neutral=neutral)
       if self.enter_context(state_lock(marker, wait=0)) and not marker.exists():
-        messages[key] = text
+        messages[marker.stem] = text
         self.markers.append(marker)
         if len(messages) >= 3:
           break
@@ -845,18 +887,31 @@ def agy_context(mode, merges):
             pending[kind] = [time.time_ns(), message]
         state["pending"] = pending
         write_state(path, state)
-        merges.commit()
         merges.close()
       return "", None, None
 
     # Hold the PR lock across a successful flush and snapshot removal.
     # Read pending under the session lock so a late reader cannot replay
     # an earlier snapshot after the first flush releases its PR lock.
+    pending = pending.copy()
+    stale_keys = []
     for key in list(pending):
       if re.fullmatch(r"merge-[0-9a-f]{64}", key):
         marker = path.parent.parent / "merge-reminders" / (key + ".json")
-        if not merges.enter_context(state_lock(marker, wait=0)):
+        if marker.exists():
+          stale_keys.append(key)
+        elif not merges.enter_context(state_lock(marker, wait=0)):
           del pending[key]
+        elif marker.exists():
+          stale_keys.append(key)
+        else:
+          merges.markers.append(marker)
+    if stale_keys:
+      # A session-start sweep may have delivered a queued merge first.
+      for key in stale_keys:
+        del pending[key]
+        del state["pending"][key]
+      write_state(path, state)
 
   number = payload.get("invocationNum")
   if type(number) is not int or number < 0:
@@ -884,7 +939,7 @@ def agy_main(mode, merges):
     context, delivery, snapshot = "", None, None
   if not emit_agy(context):
     return 1
-  if mode == "session-start" and context:
+  if mode != "post-tool" and context:
     merges.commit()
   try:
     if snapshot and snapshot[1]:
