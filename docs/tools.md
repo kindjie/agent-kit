@@ -39,6 +39,7 @@
 | `delegation` | Deciding whether to delegate, to which agent, at what effort |
 | `delivery-evidence` | Deciding what CI evidence should gate delivery |
 | `design-documents` | Deciding whether a design document is warranted |
+| `meta-coordinator` | Coordinating several lanes across sessions |
 | `preview-markdown` | Previewing and visually validating Markdown |
 | [`review-sheet`](../skills/review-sheet/SKILL.md) | Requesting and processing a person's structured review of many items |
 | `profiling` | Collecting or reading a performance profile, CPU, GPU or Wasm |
