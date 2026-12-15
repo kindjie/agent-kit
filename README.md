@@ -345,6 +345,7 @@ They supply defaults and respect your instructions.
 | Coordinate delegated work across sessions | [meta-coordinator][] |
 | Validate and deliver a change | [testing-requirements](skills/testing-requirements/SKILL.md), [commit](skills/commit/SKILL.md), [pull-requests](skills/pull-requests/SKILL.md) |
 | Judge evidence and preserve decisions | [verification-systems](skills/verification-systems/SKILL.md), [delivery-evidence](skills/delivery-evidence/SKILL.md), [repository-records](skills/repository-records/SKILL.md) |
+| Audit shared rules | [standing-rules](skills/standing-rules/SKILL.md) |
 | Preview Markdown locally | [preview-markdown](skills/preview-markdown/SKILL.md); its command needs `uv` |
 
 [meta-coordinator]: skills/meta-coordinator/SKILL.md

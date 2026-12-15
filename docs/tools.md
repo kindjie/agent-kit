@@ -48,5 +48,6 @@
 | `agent-records` | Tracking work and lasting machine state with `agent-task` and `agent-changelog` |
 | `estimate-agent-work` | Sizing tracked work and identifying useful decomposition |
 | `repository-records` | Creating changelogs, decisions, ADRs or incident records |
+| `standing-rules` | Writing, auditing and retiring rules for agents |
 | `testing-requirements` | Designing or changing a test strategy |
 | `verification-systems` | Judging whether a green check means the work happened |
