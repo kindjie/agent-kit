@@ -547,28 +547,30 @@ The optional `records.json` section has these public defaults.
 }
 ```
 
-- `commands` lists literal prefixes with GitHub CLI merge argument syntax.
-  Use `[]` to disable direct reminders. The hook looks for the first
-  supported foreground merge in a command chain, including multiline
-  commands, redirects and trailing pipes. Prefer an explicit PR number.
-  The hook never evaluates shell expressions. It skips dynamic selectors,
-  unknown flags, background jobs, subshells and uncertain control flow
-  such as conditionals and loops. A recent merge alone cannot prove that
-  a conditional command or directory change ran. A literal directory
-  change followed by `&&` is supported. With no selector only the branch
-  current after the command is visible. With `--auto`, the hook checks
-  once at command completion. If the PR is still open, the optional
-  sweep can pick it up later. The hook ignores `--disable-auto`.
+- `commands` enables direct reminders when it contains `gh pr merge`.
+  Use `[]` to disable them. Only a single, unconditional `gh pr merge`
+  with an explicit PR number, GitHub PR URL or literal head branch
+  qualifies. Without a selector the hook defers because merging can
+  switch branches. Use literal flags and values. With `--auto`, the hook
+  checks once at completion. An open PR can be picked up later by the
+  optional sweep. The hook ignores `--disable-auto`.
+- One plain `cd` with an accessible, unambiguous directory may precede
+  the merge on a separate line. It must have no reported diagnostics.
+  The hook skips all command chains (including `cd dir && gh pr merge`),
+  wrappers, conditionals, scripts, substitutions, pipes and redirects.
+  It also skips shell operators inside quotes. Skipped commands leave
+  no merge receipt, so the sweep can still report linked open entries.
 - Lookups use authenticated `gh`. The hook starts at the event's `cwd`,
-  accounts for Codex `tool_input.workdir` or agy `Cwd`, then follows literal
-  `cd`, `pushd` and `popd`. The default repository comes from the checkout's
+  accounts for Codex `tool_input.workdir` or agy `Cwd`, then applies the
+  optional `cd`. The default repository comes from the checkout's
   github.com `origin`. For `-R owner/repo`, `--repo owner/repo` or an
   explicit PR URL, the hook prefers an exact origin or records keyed by
   the full `owner/repo`. A same-name fork alone cannot establish a match.
   With competing origins the hook can use `gh repo view` to distinguish
   a transferred repository from a fork. It makes at most one PR state
   query and checks the returned PR URL against the requested repository.
-  Matching and delivery receipts use the canonical URL.
+  Matching and delivery receipts use the canonical URL, including after
+  a change of both repository owner and name.
 - Direct delivery requires a [confirmed merge](https://cli.github.com/manual/gh_pr_view)
   within five minutes. Queued PRs and explicit failures stay silent. Some
   Codex results supply only raw output. A silent failure against a PR just

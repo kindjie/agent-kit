@@ -794,8 +794,7 @@ class MergeDelivery(contextlib.ExitStack):
         if local is not None:
           if options.get("sweep") is not True:
             return {}
-        elif not any(cmd.split()[-1] in command
-                     for cmd in commands if cmd.strip()):
+        elif "gh pr merge" not in commands or "merge" not in command:
           return {}
         if time.monotonic() >= deadline:
           return {}
@@ -822,10 +821,14 @@ class MergeDelivery(contextlib.ExitStack):
       if provider == "agy":
         workdir = payload["toolCall"]["args"].get("Cwd")
       else:
-        workdir = (payload.get("tool_input") or {}).get("workdir")
+        tool = payload.get("tool_input") or {}
+        # Legacy reminders also inspect embedded script fragments. A
+        # fragment cannot establish that the merge was unconditional.
+        if "input" in tool:
+          return {}
+        workdir = tool.get("workdir")
       cwd = os.path.join(cwd, workdir) if workdir else cwd
-      match = merge.target(without_heredoc_bodies(command),
-                           options.get("commands", ["gh pr merge"]), cwd)
+      match = merge.target(command, cwd, payload, provider)
       if not match:
         return {}
       request, cwd = match

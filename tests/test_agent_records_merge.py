@@ -61,7 +61,7 @@ class BranchTest(RecordsFixture):
     self.assertIn(entry, result.stdout)
     # Same task and branch, a second PR invoked from outside the checkout.
     event.update(cwd=str(self.base), tool_input={
-      "command": "gh pr merge 43 --repo org/demo -s 2>&1 | tail -2"})
+      "command": "gh pr merge 43 --repo org/demo -s"})
     second = dict(json.loads(self.env["RESULT"]), number=43,
                   url="https://github.com/org/demo/pull/43")
     self.env["RESULT"] = json.dumps(second)
@@ -210,7 +210,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
       self.now - timedelta(days=1)).isoformat()))
     self.assertEqual(self.invoke("codex"), "")
     self.pulls(self.pull)
-    self.assertIn("#42", self.invoke("codex", "bash -lc 'gh pr merge 42'"))
+    self.assertIn("#42", self.invoke("codex", "gh pr merge 42"))
 
   def test_agy_queues_distinct_merges_until_pre_invocation(self):
     self.own("agy")
@@ -284,11 +284,16 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.assertIn("T-0001", text)
     self.assertNotIn("T-0002", text)
 
-  def test_custom_prefix_and_branch_target(self):
+  def test_only_gh_prefix_and_explicit_branch_target(self):
     self.own()
     self.config(commands=["review finish"])
     self.assertEqual(self.invoke(), "")
-    cmd = "review finish --subject 'a b' " + BRANCH
+    self.assertEqual(self.invoke(cmd="review finish " + BRANCH), "")
+    self.config(commands=[])
+    self.assertEqual(self.invoke(), "")
+    self.assertFalse(self.calls.exists())
+    self.config(commands=["gh pr merge"])
+    cmd = "gh pr merge --subject 'a b' " + BRANCH
     self.assertIn("#42", self.invoke(cmd=cmd))
 
   def test_sweep_opt_in_bounded_cached_and_once(self):
@@ -393,29 +398,24 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.assertIn("entries/scratch.md", text)
     self.assertNotIn("entries/different.md", text)
 
-  def test_compound_merge_shapes(self):
+  def test_compound_commands_leave_sweep_available(self):
     self.own()
-    for i, cmd in enumerate((
-        "cd ~/repo && gh pr merge N --squash --match-head-commit abc "
-        "2>&1 | tail -2; git fetch -q origin && git status",
-        "set -e\ncd repo\n# ready\ngh pr merge N --squash --subject "
-        "'Fix a | b (#42)' --body 'a; b'\ngit status",
-        'cd "$HOME/repo" && gh pr merge N --match-head-commit "$head" '
-        '--body "$(cat report)" >log 2>&1',
-        "cd repo && env X=y timeout 30 gh pr merge N -sd",
-        "cd repo && gh pr merge N --delete-branch=false; echo done",
-        "cd repo; gh pr merge N --match-head-commit $(git rev-parse HEAD) "
-        "| tail -2",
-        "cd repo && gh pr merge N --squash \\\n  --match-head-commit abc",
-        "cd repo && gh pr merge N --squash 2>&1 | tail -2; "
-        "gh pr view 777 --repo elsewhere/app",
-    ), 101):
-      self.pulls(dict(self.pull, number=i, url=self.pull["url"][:-2] + str(i)))
+    self.config(sweep=True)
+    for cmd in (
+        "cd repo && gh pr merge 42 --squash",
+        "cd repo; gh pr merge 42", "cd repo || gh pr merge 42",
+        "gh pr merge 42 && true", "gh pr merge 42; true",
+        "gh pr merge 42 | tail", "gh pr merge 42 2>&1",
+        "gh pr merge 42 >log", "gh pr merge 42 &",
+        "gh pr merge 42\ngh pr merge 43", "gh pr merge 42\ngit status",
+        "echo ok\ngh pr merge 42", "set -e\ncd repo\ngh pr merge 42",
+        "gh pr merge 42 --body-file - <<'EOF'\ntext\nEOF",
+    ):
       with self.subTest(cmd=cmd):
-        text = self.invoke(cmd=cmd.replace(" N ", f" {i} "), cwd=str(self.root))
-        self.assertIn(f"Merged #{i}", text)
-        self.assertIn("left.txt", text)
-        self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+        self.assertEqual(self.invoke(cmd=cmd, cwd=str(self.root)), "")
+    self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+    self.assertIn("Merged #42", self.invoke(mode="session-start"))
 
   def test_hidden_commands_and_unresolved_selectors(self):
     self.own()
@@ -435,12 +435,12 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     registry.write_text(json.dumps({
       "keys": {"demo": str(self.repo)}, "events": []}))
     for repo in ("other/demo", "org/elsewhere", "other.example/org/demo"):
-      cmd = f"gh pr merge 42 -R {repo} --squash | tail"
+      cmd = f"gh pr merge 42 -R {repo} --squash"
       self.assertEqual(self.invoke(cmd=cmd, cwd=str(self.root)), "")
     # Only the same-named candidate warrants a redirect check.
     args, = map(json.loads, self.calls.read_text().splitlines())
     self.assertIn("github.com/org/demo", args)
-    cmd = "gh pr merge 42 -R org/demo --squash 2>&1 | tail -2"
+    cmd = "gh pr merge 42 -R org/demo --squash"
     text = self.invoke(cmd=cmd, cwd=str(self.root))
     self.assertIn("Merged #42", text)
     self.assertIn("left.txt", text)
@@ -450,8 +450,8 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.own()
     self.config(sweep=True)
     self.pulls(dict(self.pull, state="OPEN", mergedAt=None))
-    self.assertEqual(self.invoke(cmd="cd . && gh pr merge 42 -R org/demo "
-                                 "--squash --auto 2>&1 | tail -2"), "")
+    cmd = "gh pr merge 42 -R org/demo --squash --auto"
+    self.assertEqual(self.invoke(cmd=cmd), "")
     args, = map(json.loads, self.calls.read_text().splitlines())
     self.assertIn("view", args)
     self.pulls(self.pull)
@@ -717,29 +717,28 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
   def test_auto_already_merged_reminds_immediately(self):
     self.own()
     self.config(sweep=True)
-    text = self.invoke(cmd="gh pr merge 42 --auto --squash 2>&1 | tail")
+    text = self.invoke(cmd="gh pr merge 42 --auto --squash")
     self.assertIn("Merged #42", text)
     self.assertEqual(len(self.calls.read_text().splitlines()), 1)
     self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
 
-  def test_other_foreground_shapes(self):
+  def test_wrappers_and_indirect_targets_are_not_direct_merges(self):
     self.own()
-    for i, shape in enumerate((
-        "time gh pr merge N",
-        "nohup gh pr merge N", "{ gh pr merge N; }", "! gh pr merge N",
-        "gh pr merge N --body-file - <<'EOF'\ntext\nEOF",
-        "(cd elsewhere && echo ok); gh pr merge N",
-        "pushd elsewhere && popd && gh pr merge N",
-    ), 50):
-      self.pulls(dict(self.pull, number=i, url=self.pull["url"][:-2] + str(i)))
-      with self.subTest(shape=shape):
-        text = self.invoke(cmd=shape.replace("N", str(i)))
-        self.assertIn(f"Merged #{i}", text)
-
-  def test_pushd_enters_literal_directory(self):
-    self.own()
-    cmd = "pushd repo && gh pr merge 42"
-    self.assertIn("Merged #42", self.invoke(cmd=cmd, cwd=str(self.root)))
+    for cmd in (
+        "time gh pr merge 42", "nohup gh pr merge 42", "! gh pr merge 42",
+        "command gh pr merge 42", "env gh pr merge 42", "X=y gh pr merge 42",
+        "bash -lc 'gh pr merge 42'", "timeout 5 gh pr merge 42",
+        "{ gh pr merge 42; }", "(gh pr merge 42)",
+        "(cd elsewhere && echo ok); gh pr merge 42",
+        "pushd .\ngh pr merge 42", "cd .\ncd .\ngh pr merge 42",
+        "gh pr merge", "gh pr merge --auto", "gh pr merge 42 43",
+        "gh pr merge 42 --repo org/demo -R org/demo",
+        "gh pr merge 42 --subject $(echo ok)", "gh pr merge 42 # note",
+    ):
+      with self.subTest(cmd=cmd):
+        self.assertEqual(self.invoke(cmd=cmd), "")
+    self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
 
   def test_only_one_neutral_batch_per_session(self):
     self.config(sweep=True)
@@ -1025,3 +1024,85 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.assertIn("left.txt", text)
     self.assertEqual(len(self.calls.read_text().splitlines()), 1)
     self.assertEqual(len(self.pr_views()), 1)
+
+  def test_skipped_cd_and_url_never_take_real_receipt(self):
+    fork = self.competing_repos()
+    url = self.pull["url"]
+    for cmd in (f"cd ./missing && cd {self.repo}; gh pr merge 42",
+                f"cd ./missing && gh pr merge {url}; true",
+                f"cd ./missing\ngh pr merge {url}",
+                f"cd {self.repo} && gh pr merge {url}",
+                f"cd $DIR\ngh pr merge {url}"):
+      with self.subTest(cmd=cmd):
+        self.assertEqual(self.invoke(cmd=cmd, cwd=str(fork)), "")
+    self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+    self.assertIn("Merged #42", self.invoke(cmd=f"gh pr merge {url}"))
+    self.assertEqual(self.invoke(), "")
+
+  def test_plain_cd_then_single_merge(self):
+    self.own()
+    cmd = "cd repo\ngh pr merge 42 --squash"
+    self.assertIn("left.txt", self.invoke(cmd=cmd, cwd=str(self.root)))
+    self.assertEqual(Path(self.listing.call_args.args[2]), self.repo)
+
+  def test_uncertain_cd_or_workdir_defers_even_with_registered_url(self):
+    fork = self.competing_repos()
+    merge = "gh pr merge " + self.pull["url"]
+    cmd = f"cd {self.repo}\n{merge}"
+    error = "cd: permission denied"
+    for provider, response in (
+        ("claude", dict(tool_response={"interrupted": False, "stderr": error})),
+        ("codex", dict(tool_response=error)),
+        ("agy", dict(result="Command exited with code 0.\n\n" + error)),
+    ):
+      self.own(provider)
+      text = self.invoke(provider, cmd, cwd=str(fork), **response)
+      self.assertEqual(text, "")
+    self.own("codex")
+    self.assertEqual(self.invoke("codex", cwd=str(fork), tool_input={
+      "command": merge, "workdir": "missing"}), "")
+    self.listing.assert_not_called()
+    self.assertFalse(self.calls.exists())
+
+  def test_canonical_url_after_owner_and_repo_rename(self):
+    self.own()
+    canonical = "https://github.com/new/team/pull/42"
+    self.pulls(dict(self.pull, url="https://github.com/unrelated/team/pull/42"))
+    self.assertEqual(self.invoke(cmd="gh pr merge " + canonical), "")
+    self.pulls(dict(self.pull, url=canonical))
+    text = self.invoke(cmd="gh pr merge " + canonical)
+    self.assertIn("Merged #42", text)
+    self.assertIn("left.txt", text)
+    views = self.pr_views()
+    self.assertEqual(len(views), 2)
+    self.assertTrue(all("github.com/org/demo" in args for args in views))
+    self.assertEqual(self.invoke(), "")
+
+  def test_skipped_agy_merge_never_queues(self):
+    self.own("agy")
+    self.assertEqual(self.invoke("agy", "cd . && gh pr merge 42"), "")
+    self.assertEqual(self.invoke("agy", mode="pre-invocation"), "")
+    self.assertFalse(self.calls.exists())
+    self.assertEqual(self.invoke("agy"), "")
+    self.assertIn("Merged #42", self.invoke("agy", mode="pre-invocation"))
+
+  def test_codex_script_fragment_cannot_prove_execution(self):
+    self.own("codex")
+    script = 'if (false) await tools.exec_command({cmd:"gh pr merge 42"})'
+    self.assertEqual(self.invoke("codex", tool_input={"input": script}), "")
+    self.listing.assert_not_called()
+    text = self.invoke("codex", tool_input={"cmd": COMMAND})
+    self.assertIn("Merged #42", text)
+
+  def test_plain_cd_rejects_ambiguous_directory_resolution(self):
+    self.own()
+    self.checkout_at(self.root / "other", "other/demo")
+    parent = self.root / "other/nested"
+    parent.mkdir()
+    (self.repo / "link").symlink_to(parent, target_is_directory=True)
+    with patch.dict(os.environ, CDPATH=str(parent)):
+      self.assertEqual(self.invoke(cmd="cd repo\ngh pr merge 42",
+                                   cwd=str(self.root)), "")
+    self.assertEqual(self.invoke(cmd="cd link/..\ngh pr merge 42"), "")
+    self.listing.assert_not_called()

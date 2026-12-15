@@ -69,93 +69,6 @@ def completed(payload, provider, request):
                        r"not mergeable", result)
 
 
-# Only unquoted operators split commands. Keep original text for shlex
-# and replace substitutions with a nonliteral token, never evaluating them.
-TOKEN = re.compile(r"""
-  (?P<quoted>'[^']*'|"(?:\\.|[^"\\])*"|\\.|`[^`]*`)
-  |(?P<comment>(?<!\S)\#[^\n]*)
-  |(?P<sub>\$\()
-  |(?P<group>[()])
-  |(?P<redirect>(?:(?<!\S)\d+)?(?:[<>]&\d+|>>?|<<-?|<))
-  |(?P<op>&&|\|\||[;|&\n])
-  |(?P<unclosed>['"`])
-""", re.VERBOSE)
-
-
-def segments(command):
-  """Yield a simple command's text and its surrounding control operators."""
-  command = command.replace("\\\n", "")
-  before = ""
-  parts = []
-  start = depth = 0
-  for match in TOKEN.finditer(command):
-    kind, token = match.lastgroup, match[0]
-    if kind == "unclosed":
-      return
-    if depth:
-      if token in ("$(", "("):
-        depth += 1
-      elif token == ")":
-        depth -= 1
-        start = match.end()
-      continue
-    if kind == "quoted":
-      continue
-    parts.append(command[start:match.start()])
-    start = match.end()
-    if kind == "sub":
-      parts.append("$substitution")
-      depth = 1
-    elif kind == "redirect":
-      parts.append(" " if "&" in token else " <> ")
-    elif kind in ("op", "group"):
-      text = "".join(parts).strip()
-      if text:
-        yield text, before, token
-      if kind == "group":
-        yield "", token, token
-      if text or kind == "group" or before == ")":
-        before = token
-      parts.clear()
-  if not depth:
-    yield "".join(parts) + command[start:], before, ""
-
-
-def arguments(text):
-  words = iter(shlex.split(text))
-  # File descriptor duplication has no argument. Ordinary redirections
-  # consume a filename even if it resembles a PR number or a flag.
-  args = []
-  for word in words:
-    if word == "<>":
-      next(words, None)
-    else:
-      args.append(word)
-  return args
-
-
-def unwrap(words):
-  while words:
-    if re.match(r"^[A-Za-z_]\w*=", words[0]):
-      if words[0].startswith(("GH_REPO=", "GH_HOST=", "GIT_DIR=",
-                              "GIT_WORK_TREE=")):
-        return []
-      words = words[1:]
-    elif (words[0] in ("!", "{") or
-          Path(words[0]).name in ("env", "command", "time", "nohup")):
-      words = words[1:]
-    elif (len(words) >= 2 and Path(words[0]).name == "timeout" and
-          re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[1])):
-      words = words[2:]
-    else:
-      break
-  return words
-
-
-def literal(word):
-  return not any(char in word for char in "$`*?[]\n")
-
-
 def parse_args(words):
   selector = repo = ""
   auto = False
@@ -172,83 +85,64 @@ def parse_args(words):
       if not value:
         return None
       if flag in ("-R", "--repo"):
-        if not literal(value):
+        if repo:
           return None
         repo = value.lower().removeprefix("github.com/")
         if not re.fullmatch(r"[\w-]+/[\w.-]+", repo):
           return None
-    elif word.startswith("-") or selector or not word or not literal(word):
+    elif word.startswith("-") or selector or word.split() != [word]:
       # Includes --disable-auto, which does not request a merge.
       return None
     else:
       selector = word
-  return Request(selector, repo, auto)
+  # The post-command branch may have changed after deleting the head.
+  return Request(selector, repo, auto) if selector else None
 
 
-def target(command, commands, cwd=None, depth=0):
-  """Find the first literal foreground merge and its effective directory."""
-  cwd = cwd or os.getcwd()
-  prefixes = [shlex.split(cmd) for cmd in commands if cmd.strip()]
-  subshell = 0
-  dirs = []
-  directory_guard = False
-  for text, before, after in segments(command):
-    if not text and after == "(":
-      directory_guard = False
-      subshell += 1
-      continue
-    if not text and after == ")" and subshell:
-      subshell -= 1
-      continue
-    if subshell:
-      # Neither its directory changes nor its exit status are the parent's.
-      continue
-    args = arguments(text)
-    words = unwrap(args)
-    # A recent merge confirms PR state, not which branch of a shell program
-    # ran. Never carry a speculative directory into a subsequent lookup.
-    if (before == "&&" and not directory_guard or
-        before == "||" or after in ("||", "(") or
-        words and words[0] in ("if", "then", "elif", "else", "case", "while",
-                              "until", "for", "select", "do", "function",
-                              "exit", "return", "exec")):
+def quiet_cd(payload, provider):
+  """The last command's status cannot establish that cd succeeded."""
+  if provider == "agy":
+    output = payload.get("result", "").partition("\n")[2]
+    return output.strip() in ("", "No output.")
+  result = payload.get("tool_response")
+  if isinstance(result, dict):
+    return result.get("stderr", result.get("output")) == ""
+  return isinstance(result, str) and not result.strip()
+
+
+def usable_directory(path):
+  # Logical and physical cd can disagree across a symlink followed by '..'.
+  return (os.path.isdir(path) and os.access(path, os.X_OK) and
+          os.path.samefile(path, os.path.abspath(path)))
+
+
+def target(command, cwd, payload, provider):
+  """One literal merge, optionally after a plain cd on its own line."""
+  if not usable_directory(cwd):
+    return None
+  lines = command.strip(" \t\n").split("\n")
+  if len(lines) == 2:
+    cd = re.fullmatch(r"cd[ \t]+((?:~/)?[\w./-]+)[ \t]*", lines[0])
+    if not cd or cd[1].startswith("-") or not quiet_cd(payload, provider):
       return None
-    directory_guard = False
-    if not words:
-      continue
-    if words[0] in ("cd", "pushd", "popd"):
-      if before == "|" or after in ("&", "|") or args[0] != words[0]:
-        return None
-      directory_guard = after == "&&"
-      if words[0] == "popd":
-        if not dirs or len(words) != 1:
-          return None
-        cwd = dirs.pop()
-        continue
-      arg = words[-1]
-      if arg.startswith("$HOME/"):
-        arg = "~/" + arg[6:]
-      if (not literal(arg) or arg == "-" or
-          not (len(words) == 2 or len(words) == 3 and words[1] == "--")):
-        return None
-      if words[0] == "pushd":
-        dirs.append(cwd)
-      cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(arg)))
-      continue
-    if before == "|" or after == "&":
-      continue
-    words[0] = Path(words[0]).name
-    if (depth < 2 and len(words) == 3 and words[1] in ("-c", "-lc")
-        and words[0] in ("sh", "bash", "zsh", "dash")):
-      nested = target(words[2], commands, cwd, depth + 1)
-      if nested:
-        return nested
-    for prefix in prefixes:
-      if prefix and words[:len(prefix)] == prefix:
-        request = parse_args(words[len(prefix):])
-        if request:
-          return request, cwd
-  return None
+    path = os.path.expanduser(cd[1])
+    if os.environ.get("CDPATH") and not path.startswith(("/", "./", "../")):
+      return None
+    dest = Path(cwd, path)
+    if not usable_directory(dest):
+      return None
+    cwd = str(dest)
+  elif len(lines) != 1:
+    return None
+  # Reject shell syntax even inside quoted values. Only split literal args.
+  if not re.fullmatch(r"[ \t]*gh[ \t]+pr[ \t]+merge[ \t]+"
+                      r"""[\w./:@%+'",= \t-]+""", lines[-1]):
+    return None
+  try:
+    request = parse_args(shlex.split(lines[-1])[3:])
+  except ValueError:
+    return None
+  return (request, cwd) if request else None
 
 
 def run(cwd, deadline, *args, timeout=2.5):
@@ -275,7 +169,7 @@ def repository(cwd, deadline):
   return match[1].lower() if match else None
 
 
-def checkout(cwd, requested, deadline):
+def checkout(cwd, requested, deadline, *, url_selector=False):
   """Return an exact checkout or a qualified key and possible redirects.
 
   A same-name origin is only a candidate until confirmed by GitHub.
@@ -285,7 +179,9 @@ def checkout(cwd, requested, deadline):
     return cwd, repo, {}
   name = requested.split("/")[1]
   candidates = {}
-  if repo and repo.endswith("/" + name):
+  # A canonical URL can change both owner and name. The origin-pinned
+  # response must still confirm the explicit URL before we can deliver.
+  if repo and (url_selector or repo.endswith("/" + name)):
     candidates[repo] = cwd
   keys = read_registry(state_path("repo-keys.json"))["keys"]
   for key, path in keys.items():
@@ -345,8 +241,6 @@ def lookup(cwd, deadline, repo, request):
         return []
       explicit.add(url[1].lower())
       selector = url[2]
-    if not selector:
-      selector = run(cwd, deadline, "git", "branch", "--show-current").strip()
     if not selector or selector.startswith("-"):
       return []
     args = ["view", selector, *args]
@@ -429,7 +323,8 @@ def direct(cwd, request, ids, deadline, listing):
   """Select the records and checkout for one origin-pinned PR lookup."""
   url = PULL_URL.fullmatch(request.selector)
   requested = request.repo or (url[1].lower() if url else "")
-  path, repo, alternatives = checkout(cwd, requested, deadline)
+  path, repo, alternatives = checkout(cwd, requested, deadline,
+                                      url_selector=bool(url))
   if not repo or not os.path.isdir(path or cwd):
     return None
 
@@ -450,7 +345,7 @@ def direct(cwd, request, ids, deadline, listing):
     return held, owned
 
   pulls = None
-  if not path and request.selector:
+  if not path:
     held, owned = records(None)
     if held or owned:
       pulls = lookup(cwd, deadline, requested, request)
