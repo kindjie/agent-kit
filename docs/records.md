@@ -538,10 +538,28 @@ writers can commit during a push, then wait their turn to publish. A crash
 in that gap leaves ordinary local commits with `Records-Journal` trailers.
 Use `sync` to deliver them. Do not repeat the original mutation.
 
+`--wait` sets one deadline for lock contention across the local transaction,
+publication and installation. Uncontended locks can still be taken after
+that deadline. Git commands have separate timeouts. A lock timeout before
+commit exits 1. After commit the writer checks the tracking branch for its
+commit or a replay with the same journal ID. Confirmed delivery succeeds,
+including when another publisher has already sent the write. Unconfirmed
+publication exits 3.
+
+While waiting or publishing, a writer holds an advisory lock on
+`records-publishing-<journal-id>` inside the Git directory. A task publisher
+that encounters a queued transfer yields to it so the changelog can go
+first. If the transfer fails, the pending changelog still blocks task
+publication. An unlocked file left by a crash has no effect. `doctor`
+reports queued work without failing when every ahead commit has a live
+publisher and the checkout is not behind.
+
 Publishers validate the latest local state under shared records locks.
 They replay diverged commits in a temporary repository and recheck the
 local revisions and upstreams under exclusive locks before installing a
-changed checkout. A push sends the validated commit by ID. Reads still use
+changed checkout. A push sends the validated commit by ID. A paired push
+keeps that task commit even if another writer appends while the changelog
+is in flight. Reads still use
 shared locks so they see both sides of a transfer together and detect a
 pending journal.
 

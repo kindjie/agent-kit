@@ -794,10 +794,12 @@ without repeating the original write. The publication suite pauses Git to
 check that fetch and push hold neither records lock, reads succeed during
 replay, a second writer can commit before publication finishes, and a killed
 or timed-out publisher leaves a commit that sync delivers once. It also
-checks that unrelated lint errors still prevent a task commit. The planning
-suite checks log timestamp parsing, including invalid offset minutes.
-Check that the installer accepts
-drift alone and still reports setup failures.
+checks that unrelated lint errors still prevent a task commit. Socket
+barriers exercise paired sends and retries, queued transfers, delivery by
+another publisher and drift during doctor. A virtual clock checks the
+shared lock deadline. The planning suite checks log timestamp parsing,
+including hour 24 and invalid offset minutes. Check that the installer
+accepts drift alone and still reports setup failures.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \

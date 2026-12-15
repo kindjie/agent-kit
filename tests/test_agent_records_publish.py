@@ -4,12 +4,46 @@ import fcntl
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from tests.agent_records_support import BIN, RecordsFixture
+
+
+# Gate the real CLI at one boundary. The socket is private to the child
+# and parent, so the race order never depends on scheduler timing.
+GATED = """
+import runpy, socket, sys
+from pathlib import Path
+fd, point, script = sys.argv[1:4]
+sys.argv = sys.argv[3:]
+sys.path.insert(0, str(Path(script).parent))
+import agent_records_publish as publish
+gate = socket.socket(fileno=int(fd))
+gate.settimeout(20)
+def pause():
+  gate.sendall(b'R')
+  assert gate.recv(1) == b'G'
+if point == 'queued':
+  original = publish.release_for_publication
+  def release():
+    result = original()
+    pause()
+    return result
+  publish.release_for_publication = release
+else:
+  owner = publish.Publication if point == 'send' else publish
+  original = getattr(owner, point)
+  def before(*args, **kwargs):
+    setattr(owner, point, original)
+    pause()
+    return original(*args, **kwargs)
+  setattr(owner, point, before)
+runpy.run_path(script, run_name='__main__')
+"""
 
 
 class PublishTest(RecordsFixture):
@@ -79,6 +113,164 @@ class PublishTest(RecordsFixture):
   def finish(self, proc):
     output = proc.communicate(timeout=15)
     self.assertEqual(proc.returncode, 0, output)
+
+  @contextmanager
+  def gate(self, point, *args):
+    parent, child = socket.socketpair()
+    with parent, child:
+      parent.settimeout(15)
+      fd = child.fileno()
+      proc = subprocess.Popen(
+        [sys.executable, "-c", GATED, str(fd), point, BIN / "agent-task",
+         "--agent", "agent-a", *args], pass_fds=(fd,), cwd=self.base,
+        env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+      child.close()
+      self.addCleanup(proc.communicate, timeout=25)
+      self.assertEqual(parent.recv(1), b"R")
+      try:
+        yield proc
+      finally:
+        parent.sendall(b"G")
+
+  def paired_race(self, sync=False, reject=None):
+    entry, transfer = self.transfer()
+    tasks, task_peer = self.pair(self.tasks)
+    changes, change_peer = self.pair(self.changes)
+    if sync:
+      self.task(*transfer)
+    self.policy()
+    args = ("sync", "--both") if sync else transfer
+    with self.gate("send", *args) as paired:
+      # Commit a later edit locally. The pair should still send its own
+      # validated task revision, even when a peer forces reconciliation.
+      self.policy(False)
+      self.task("log", "T-0002", "later edit")
+      self.policy()
+      if reject:
+        peer = task_peer if reject == "tasks" else change_peer
+        self.git(peer, "commit", "-qm", "advance", "--allow-empty")
+        self.git(peer, "push", "-q")
+    self.finish(paired)
+    self.assertIn("tasks: T-0002", self.git(changes, "show", "HEAD:" + entry))
+    path = "HEAD:T-0002-target.md"
+    self.assertEqual(self.git(tasks, "show", path).count("Transferred"), 1)
+    if not reject:
+      self.assertNotIn("later edit", self.git(tasks, "show", path))
+    self.task("sync")
+    self.assertEqual(self.git(tasks, "show", path).count("later edit"), 1)
+
+  def test_transfer_keeps_validated_task_tip(self):
+    self.paired_race()
+
+  def test_joint_sync_keeps_validated_task_tip(self):
+    self.paired_race(sync=True)
+
+  def test_paired_retry_after_local_commit(self):
+    self.paired_race(reject="changelog")
+
+  def test_paired_task_retry_after_local_commit(self):
+    self.paired_race(reject="tasks")
+
+  def test_queued_delivery_skips_redundant_push(self):
+    task = self.task("new", "--title", "Example")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    self.intercept()
+    with self.gate("queued", "log", task, "first") as queued:
+      self.task("log", task, "second")
+    self.finish(queued)
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 1)
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                     .count("first"), 1)
+
+  def test_queued_timeout_recognizes_delivery(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.policy()
+    with (self.tasks / ".git/records-publish.lock").open("a") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      with self.gate("queued", "--wait", "0.1", "log", task, "sent") as proc:
+        self.git(self.tasks, "push", "-q")
+      self.finish(proc)
+
+  def test_queued_transfer_gets_priority_over_log(self):
+    _, transfer = self.transfer()
+    remote, _ = self.pair(self.tasks)
+    self.pair(self.changes)
+    self.policy()
+    with self.gate("queued", *transfer) as paired:
+      with self.gate("check_changelog_first", "log", "T-0002", "once") as log:
+        pass
+    self.finish(paired)
+    self.finish(log)
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0002-target.md")
+                     .count("once"), 1)
+
+  def test_doctor_ignores_queued_commit_only(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.policy()
+    with self.gate("queued", "log", task, "first") as proc:
+      self.assertIn("queued for publication", self.task("doctor"))
+    self.finish(proc)
+
+  def test_doctor_still_reports_unpublished_work_beside_queue(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.task("log", task, "local only")
+    self.policy()
+    with self.gate("queued", "log", task, "queued") as proc:
+      self.assertIn("ahead 2", self.failure("doctor", code=1))
+    self.finish(proc)
+
+  def test_doctor_ignores_writer_arriving_during_fetch(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.policy()
+    with ExitStack() as stack:
+      with self.gate("fetch_tip", "doctor") as doctor:
+        writer = stack.enter_context(self.gate("queued", "log", task, "second"))
+      self.finish(doctor)
+    self.finish(writer)
+
+  def test_one_lock_deadline_through_publication(self):
+    task = self.task("new", "--title", "Example")
+    self.pair(self.tasks)
+    self.policy()
+    # Advance a virtual clock only on contention. Both the local and
+    # publisher locks need three ticks, but the total budget is four.
+    script = """
+import runpy, sys
+from pathlib import Path
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import agent_records_core as core
+class Clock:
+  now = 0
+  def monotonic(self):
+    return self.now
+  def sleep(self, seconds):
+    self.now += 1
+core.time = Clock()
+original = core.fcntl.flock
+acquired = 0
+def flock(fd, mode):
+  global acquired
+  if mode == core.fcntl.LOCK_EX | core.fcntl.LOCK_NB:
+    if core.time.now < 3 * (acquired + 1):
+      raise BlockingIOError()
+    acquired += 1
+  return original(fd, mode)
+core.fcntl.flock = flock
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    result = subprocess.run(
+      [sys.executable, "-c", script, BIN / "agent-task", "--agent", "agent-a",
+       "--wait", "4", "log", task, "queued"], env=self.env, cwd=self.base,
+      text=True, capture_output=True, timeout=15)
+    self.assertEqual(result.returncode, 3, result.stderr)
+    self.assertIn("Records-Journal:", result.stderr)
+    self.assertIn("lock held", result.stderr)
 
   def until(self, condition, description):
     deadline = time.monotonic() + 8
@@ -161,6 +353,9 @@ fi
       self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                        .count(text), 1)
     self.assertEqual(self.trace.read_text().splitlines().count("fetch"), 1)
+    # The first publisher replayed and sent the second writer's journal.
+    # Its original commit ID is no longer an ancestor of the tracking tip.
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 2)
 
   def test_paired_sync_fetch_allows_reads(self):
     task = self.task("new", "--title", "Example")
@@ -197,6 +392,7 @@ fi
     self.assertFalse((self.tasks / ".records-journal.json").exists())
     journal = self.git(self.tasks, "log", "-1", "--format=%b")
     self.assertIn("Records-Journal:", journal)
+    self.assertIn("ahead 1", self.failure("doctor", code=1))
     self.task("recover")
     self.task("sync")
     self.task("sync")

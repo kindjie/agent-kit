@@ -56,6 +56,20 @@ class RecordsError(Exception):
     self.code = code
 
 
+class LockTimeout(RecordsError):
+  """A lock wait expired, distinct from an uncertain Git timeout."""
+
+
+class LockDeadline:
+  """Share one monotonic deadline across a command's lock acquisitions."""
+
+  def __init__(self, seconds):
+    self.end = time.monotonic() + seconds
+
+  def remaining(self):
+    return max(0, self.end - time.monotonic())
+
+
 def now():
   return datetime.now().astimezone()
 
@@ -65,7 +79,7 @@ def stamp(value=None):
 
 
 def parse_time(value):
-  if not TIME_RE.fullmatch(value):
+  if not TIME_RE.fullmatch(value) or value[11:13] == "24":
     raise RecordsError("invalid timestamp: " + value, 2)
   # Full lint parses every historical log timestamp. Use the ISO parser
   # with a colon in the offset for older Python versions. Unlike strptime
@@ -664,6 +678,8 @@ def active_hook(root):
 @contextmanager
 def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
           unlocked=False, *, publication=False):
+  if not isinstance(wait, LockDeadline):
+    wait = LockDeadline(wait)
   held = []
   token = None
   try:
@@ -687,13 +703,12 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
                            "locks, or check records directory access: " +
                            str(exc), 1)
       mode = fcntl.LOCK_EX if root in writes else fcntl.LOCK_SH
-      deadline = time.monotonic() + wait
       while True:
         try:
           fcntl.flock(fd, mode | fcntl.LOCK_NB)
           break
         except BlockingIOError:
-          if time.monotonic() >= deadline:
+          if not wait.remaining():
             os.lseek(fd, 0, os.SEEK_SET)
             holder = os.read(fd, 4096).decode(errors="replace").strip()
             os.close(fd)
@@ -715,8 +730,8 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
                 pass
             except (ValueError, KeyError, TypeError, RecordsError):
               holder = holder or "another reader or writer"
-            raise RecordsError(message + holder + "; retry", 1)
-          time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+            raise LockTimeout(message + holder + "; retry", 1)
+          time.sleep(min(0.05, wait.remaining()))
       held.append(fd)
       if root in writes:
         os.ftruncate(fd, 0)
@@ -1543,6 +1558,7 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
   never recovers.
   """
   roots = [r for r in (tasks, changes) if r]
+  wait = LockDeadline(wait)
   for root in roots:
     if root == tasks:
       validate_root(root, "tasks")
@@ -1638,7 +1654,7 @@ def doctor_records(root, kind, other, ordered, push, allow_drift, wait):
   tip = None
   with ExitStack() as stack:
     if push_enabled(push, root):
-      from agent_records_publish import fetch_tip, upstream
+      from agent_records_publish import fetch_tip, queued_ahead, upstream
       try:
         stack.enter_context(locks([root], [root], wait, "doctor", "fetch",
                                   publication=True))
@@ -1664,7 +1680,9 @@ def doctor_records(root, kind, other, ordered, push, allow_drift, wait):
                           "HEAD..." + tip)[1].split()
       name = target.remote + "/" + target.ref.removeprefix("refs/heads/")
       report = f"upstream {name}: ahead {ahead}, behind {behind}"
-      if not allow_drift and (ahead != "0" or behind != "0"):
+      if behind == "0" and ahead != "0" and queued_ahead(root, tip, int(ahead)):
+        print(report + " (queued for publication)")
+      elif not allow_drift and (ahead != "0" or behind != "0"):
         errors.append(report)
       else:
         print(report)
@@ -1674,6 +1692,7 @@ def doctor_records(root, kind, other, ordered, push, allow_drift, wait):
 
 def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
            allow_drift=False):
+  wait = LockDeadline(wait)
   validate_root(root, kind)
   if other:
     validate_root(other, "changelog" if kind == "tasks" else "tasks")
