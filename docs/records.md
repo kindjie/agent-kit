@@ -533,30 +533,26 @@ local.
 Independent task updates such as logs, claims and estimates, and new or
 edited changelog records without task associations, can release the
 records locks after committing. Readers see the local commit immediately.
-Other independent writers can commit during a push. A crash before delivery
-leaves a normal commit with a `Records-Journal` trailer. Use `sync` to
-deliver it without repeating the mutation.
+A crash before delivery leaves a normal commit with a `Records-Journal`
+trailer. Use `sync` to deliver it without repeating the mutation.
 
-Independent writers announce their journal IDs in the Git directory under
-the records locks. They release the records locks and wait for earlier
-writers in the same store before publishing. An unlocked notice left by
-a crash has no effect. The publisher validates under shared locks, sends
-a specific commit outside the locks and takes an exclusive lock to install
-a replay. A writer whose commit or journal was already delivered by an
-earlier writer skips the push. `doctor` distinguishes queued commits from
-unpublished work.
+Writers still take turns in each checkout. Before releasing the records
+locks, an independent writer locks a notice in its Git directory. Readers
+can proceed while the writer validates and sends its commit. A stale push
+can retry once. Only installing a replay needs the exclusive records lock
+again, on the changed store. A notice left unlocked by a crash has no
+effect. Use the same CLI version for all writers in a checkout so that
+they all check for notices.
 
-For independent updates, `--wait` sets one deadline for lock contention
-through publication. A timeout before commit exits 1. After commit,
-unconfirmed publication exits 3. Git commands have separate timeouts.
+Writers and `doctor` acquire locks in order, tasks before changelog.
+Each root has its own `--wait` interval, including contention on a live
+notice. A writer that times out waiting its turn exits 1 before committing.
+Git commands have separate timeouts. After commit, unconfirmed publication
+exits 3 and a failed installation exits 5.
 
-Task creation, closing, transfers, linked changelog writes and syncs use
-the original locking order, tasks before changelog. They wait for earlier
-independent writers outside the records locks, then keep the records locks
-through delivery. Readers may need to wait. An earlier unsent commit with
-no live publisher also keeps the next write on this locked path. Writes
-with pushing disabled wait for earlier publishers so that changing the
-setting cannot add a local-only edit to a push already in progress.
+Task creation, closing, transfers, linked changelog writes and syncs keep
+the records locks through delivery. An earlier unsent commit also keeps
+the next write to that store on this locked path. Readers may need to wait.
 
 Local locks cannot prevent another clone from changing either remote.
 Publish a new task before linking it, and publish an entry closure before

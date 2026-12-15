@@ -27,7 +27,36 @@ gate.settimeout(20)
 def pause():
   gate.sendall(b'R')
   assert gate.recv(1) == b'G'
-if point == 'blocked':
+if point == 'two-waits':
+  # Real contention on two successive locks. Only elapsed time is
+  # synthetic, so the result does not depend on the scheduler.
+  import agent_records_core as core
+  import time
+  class Clock:
+    elapsed = 0
+    def monotonic(self):
+      return self.elapsed
+    def sleep(self, seconds):
+      if not self.elapsed:
+        pause()
+        self.elapsed = 5.5
+      else:
+        time.sleep(seconds)
+  clock = Clock()
+  core.time = publish.time = clock
+  original = core.fcntl.flock
+  def flock(fd, mode):
+    try:
+      return original(fd, mode)
+    except BlockingIOError:
+      if clock.elapsed == 5.5 and mode & core.fcntl.LOCK_EX:
+        # The second writer holds the changelog exclusively. Charge
+        # four seconds before the failed acquisition checks its deadline.
+        clock.elapsed += 4
+        pause()
+      raise
+  core.fcntl.flock = flock
+elif point == 'blocked':
   import time
   original = time.sleep
   def blocked(seconds):
@@ -36,9 +65,6 @@ if point == 'blocked':
     original(seconds)
   time.sleep = blocked
 else:
-  if point == 'queued':
-    # The fully locked implementation has only the publish boundary.
-    point = 'wait_for_turn' if hasattr(publish, 'wait_for_turn') else 'publish'
   install = point == 'install'
   if install:
     point = 'locks'
@@ -134,7 +160,7 @@ class PublishTest(RecordsFixture):
     self.assertEqual(proc.returncode, 0, output)
 
   @contextmanager
-  def gate(self, point, *args, command="agent-task"):
+  def gate(self, point, *args, command="agent-task", barriers=1):
     parent, child = socket.socketpair()
     with parent, child:
       parent.settimeout(15)
@@ -147,7 +173,7 @@ class PublishTest(RecordsFixture):
       self.addCleanup(proc.communicate, timeout=25)
       self.assertEqual(parent.recv(1), b"R")
       try:
-        yield proc
+        yield proc if barriers == 1 else (proc, parent)
       finally:
         parent.sendall(b"G")
 
@@ -162,7 +188,7 @@ class PublishTest(RecordsFixture):
     tasks, _ = self.pair(self.tasks)
     changes, _ = self.pair(self.changes)
     self.policy()
-    with self.gate("queued", "log", task, "waiting") as log:
+    with self.gate("send", "log", task, "waiting") as log:
       with self.gate("blocked", *self.new_args(task),
                      command="agent-changelog") as linked:
         self.assertIsNone(linked.poll())
@@ -182,7 +208,7 @@ class PublishTest(RecordsFixture):
     tasks, _ = self.pair(self.tasks)
     changes, _ = self.pair(self.changes)
     self.policy()
-    with self.gate("queued", "update", entry, "--notes", "waiting",
+    with self.gate("send", "update", entry, "--notes", "waiting",
                    command="agent-changelog") as note:
       with self.gate("blocked", "close", task, "cancelled", "--reason",
                      "finished") as close:
@@ -191,6 +217,27 @@ class PublishTest(RecordsFixture):
     self.finish(close)
     self.assertIn("waiting", self.git(changes, "show", "HEAD:" + entry))
     self.task("log", other, "following log")
+    self.lint_remote_pair(tasks, changes)
+
+  def test_changelog_replay_finishes_while_task_writer_waits(self):
+    task = self.task("new", "--title", "Source")
+    entry = self.entry()
+    tasks, _ = self.pair(self.tasks)
+    changes, peer = self.pair(self.changes)
+    self.policy()
+    self.entry(slug="other", root=peer)
+    with ExitStack() as waiting:
+      with self.gate("send", "update", entry, "--notes", "stale note",
+                     command="agent-changelog") as note:
+        # The second writer already holds the task lock. Reacquiring it
+        # to install the changelog replay would deadlock.
+        log = waiting.enter_context(self.gate("blocked", "log", task, "next"))
+      self.finish(note)
+    self.finish(log)
+    self.assertEqual(self.git(changes, "show", "HEAD:" + entry)
+                     .count("stale note"), 1)
+    self.assertEqual(self.git(tasks, "show", "HEAD:T-0001-source.md")
+                     .count("next"), 1)
     self.lint_remote_pair(tasks, changes)
 
   def test_paired_commands_follow_locked_base_sequence(self):
@@ -292,6 +339,55 @@ esac
     self.assertIn("Peer beta", self.git(
       tasks, "show", "HEAD:T-0001-peer-beta.md"))
 
+  def linked_edit_after_two_holders(self, first_args):
+    task = self.task("new", "--title", "Source")
+    entry = self.entry(task)
+    tasks, _ = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy()
+    with ExitStack() as edit_gate:
+      with self.gate("send", *first_args) as first:
+        edit, control = edit_gate.enter_context(self.gate(
+          "two-waits", "--wait", "8", "update", entry, "--notes",
+          "linked edit", command="agent-changelog", barriers=2))
+      self.finish(first)
+      with self.gate("send", *self.new_args(task, "other"),
+                     command="agent-changelog") as second:
+        control.sendall(b"G")
+        self.assertEqual(control.recv(1), b"R")
+      self.finish(second)
+    self.finish(edit)
+    self.assertEqual(self.git(changes, "show", "HEAD:" + entry)
+                     .count("linked edit"), 1)
+    self.lint_remote_pair(tasks, changes)
+
+  def test_linked_edit_gets_each_root_wait_after_allocation(self):
+    self.linked_edit_after_two_holders(("new", "--title", "Later"))
+
+  def test_linked_edit_gets_each_root_wait_after_log(self):
+    self.linked_edit_after_two_holders(("log", "T-0001", "earlier"))
+
+  def test_stale_log_finishes_before_concurrent_claim(self):
+    task = self.task("new", "--title", "Example")
+    tasks, peer = self.pair(self.tasks)
+    changes, _ = self.pair(self.changes)
+    self.policy()
+    self.task("log", task, "peer first", actor="agent-b", root=peer)
+    with self.gate("send", "--wait", "45", "log", task, "local append") as log:
+      with self.gate("blocked", "--wait", "45", "claim", task) as claim:
+        self.assertIsNone(claim.poll())
+    results = [p.communicate(timeout=20) for p in (log, claim)]
+    body = self.git(tasks, "show", "HEAD:T-0001-example.md")
+    counts = [body.count(s) for s in ("peer first", "local append",
+                                      "Claimed task")]
+    sync = self.start("sync", "--both")
+    results.append(sync.communicate(timeout=20))
+    self.assertEqual((log.returncode, claim.returncode, counts, sync.returncode),
+                     (0, 0, [1, 1, 1], 0), results)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"),
+                     self.git(tasks, "rev-parse", "HEAD"))
+    self.lint_remote_pair(tasks, changes)
+
   def test_second_linked_writer_only_waits_for_records_locks(self):
     task = self.task("new", "--title", "Source")
     self.pair(self.tasks)
@@ -316,7 +412,7 @@ esac
     tasks, peer = self.pair(self.tasks)
     changes, _ = self.pair(self.changes)
     self.policy()
-    with self.gate("queued", "log", task, "queued line") as log:
+    with self.gate("send", "log", task, "queued line") as log:
       self.task("log", task, "peer line", root=peer)
       with self.gate("blocked", *self.new_args(task),
                      command="agent-changelog") as entry:
@@ -440,7 +536,7 @@ esac
     self.lint_remote_pair(tasks, changes, issue="open record names archived")
     self.assertIn("status: closed", path.read_text())
 
-  def test_local_writer_between_validation_and_install(self):
+  def test_local_writer_waits_between_validation_and_install(self):
     task = self.task("new", "--title", "Source")
     remote, peer = self.pair(self.tasks)
     self.policy()
@@ -448,7 +544,7 @@ esac
     with ExitStack() as stack:
       with self.gate("install", "log", task, "first writer") as first:
         second = stack.enter_context(self.gate(
-          "queued", "log", task, "second writer"))
+          "blocked", "log", task, "second writer"))
       self.finish(first)
     self.finish(second)
     body = self.git(remote, "show", "HEAD:T-0001-source.md")
@@ -713,7 +809,7 @@ esac
     hook = changes / "hooks/pre-receive"
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
-    with self.gate("queued", "log", "T-0002", "queued") as queued:
+    with self.gate("send", "log", "T-0002", "queued") as queued:
       self.failure("--wait", "0.1", *args, code=1)
     self.finish(queued)
     self.failure(*args)
@@ -737,29 +833,34 @@ esac
     self.assertIn("status: mitigated",
                   self.git(changes, "show", "HEAD:" + entry))
 
-  def test_queued_delivery_skips_redundant_push(self):
+  def test_concurrent_logs_each_publish_once(self):
     task = self.task("new", "--title", "Example")
     remote, _ = self.pair(self.tasks)
     self.policy()
     self.intercept()
     with ExitStack() as stack:
-      with self.gate("queued", "log", task, "first") as queued:
-        second = stack.enter_context(self.gate("queued", "log", task, "second"))
+      with self.gate("send", "log", task, "first") as queued:
+        second = stack.enter_context(self.gate("blocked", "log", task, "second"))
       self.finish(queued)
     self.finish(second)
-    self.assertEqual(self.trace.read_text().splitlines().count("push"), 1)
-    self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
-                     .count("first"), 1)
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 2)
+    body = self.git(remote, "show", "HEAD:T-0001-example.md")
+    for line in ("first", "second"):
+      self.assertEqual(body.count(line), 1)
 
-  def test_queued_timeout_recognizes_delivery(self):
+  def test_external_delivery_does_not_admit_a_second_writer(self):
     task = self.task("new", "--title", "Example")
-    self.pair(self.tasks)
+    remote, _ = self.pair(self.tasks)
     self.policy()
-    with self.gate("queued", "log", task, "earlier") as first:
-      with self.gate("queued", "--wait", "0.1", "log", task, "sent") as proc:
-        self.git(self.tasks, "push", "-q")
-      self.finish(proc)
+    with self.gate("send", "log", task, "earlier") as first:
+      self.git(self.tasks, "push", "-q")
+      self.failure("--wait", "0.1", "log", task, "later edit", code=1)
     self.finish(first)
+    body = self.git(remote, "show", "HEAD:T-0001-example.md")
+    self.assertEqual(body.count("earlier"), 1)
+    self.assertNotIn("later edit", body)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
+                     self.git(self.tasks, "rev-parse", "HEAD"))
 
   def test_transfer_waits_for_publisher_before_taking_records_locks(self):
     _, transfer = self.transfer()
@@ -785,7 +886,7 @@ esac
          ("update", entry, "--notes"))):
       with self.subTest(command=command):
         self.policy()
-        with self.gate("queued", *args, "public", command=command) as first:
+        with self.gate("send", *args, "public", command=command) as first:
           self.policy(False)
           with self.gate("blocked", *args, "local only",
                          command=command) as second:
@@ -801,7 +902,7 @@ esac
     task = self.task("new", "--title", "Example")
     self.pair(self.tasks)
     self.policy()
-    with self.gate("queued", "log", task, "first") as writer:
+    with self.gate("send", "log", task, "first") as writer:
       with self.gate("blocked", "doctor") as doctor:
         self.assertIn("first", self.task("--wait", "0.1", "show", task))
     self.finish(writer)
@@ -810,21 +911,20 @@ esac
   def doctor_with_queued_writer(self, unpublished=False):
     task = self.task("new", "--title", "Example")
     self.pair(self.tasks)
+    if unpublished:
+      self.task("log", task, "pending")
     self.policy()
     with ExitStack() as stack:
       with self.gate("fetch_tip", "doctor") as doctor:
-        writer = stack.enter_context(self.gate("queued", "log", task, "queued"))
-        if unpublished:
-          # A timed-out writer leaves a real commit without a live notice.
-          self.assertIn("Records-Journal:", self.failure(
-            "--wait", "0.1", "log", task, "pending"))
+        writer = stack.enter_context(self.gate(
+          "blocked", "log", task, "queued"))
       output, error = doctor.communicate(timeout=15)
       if unpublished:
         self.assertEqual(doctor.returncode, 1, error)
-        self.assertIn("ahead 2", error)
+        self.assertIn("ahead 1", error)
       else:
         self.assertEqual(doctor.returncode, 0, error)
-        self.assertIn("queued for publication", output)
+        self.assertIn("ahead 0", output)
     self.finish(writer)
 
   def test_doctor_still_reports_unpublished_work_beside_queue(self):
@@ -833,12 +933,11 @@ esac
   def test_doctor_ignores_writer_arriving_during_fetch(self):
     self.doctor_with_queued_writer()
 
-  def test_one_lock_deadline_through_publication(self):
+  def test_independent_writer_gets_each_root_wait(self):
     task = self.task("new", "--title", "Example")
     self.pair(self.tasks)
     self.policy()
-    # Allow three ticks to acquire the task lock. The remaining tick
-    # cannot cover three more ticks of contention during validation.
+    # Both roots need three ticks. Each fits its own four-tick wait.
     script = """
 import runpy, sys
 from pathlib import Path
@@ -857,7 +956,7 @@ acquired = 0
 def flock(fd, mode):
   global acquired
   if mode & core.fcntl.LOCK_NB:
-    if core.time.now < (3 if acquired < 2 else 6):
+    if core.time.now < (3 if acquired == 0 else 6):
       raise BlockingIOError()
     acquired += 1
   return original(fd, mode)
@@ -868,9 +967,9 @@ runpy.run_path(sys.argv[0], run_name='__main__')
       [sys.executable, "-c", script, BIN / "agent-task", "--agent", "agent-a",
        "--wait", "4", "log", task, "queued"], env=self.env, cwd=self.base,
       text=True, capture_output=True, timeout=15)
-    self.assertEqual(result.returncode, 3, result.stderr)
-    self.assertIn("Records-Journal:", result.stderr)
-    self.assertIn("lock held", result.stderr)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("queued", self.git(self.tasks, "show",
+                                     "@{upstream}:T-0001-example.md"))
 
   def until(self, condition, description):
     deadline = time.monotonic() + 8
@@ -916,7 +1015,7 @@ fi
       else:
         self.finish(proc)
 
-  def test_read_and_commit_during_slow_push(self):
+  def test_reads_proceed_and_writers_wait_during_slow_push(self):
     task = self.task("new", "--title", "Example")
     remote, _ = self.pair(self.tasks)
     self.policy()
@@ -925,10 +1024,9 @@ fi
       self.assertIn(task, self.task("--wait", "0.1", "list"))
       self.assertIn("first line", self.task("--wait", "0.1", "unread",
                                            "--peek", task, actor="agent-b"))
-      second = self.start("log", task, "second line")
-      self.addCleanup(second.communicate, timeout=15)
-      self.until(lambda: "second line" in self.git(
-        self.tasks, "show", "HEAD:T-0001-example.md"), "second commit blocked")
+      with self.gate("blocked", "log", task, "second line") as second:
+        self.assertNotIn("second line", self.git(
+          self.tasks, "show", "HEAD:T-0001-example.md"))
       self.assertEqual(self.trace.read_text().splitlines().count("push"), 1)
     self.finish(second)
     self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
@@ -937,7 +1035,7 @@ fi
       self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                        .count(text), 1)
 
-  def test_rejection_replays_writer_arriving_during_fetch(self):
+  def test_rejection_replays_before_writer_arriving_during_fetch(self):
     task = self.task("new", "--title", "Example")
     remote, peer = self.pair(self.tasks)
     self.task("log", task, "peer line", root=peer)
@@ -945,19 +1043,17 @@ fi
     self.policy()
     with self.pause("fetch", "log", task, "first line"):
       self.assertIn("first line", self.task("--wait", "0.1", "show", task))
-      second = self.start("log", task, "second line")
-      self.addCleanup(second.communicate, timeout=15)
-      self.until(lambda: "second line" in self.git(
-        self.tasks, "show", "HEAD:T-0001-example.md"), "second commit blocked")
+      with self.gate("blocked", "log", task, "second line") as second:
+        self.assertNotIn("second line", self.git(
+          self.tasks, "show", "HEAD:T-0001-example.md"))
     self.finish(second)
     self.assertFalse(self.git(self.tasks, "status", "--porcelain"))
     for text in ("peer line", "first line", "second line"):
       self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                        .count(text), 1)
     self.assertEqual(self.trace.read_text().splitlines().count("fetch"), 1)
-    # The first publisher replayed and sent the second writer's journal.
-    # Its original commit ID is no longer an ancestor of the tracking tip.
-    self.assertEqual(self.trace.read_text().splitlines().count("push"), 2)
+    # Stale push, successful replay, then the second writer's push.
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 3)
 
   def test_paired_sync_fetch_keeps_both_records_locks(self):
     task = self.task("new", "--title", "Example")
@@ -966,14 +1062,14 @@ fi
     with self.pause("fetch", "sync", "--both", paired=True):
       self.failure("--wait", "0.1", "show", task, code=1)
 
-  def test_doctor_fetch_allows_reads(self):
+  def test_doctor_keeps_the_base_locks_during_fetch(self):
     task = self.task("new", "--title", "Example")
     self.pair(self.tasks)
     self.policy()
-    with self.pause("fetch", "doctor"):
-      self.assertIn(task, self.task("--wait", "0.1", "show", task))
+    with self.pause("fetch", "doctor", paired=True):
+      self.failure("--wait", "0.1", "show", task, code=1)
 
-  def test_doctor_lints_the_checkout_after_fetch(self):
+  def test_doctor_lints_before_fetch(self):
     self.pair(self.tasks)
     self.policy()
     self.intercept("""
@@ -981,6 +1077,7 @@ if [ "$7" = fetch ]; then
   echo invalid > "$2/.next-id"
 fi
 """)
+    self.task("doctor")
     self.assertIn("invalid .next-id", self.failure("doctor", code=1))
 
   def test_crash_before_push_leaves_one_syncable_journal_commit(self):
@@ -1002,15 +1099,17 @@ fi
     self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                      .count("save once"), 1)
 
-  def test_publisher_timeout_is_post_commit_and_syncable(self):
+  def test_writer_timeout_precedes_commit(self):
     task = self.task("new", "--title", "Example")
     remote, _ = self.pair(self.tasks)
     self.policy()
     with self.pause("push", "log", task, "first line"):
-      error = self.failure("--wait", "0.1", "log", task, "queued line")
-      self.assertIn("Records-Journal:", error)
-      self.assertIn("Do not repeat", error)
+      error = self.failure("--wait", "0.1", "log", task, "queued line", code=1)
+      self.assertNotIn("Records-Journal:", error)
     self.task("sync")
+    self.assertNotIn("queued line", self.git(remote, "show",
+                                             "HEAD:T-0001-example.md"))
+    self.task("log", task, "queued line")
     self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                      .count("queued line"), 1)
 

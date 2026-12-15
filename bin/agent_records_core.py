@@ -56,20 +56,6 @@ class RecordsError(Exception):
     self.code = code
 
 
-class LockTimeout(RecordsError):
-  """A lock wait expired, distinct from an uncertain Git timeout."""
-
-
-class LockDeadline:
-  """Share one monotonic deadline across a command's lock acquisitions."""
-
-  def __init__(self, seconds):
-    self.end = time.monotonic() + seconds
-
-  def remaining(self):
-    return max(0, self.end - time.monotonic())
-
-
 def now():
   return datetime.now().astimezone()
 
@@ -660,9 +646,27 @@ def active_hook(root):
   return None
 
 
+def publishing(root):
+  """An independent publisher still owns this writer's turn."""
+  directory = root / ".git"
+  if not directory.is_dir():
+    directory = git_path(root, "records-publishing").parent
+  for path in directory.glob("records-publishing-*"):
+    if not path.is_file():
+      continue
+    try:
+      with path.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+      return True
+    except FileNotFoundError:
+      pass
+  return False
+
+
 @contextmanager
 def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
-          unlocked=False):
+          unlocked=False, installing=False):
   held = []
   token = None
   try:
@@ -684,17 +688,22 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
         raise RecordsError("cannot open lock; run doctor to provision missing "
                            "locks, or check records directory access: " +
                            str(exc), 1)
+      held.append(fd)
       mode = fcntl.LOCK_EX if root in writes else fcntl.LOCK_SH
-      deadline = wait if isinstance(wait, LockDeadline) else LockDeadline(wait)
+      deadline = time.monotonic() + wait
       while True:
         try:
           fcntl.flock(fd, mode | fcntl.LOCK_NB)
+          # Check under the same lock the publisher released. A notice
+          # extends writer exclusion, with this root's original deadline.
+          if writes and not installing and publishing(root):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            raise BlockingIOError
           break
         except BlockingIOError:
-          if not deadline.remaining():
+          if time.monotonic() >= deadline:
             os.lseek(fd, 0, os.SEEK_SET)
             holder = os.read(fd, 4096).decode(errors="replace").strip()
-            os.close(fd)
             message = "lock held by "
             try:
               info = json.loads(holder)
@@ -713,9 +722,8 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
                 pass
             except (ValueError, KeyError, TypeError, RecordsError):
               holder = holder or "another reader or writer"
-            raise LockTimeout(message + holder + "; retry", 1)
-          time.sleep(min(0.05, deadline.remaining()))
-      held.append(fd)
+            raise RecordsError(message + holder + "; retry", 1)
+          time.sleep(max(0, min(0.05, deadline - time.monotonic())))
       if root in writes:
         os.ftruncate(fd, 0)
         os.write(fd, (json.dumps({"pid": os.getpid(), "agent": agent,
@@ -1546,13 +1554,11 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
       validate_root(root, "tasks")
     else:
       validate_root(root, "changelog")
-  deadline = LockDeadline(wait)
-  lock_wait = deadline if independent else wait
   pending_since = None
   while True:
     with ExitStack() as local:
       authoritative = local.enter_context(locks(
-        roots, writes, lock_wait, agent, operation, unlocked))
+        roots, writes, wait, agent, operation, unlocked))
       journals = [read_journal(root) for root in roots]
       pending = any(journals)
       if pending and not writes:
@@ -1585,27 +1591,16 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
                              "--agent ID recover or agent-changelog --agent "
                              "ID recover explicitly", 5)
       elif not pending or not auto_recover:
-        if not writes:
-          yield authoritative
-          return
-        from agent_records_publish import (independent_history, notices,
-                                           wait_for_turn)
         eligible = independent() if callable(independent) else independent
-        if eligible and len(writes) == 1 and independent_history(writes[0]):
-          token = LOCAL_PHASE.set((local, deadline, agent))
-          try:
-            yield authoritative
-          finally:
-            LOCAL_PHASE.reset(token)
-          return
-        # Independent writers announce before dropping these same locks.
-        # Wait outside them, then re-read under the original lock order.
-        earlier = notices(roots)
-        if earlier:
-          local.close()
-          wait_for_turn(earlier, deadline)
-          lock_wait = deadline
-          continue
+        if eligible and len(writes) == 1:
+          from agent_records_publish import independent_history
+          if independent_history(writes[0]):
+            token = LOCAL_PHASE.set((local, wait, agent))
+            try:
+              yield authoritative
+            finally:
+              LOCAL_PHASE.reset(token)
+            return
         yield authoritative
         return
     if not writes:
@@ -1634,42 +1629,30 @@ def copy_signing_config(root, temp):
       git(temp, "config", key, value.strip())
 
 
-def doctor_records(root, kind, other, ordered, push, allow_drift, wait, local):
-  """Fetch first, then lint and measure drift against one local view."""
-  errors = []
-  code = 1
-  tip = None
-  with ExitStack() as stack:
-    if push_enabled(push, root):
-      from agent_records_publish import (
-        fetch_tip, publication_turn, queued_ahead, upstream)
-      stack.enter_context(publication_turn(root, str(uuid.uuid4()), local, wait))
-      try:
-        target = upstream(root)
-        tip = fetch_tip(root, target)
-      except RecordsError as exc:
-        errors.append("upstream status unknown: " + str(exc))
-        code = exc.code
+def doctor_records(root, kind, push, other, allow_drift):
+  """Check local records and live drift together under the records locks."""
+  if kind == "tasks":
+    from agent_records_tasks import lint_tasks
+    errors = lint_tasks(root, other)
+  else:
+    from agent_records_changelog import lint_records
+    errors = lint_records(root, other)
 
-      stack.enter_context(locks(ordered, wait=wait))
-      if any(read_journal(path) for path in ordered if path):
-        raise RecordsError("pending journal needs recovery", 5)
-    if kind == "tasks":
-      from agent_records_tasks import lint_tasks
-      errors.extend(lint_tasks(root, other))
-    else:
-      from agent_records_changelog import lint_records
-      errors.extend(lint_records(root, other))
-    if tip:
-      if upstream(root) != target:
-        raise RecordsError("records upstream changed during doctor", 5)
+  code = 1
+  if push_enabled(push, root):
+    from agent_records_publish import fetch_tip, upstream
+    try:
+      target = upstream(root)
+      tip = fetch_tip(root, target)
       ahead, behind = git(root, "rev-list", "--left-right", "--count",
                           "HEAD..." + tip)[1].split()
+    except RecordsError as exc:
+      errors.append("upstream status unknown: " + str(exc))
+      code = exc.code
+    else:
       name = target.remote + "/" + target.ref.removeprefix("refs/heads/")
       report = f"upstream {name}: ahead {ahead}, behind {behind}"
-      if behind == "0" and ahead != "0" and queued_ahead(root, tip, int(ahead)):
-        print(report + " (queued for publication)")
-      elif not allow_drift and (ahead != "0" or behind != "0"):
+      if not allow_drift and (ahead != "0" or behind != "0"):
         errors.append(report)
       else:
         print(report)
@@ -1679,7 +1662,6 @@ def doctor_records(root, kind, other, ordered, push, allow_drift, wait, local):
 
 def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
            allow_drift=False):
-  wait = LockDeadline(wait)
   validate_root(root, kind)
   if other:
     validate_root(other, "changelog" if kind == "tasks" else "tasks")
@@ -1693,8 +1675,7 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
   for path in ordered:
     if path:
       (path / ".records.lock").touch(mode=0o600, exist_ok=True)
-  with ExitStack() as local:
-    local.enter_context(locks(ordered, [root], wait, "doctor", "probe"))
+  with locks(ordered, [root], wait, "doctor", "probe"):
     if any(read_journal(path) for path in ordered if path):
       raise RecordsError("pending journal needs recovery", 5)
     probe = root / (".records-probe-" + uuid.uuid4().hex)
@@ -1706,7 +1687,7 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
                          "writable roots: " + str(exc), 1)
     finally:
       probe.unlink(missing_ok=True)
-    doctor_records(root, kind, other, ordered, push, allow_drift, wait, local)
+    doctor_records(root, kind, push, other, allow_drift)
   with tempfile.TemporaryDirectory() as temp:
     git(temp, "init", "-q")
     copy_signing_config(root, temp)

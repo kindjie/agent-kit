@@ -792,9 +792,9 @@ remotes. Cover a stale push, concurrent log appends, duplicate allocations,
 partial delivery, joint sync of a transfer to a new task and recovery
 without repeating the original write. The publication suite pauses Git to
 check that independent writes release both records locks during fetch and
-push. Reads must succeed during replay, a second writer can commit before
-publication finishes, and a killed or timed-out publisher leaves a commit
-that sync delivers once. Unrelated lint errors still prevent a task commit.
+push. Reads must succeed during replay. A later writer must wait before
+committing, and a killed publisher leaves a commit that sync delivers
+once. Unrelated lint errors still prevent a task commit.
 
 Socket barriers exercise task allocation, linked creation, both close
 commands, transfer and joint sync. Check the exact sequence of commits,
@@ -806,9 +806,11 @@ a task between pushes and the second push archives it. Separate rejected
 closes can also leave an invalid pair.
 The tests pin those outcomes as well as successful recovery where possible.
 
-Check delivery by an earlier writer, concurrent doctor drift, a local
-commit between validation and installation and a shared lock deadline
-with a virtual clock.
+Check concurrent doctor drift and a writer waiting during installation.
+Use a virtual clock with two successive lock holders to check each root's
+wait on linked edits. Race a stale task log with a claim and check both
+exits and remote markers before joint sync. Also exercise a changelog
+replay while a waiting writer holds the task lock.
 
 The planning suite checks reciprocal links, log prefixes and timestamp
 parsing, including hour 24 and invalid offset minutes. Check that the installer
