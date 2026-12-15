@@ -219,7 +219,9 @@ Record anything that outlives your session as you create it:
 `agent-changelog new --scope ... --slug ... --kind worktree|stash|branch|
 scratch|asset|backup|tool|service|other --location ... --why ...
 --cleanup-when ... --cleanup-how ...`, with `--task` and `--repo` where
-they apply. Update it as things change (`update`), and `close <entry>
+they apply. For PR work add `--branch change/topic` with the short head
+branch so the merge reminder can find the entry.
+Update it as things change (`update`), and `close <entry>
 --what ...` once cleaned up. State you remove in the same session needs no
 entry.
 

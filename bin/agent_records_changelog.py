@@ -11,7 +11,7 @@ from pathlib import Path
 
 from agent_records_core import (
   RecordsError, comma, duration, joined, machine, mutate, mutate_cross,
-  one_line,
+  git, one_line,
   parse_document, parse_record_date, record_locks, render_document,
   repo_key, slug,
   stamp, lint_layout, config, pending_seconds,
@@ -19,7 +19,7 @@ from agent_records_core import (
 
 
 ENTRY_ORDER = ("date", "machine", "agent", "kind", "status", "location",
-               "why", "cleanup-when", "cleanup-how", "notes", "repos",
+               "why", "cleanup-when", "cleanup-how", "notes", "branch", "repos",
                "tasks", "closed")
 MISTAKE_ORDER = ("date", "machine", "agent", "severity", "status", "scope",
                  "summary", "impact", "cause", "detection",
@@ -158,6 +158,13 @@ def new_entry(root, tasks_root, args, agent, push, mistake=False):
               "notes": one_line(notes) if notes != "-" else "",
               "repos": default_repos(args.repo),
               "tasks": task_ids(tasks_root, args.task or []), "closed": ""}
+    if args.branch is not None:
+      branch = one_line(args.branch, "branch")
+      if (branch.startswith("-") or branch == "HEAD" or
+          git(root, "check-ref-format", "refs/heads/" + branch,
+              check=False)[0]):
+        raise RecordsError("invalid branch name", 2)
+      fields["branch"] = branch
     order = ENTRY_ORDER
   if path.exists():
     raise RecordsError("record already exists: " + str(path), 1)

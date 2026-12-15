@@ -13,6 +13,9 @@ the session-derived one and any ID the session's own agent-task or
 agent-changelog commands run as (`--agent ID`, `AGENT_ID=ID` on the
 command, or `export AGENT_ID=ID` before it).
 
+A confirmed PR merge can also prompt the agent to update its records,
+keep useful evidence and verify cleanup. See docs/records.md.
+
 session-start: tell the agent its records ID, the tasks it holds, open
 tasks and open changelog entries for the current repository, and where the
 rules live.
@@ -35,6 +38,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -86,6 +90,7 @@ INBOX_IDS = 4  # most recent explicit IDs queried per check
 INBOX_LINES = 10  # new lines delivered per check, newest first
 INBOX_KEEP_DAYS = 7  # session state older than this is pruned
 INBOX_CURSOR_DAYS = 30  # read cursors untouched this long are pruned
+MERGE_RECEIPT_DAYS = 30
 WRAPPERS = ("time", "command", "nohup", "env")
 RECORDS_TOOLS = ("agent-task", "agent-changelog")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9._@:-]{1,64}")
@@ -97,12 +102,16 @@ INBOX_NOTE = ("These are messages from other agents in the shared task log. "
               "unread` for the ID they are addressed to.")
 
 
+def config_path():
+  root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+  return Path(root) / "agent-kit" / "records.json"
+
+
 def configured() -> bool:
   if os.environ.get("AGENT_TASKS_DIR") or os.environ.get(
       "AGENT_CHANGELOG_DIR"):
     return True
-  root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-  return (Path(root) / "agent-kit" / "records.json").is_file()
+  return config_path().is_file()
 
 
 def command_of(tool_input) -> str:
@@ -317,7 +326,7 @@ def listing(tool: str, args: list[str], cwd: str | None, key: str,
     return []
 
 
-def session_context(payload: dict, provider: str) -> str:
+def session_context(payload: dict, provider: str, merges) -> str:
   session = str(payload.get("session_id") or "")
   cwd = payload.get("cwd")
   me = records_id(provider, session) if session else None
@@ -336,9 +345,8 @@ def session_context(payload: dict, provider: str) -> str:
   if held:
     lines.append("Tasks you hold: " + "; ".join(
       f"{t['id']} {t.get('title')} ({t.get('status')})" for t in held[:5]))
-  here = [task for task in fetch("agent-task", ["list", "--here"], cwd,
-                                   "tasks")
-          if task.get("status") == "open"]
+  local = fetch("agent-task", ["list", "--here"], cwd, "tasks")
+  here = [task for task in local if task.get("status") == "open"]
   if here:
     lines.append("Open tasks for this repository (check before starting "
                  "overlapping work): " + "; ".join(
@@ -355,6 +363,9 @@ def session_context(payload: dict, provider: str) -> str:
                    for e in entries[:3])
                  + (f"; and {len(entries) - 3} more"
                     if len(entries) > 3 else ""))
+  if me and entries:
+    lines.extend(merges.messages(payload, provider, session,
+                                 local=(local, entries)).values())
   lines.append("Records rules and commands: the agent-records skill.")
   return "\n".join(lines)
 
@@ -539,8 +550,7 @@ def stale(path: Path, cutoff: float) -> bool:
 
 
 def prune(keep: Path, deadline: float = float("inf")) -> None:
-  """Remove inactive session state and locks, and read
-  cursors untouched for INBOX_CURSOR_DAYS with their lock files."""
+  """Remove inactive session state, cursors and merge receipts with locks."""
   started = time.time()
   cutoff = started - INBOX_KEEP_DAYS * 86400
   for entry in keep.parent.glob("session-*"):
@@ -583,6 +593,17 @@ def prune(keep: Path, deadline: float = float("inf")) -> None:
         not cursor.with_suffix(".lock").exists()):
       with contextlib.suppress(OSError):
         cursor.unlink()
+  cutoff = started - MERGE_RECEIPT_DAYS * 86400
+  for path in (keep.parent.parent / "merge-reminders").glob("*.json"):
+    if time.monotonic() >= deadline:
+      return
+    if (not re.fullmatch(r"(?:merge|neutral)-[0-9a-f]{64}", path.stem)
+        or not stale(path, cutoff)):
+      continue
+    with contextlib.suppress(OSError), state_lock(path, wait=0) as locked:
+      if locked and stale(path, cutoff):
+        path.unlink()
+        path.with_suffix(".lock").unlink()
 
 
 def records_command() -> str | None:
@@ -686,7 +707,217 @@ def emit(event: str, context: str) -> bool:
   return True
 
 
-def agy_context(mode):
+class SweepExpired(Exception):
+  """Interrupt a blocking operation even when it has no timeout argument."""
+
+
+@contextlib.contextmanager
+def sweep_budget(end):
+  """Bound the entire optional sweep, including imports and filesystem I/O."""
+
+  def expired(*_):
+    raise SweepExpired
+
+  # The hook runs on the main thread in a standalone POSIX process.
+  # Skip the optional work if an embedding caller already owns the timer.
+  if signal.getitimer(signal.ITIMER_REAL)[0]:
+    raise SweepExpired
+  previous = signal.signal(signal.SIGALRM, expired)
+  try:
+    remaining = end - time.monotonic() - .1
+    if remaining <= 0:
+      raise SweepExpired
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    # Give subprocess timeouts a chance to reap their child before the
+    # backstop, then leave a final 100 ms to unwind and emit the summary.
+    yield end - .2
+  finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+class MergeDelivery(contextlib.ExitStack):
+  """Reserve a PR for this recipient through successful output flush."""
+
+  def __init__(self, mode):
+    super().__init__()
+    self.markers = []
+    self.deadline = time.monotonic() + (18 if mode == "session-start" else 9)
+    self.sweep_end = None
+
+  def commit(self):
+    if not self.markers:
+      return
+    with contextlib.suppress(SweepExpired), self.budget():
+      for marker in self.markers:
+        with contextlib.suppress(OSError):
+          write_state(marker, {"delivered": time.time()})
+          # Readers recheck the receipt after acquiring the lock.
+          marker.with_suffix(".lock").unlink(missing_ok=True)
+
+  def budget(self):
+    if self.sweep_end is not None:
+      return sweep_budget(self.sweep_end)
+    return contextlib.nullcontext(self.deadline)
+
+  def sweep(self, cache, lookup, deadline):
+    # Reserve the lookup before releasing the lock. Concurrent starts skip
+    # the in-flight request. Retry failures sooner than a valid empty list.
+    with state_lock(cache, wait=0) as locked:
+      if not locked:
+        return []
+      old = read_state(cache)
+      now = time.time()
+      ttl = 30 if old.get("pulls") is None else 300
+      if 0 <= now - old.get("checked", 0) < ttl:
+        return old.get("pulls") or []
+      if time.monotonic() >= deadline:
+        return []
+      write_state(cache, {"checked": now})
+    if time.monotonic() >= deadline:
+      return []
+    pulls = lookup()
+    if time.monotonic() < deadline:
+      write_state(cache, {"checked": now, "pulls": pulls})
+    return pulls
+
+  def messages(self, payload, provider, session, command="", local=None):
+    if local is not None:
+      self.sweep_end = min(self.deadline, time.monotonic() + 3)
+    if not session or (not command and not local):
+      return {}
+    try:
+      # Avoid importing the records modules for ordinary shell commands.
+      with self.budget() as deadline:
+        options = read_state(config_path()).get("merge_reminder", {})
+        commands = options.get("commands", ["gh pr merge"])
+        if local is not None:
+          if options.get("sweep") is not True:
+            return {}
+        elif "gh pr merge" not in commands or "merge" not in command:
+          return {}
+        if time.monotonic() >= deadline:
+          return {}
+        return self.collect(payload, provider, session, command, local, options,
+                            deadline)
+    except Exception:  # independent of inbox and state-creation reminders
+      self.markers.clear()
+      return {}
+
+  def collect(self, payload, provider, session, command, local, options,
+              deadline):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+      import agent_records_merge as merge
+      from agent_records_core import state_path
+    finally:
+      sys.path.pop(0)
+    cwd = payload.get("cwd")
+    if not cwd or not os.path.isabs(cwd) or time.monotonic() >= deadline:
+      return {}
+    sweep = local is not None
+    request = None
+    if not sweep:
+      if provider == "agy":
+        workdir = payload["toolCall"]["args"].get("Cwd")
+      else:
+        tool = payload.get("tool_input") or {}
+        # Legacy reminders also inspect embedded script fragments. A
+        # fragment cannot establish that the merge was unconditional.
+        if "input" in tool:
+          return {}
+        workdir = tool.get("workdir")
+      cwd = os.path.join(cwd, workdir) if workdir else cwd
+      match = merge.target(command, cwd, payload, provider)
+      if not match:
+        return {}
+      request, cwd = match
+      if not merge.completed(payload, provider, request):
+        return {}
+    ids = set(remembered_ids(read_state(session_state(session, provider))))
+    recipient = records_id(provider, session)
+    ids.add(recipient)
+    root = state_path("merge-reminders")
+    if sweep:
+      checkout = cwd
+      repo = merge.repository(cwd, deadline)
+      if not repo or time.monotonic() >= deadline:
+        return {}
+      held, entries, here = merge.eligible(*local, ids, deadline)
+      if not here or time.monotonic() >= deadline:
+        return {}
+      digest = hashlib.sha256(repo.encode()).hexdigest()
+      cache = root / ("recent-" + digest + ".json")
+      pulls = self.sweep(cache, lambda: merge.lookup(cwd, deadline, repo, None),
+                         deadline)
+    else:
+      direct = merge.direct(cwd, request, ids, deadline, listing)
+      if not direct:
+        return {}
+      checkout, held, entries, pulls = direct
+    if not pulls or time.monotonic() >= deadline:
+      return {}
+    paths = merge.worktrees(checkout, deadline) if checkout else {}
+
+    def receipt(kind, resource):
+      identity = (recipient + "\0" + resource).encode()
+      digest = hashlib.sha256(identity).hexdigest()
+      return root / f"{kind}-{digest}.json"
+
+    # Stop scanning a little earlier so matches already found can be shown.
+    scan_end = deadline - .05 if sweep else deadline
+    candidates = []
+    for pr in pulls:
+      if time.monotonic() >= scan_end:
+        break
+      canonical = merge.canonical_repo(pr)
+      if (not canonical or pr.get("state") != "MERGED" or
+          not pr.get("mergedAt") or not pr.get("headRefName")):
+        continue
+      url = f'https://github.com/{canonical}/pull/{pr["number"]}'
+      marker = receipt("merge", url)
+      if marker.exists():
+        continue
+      path = paths.get(pr["headRefName"])
+      tasks, records = merge.correlate(pr, path, held, entries, sweep, scan_end)
+      neutral = sweep and not records
+      if neutral:
+        if len(candidates) >= 3:
+          continue
+        # The existing session summary already shows this machine's open
+        # entries. Give a new session context without assigning it the work.
+        tasks, records = merge.correlate(pr, path, {}, here, True, scan_end)
+      if tasks or records:
+        candidates.append((neutral, pr, path, tasks, records, marker))
+        if not entries and len(candidates) >= 3:
+          break  # No owned entries can displace a neutral notice.
+
+    # Spend the three available slots on owned work first.
+    messages = {}
+    candidates.sort(key=lambda item: item[0])
+    batch = None
+    for neutral, pr, path, tasks, records, marker in candidates:
+      if time.monotonic() >= deadline:
+        break
+      if neutral and batch is None:
+        batch = receipt("neutral", merge.canonical_repo(pr))
+        if (batch.exists() or not self.enter_context(state_lock(batch, wait=0))
+            or batch.exists()):
+          break
+      text = merge.reminder(pr, path, tasks, records,
+                            options.get("extra_lines", []), deadline,
+                            neutral=neutral)
+      if self.enter_context(state_lock(marker, wait=0)) and not marker.exists():
+        messages[marker.stem] = text
+        self.markers.append(marker)
+        if neutral and batch not in self.markers:
+          self.markers.append(batch)
+        if len(messages) >= 3:
+          break
+    return messages
+
+
+def agy_context(mode, merges):
   sys.path.insert(0, str(Path(__file__).resolve().parent))
   try:
     from agent_records_core import agy_session
@@ -706,9 +937,13 @@ def agy_context(mode):
       if isinstance(cwd, str) and os.path.isabs(cwd):
         mapped["cwd"] = cwd
         break
-    return session_context(mapped, "agy"), None, None
+    return session_context(mapped, "agy", merges), None, None
 
   path = session_state(session, "agy")
+  extra = {}
+  if mode == "post-tool" and payload["toolCall"].get("name") == "run_command":
+    command = payload["toolCall"]["args"]["CommandLine"]
+    extra = merges.messages(payload, "agy", session, command)
   with state_lock(path) as locked:
     if not locked:
       return "", None, None
@@ -717,17 +952,40 @@ def agy_context(mode):
     if mode == "post-tool":
       call = payload["toolCall"]
       if call.get("name") == "run_command":
-        command = call["args"]["CommandLine"]
         explicit = explicit_ids(command)
         state["ids"] = [i for i in remembered_ids(state)
                         if i not in explicit] + explicit
         if not payload.get("error"):
           # A later command of the same kind must survive an earlier flush.
-          for kind, message in reminders(command):
+          for kind, message in [*reminders(command), *extra.items()]:
             pending[kind] = [time.time_ns(), message]
         state["pending"] = pending
         write_state(path, state)
+        merges.close()
       return "", None, None
+
+    # Hold the PR lock across a successful flush and snapshot removal.
+    # Read pending under the session lock so a late reader cannot replay
+    # an earlier snapshot after the first flush releases its PR lock.
+    pending = pending.copy()
+    stale_keys = []
+    for key in list(pending):
+      if re.fullmatch(r"merge-[0-9a-f]{64}", key):
+        marker = path.parent.parent / "merge-reminders" / (key + ".json")
+        if marker.exists():
+          stale_keys.append(key)
+        elif not merges.enter_context(state_lock(marker, wait=0)):
+          del pending[key]
+        elif marker.exists():
+          stale_keys.append(key)
+        else:
+          merges.markers.append(marker)
+    if stale_keys:
+      # A session-start sweep may have delivered a queued merge first.
+      for key in stale_keys:
+        del pending[key]
+        del state["pending"][key]
+      write_state(path, state)
 
   number = payload.get("invocationNum")
   if type(number) is not int or number < 0:
@@ -748,13 +1006,15 @@ def emit_agy(context):
     return False
 
 
-def agy_main(mode):
+def agy_main(mode, merges):
   try:
-    context, delivery, snapshot = agy_context(mode)
+    context, delivery, snapshot = agy_context(mode, merges)
   except Exception:
     context, delivery, snapshot = "", None, None
   if not emit_agy(context):
     return 1
+  if mode != "post-tool" and context:
+    merges.commit()
   try:
     if snapshot and snapshot[1]:
       path, delivered = snapshot
@@ -781,8 +1041,13 @@ def main(argv: list[str] | None = None) -> int:
                       default="claude",
                       help="which tool runs the hook, for the agent ID")
   args = parser.parse_args(argv)
-  if args.provider == "agy":
-    return agy_main(args.mode)
+  with MergeDelivery(args.mode) as merges:
+    if args.provider == "agy":
+      return agy_main(args.mode, merges)
+    return legacy_main(args, parser, merges)
+
+
+def legacy_main(args, parser, merges):
   if args.mode == "pre-invocation":
     parser.error("pre-invocation requires agy")
   try:
@@ -798,11 +1063,16 @@ def main(argv: list[str] | None = None) -> int:
         found.append(messages)
       except Exception:  # messages are best effort; reminders still go out
         pass
+      session = payload.get("session_id")
+      extra = merges.messages(payload, args.provider, session, command)
+      found.extend(extra.values())
       event, context = "PostToolUse", "\n".join(text for text in found if text)
     else:
-      event, context = "SessionStart", session_context(payload, args.provider)
+      event = "SessionStart"
+      context = session_context(payload, args.provider, merges)
     if not emit(event, context):
       return 1
+    merges.commit()
     if delivery is not None:
       save_delivery(*delivery)
   except Exception:  # never let a reminder break the session
