@@ -553,33 +553,40 @@ The optional `records.json` section has these public defaults.
   commands, redirects and trailing pipes. Prefer an explicit PR number.
   The hook never evaluates shell expressions. Dynamic selectors, unknown
   flags and background jobs are skipped. With no selector only the branch
-  current after the command is visible. Use the sweep for `--auto`.
-- Lookups use authenticated `gh`. The hook respects a supplied Codex
-  `tool_input.workdir`, agy `Cwd` and literal `cd` paths. Otherwise it
-  uses the event's `cwd`. The default repository comes from the checkout's
+  current after the command is visible. With `--auto`, the hook checks
+  once at command completion. If the PR is still open, the optional
+  sweep can pick it up later. The hook ignores `--disable-auto`.
+- Lookups use authenticated `gh`. The hook starts at the event's `cwd`,
+  accounts for Codex `tool_input.workdir` or agy `Cwd`, then follows literal
+  `cd`, `pushd` and `popd`. The default repository comes from the checkout's
   github.com `origin`. For `-R owner/repo` or `--repo owner/repo` outside
   that checkout, the hook looks for a registered checkout with a matching
-  origin. Without one, only records keyed by the full `owner/repo` qualify.
-  Forks targeting a different upstream and renamed repositories can miss
-  reminders until local remotes and record keys agree.
+  origin. A same-name checkout with an old owner also qualifies if the
+  PR URL returned through that origin matches the requested repository.
+  The hook uses this canonical URL for matching and delivery receipts.
+  Without a checkout, only records keyed by the full `owner/repo` qualify.
 - Direct delivery requires a [confirmed merge](https://cli.github.com/manual/gh_pr_view)
   within five minutes. Queued PRs and explicit failures stay silent. Some
   Codex results supply only raw output. A silent failure against a PR just
-  merged elsewhere can look identical to success. Missing or slow lookups
-  fail quietly.
+  merged elsewhere can look identical to success. Direct GitHub lookups
+  get up to eight seconds within the nine-second post-tool budget shared
+  with inbox and records queries. Missing or slow lookups fail quietly.
 - `extra_lines` appends up to two local lines of 160 characters each.
 - With `sweep` enabled, session start checks this repository's open entries
   for merges made elsewhere. A fresh session gets a neutral notice about
   matching entries belonging to other agents. This grants no ownership or
   cleanup authority. One `gh pr list` call requests up to 30 merged PRs
-  with a 2.5 second timeout. The list is ordered by creation, so a
-  long-running PR merged recently may be absent. Results and failures
-  are cached per repository for five minutes. Up to three matches newer
-  than their entries are shown per start.
+  within the sweep's three-second budget. The list is ordered by creation,
+  so a long-running PR merged recently may be absent. Results, including
+  empty lists, are cached per repository for five minutes. Failed lookups
+  can retry after 30 seconds. Up to three matches newer than their entries
+  appear per start, with owned work first. Each session sees at most one
+  batch of neutral notices per repository.
 
 The cache and delivery markers live in
 `${XDG_STATE_HOME:-~/.local/state}/agent-kit/merge-reminders/`. Each
 session ID gets its own once-per-PR marker after successful output.
+Inbox maintenance expires receipts after 30 days.
 agy queues the reminder until its next invocation. A queued reminder
 cannot suppress a session-start sweep before delivery.
 

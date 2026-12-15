@@ -231,7 +231,7 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     for cmd in ("echo gh pr merge 42", "gh pr view", "gh pr merge --help",
                 "cat <<EOF\ngh pr merge 42\nEOF", "gh pr merge 42 || true",
                 "# gh pr merge 42", "gh pr merged",
-                "gh pr merge --auto", "gh pr merge --disable-auto",
+                "gh pr merge --disable-auto",
                 "gh pr merge -R org/elsewhere 42", "gh pr merge $PR",
                 "GH_REPO=org/other gh pr merge 42"):
       self.assertEqual(self.invoke(cmd=cmd), "", cmd)
@@ -361,8 +361,8 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
         self.assertIn("Your agent ID", text)
         self.assertNotIn("Merged #", text)
     self.assertEqual(len(timeouts), 1)
-    self.assertLessEqual(timeouts[0], 2.5)
-    with patch("time.time", return_value=self.now.timestamp() + 310):
+    self.assertLessEqual(timeouts[0], 2.9)  # reserve time for cleanup
+    with patch("time.time", return_value=self.now.timestamp() + 35):
       self.assertIn("Merged #42", self.invoke(mode="session-start"))
 
   def test_wrong_repo_or_selector_never_acknowledged(self):
@@ -426,7 +426,9 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     for repo in ("other/demo", "org/elsewhere", "other.example/org/demo"):
       cmd = f"gh pr merge 42 -R {repo} --squash | tail"
       self.assertEqual(self.invoke(cmd=cmd, cwd=str(self.root)), "")
-    self.assertFalse(self.calls.exists())
+    # Only the same-named candidate warrants a redirect check.
+    args, = map(json.loads, self.calls.read_text().splitlines())
+    self.assertIn("github.com/org/demo", args)
     cmd = "gh pr merge 42 -R org/demo --squash 2>&1 | tail -2"
     text = self.invoke(cmd=cmd, cwd=str(self.root))
     self.assertIn("Merged #42", text)
@@ -436,9 +438,12 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
   def test_auto_waits_for_sweep(self):
     self.own()
     self.config(sweep=True)
+    self.pulls(dict(self.pull, state="OPEN", mergedAt=None))
     self.assertEqual(self.invoke(cmd="cd . && gh pr merge 42 -R org/demo "
                                  "--squash --auto 2>&1 | tail -2"), "")
-    self.assertFalse(self.calls.exists())
+    args, = map(json.loads, self.calls.read_text().splitlines())
+    self.assertIn("view", args)
+    self.pulls(self.pull)
     self.assertIn("Merged #42", self.invoke(mode="session-start"))
 
   def test_unrelated_sole_claim_cannot_silence_owner(self):
@@ -610,3 +615,187 @@ print(json.dumps(rows if "list" in sys.argv else rows[0]))
     self.assertIn("Merged #42", text)
     self.assertIn("Log merge", text)
     self.assertEqual(text.count("Merged #"), 3)
+
+  def test_redirected_origin_canonical_url_and_receipt(self):
+    self.own()
+    canonical = "https://github.com/new/team/pull/42"
+    self.pulls(dict(self.pull, url=canonical))
+    self.fields.pop("branch")
+    self.fields["why"] = "Retain until " + canonical
+    self.assertIn("Merged #42", self.invoke())
+    args, = map(json.loads, self.calls.read_text().splitlines())
+    self.assertIn("github.com/org/demo", args)
+    subprocess.run(["git", "remote", "set-url", "origin",
+                    "https://github.com/new/team.git"],
+                   cwd=self.repo, check=True)
+    self.assertEqual(self.invoke(), "")
+
+  def test_canonical_repo_flag_uses_old_origin_not_unrelated_fork(self):
+    self.own()
+    registry = self.root / "agent-kit/repo-keys.json"
+    registry.write_text(json.dumps({
+      "keys": {"demo": str(self.repo)}, "events": []}))
+    cmd = "gh pr merge 42 -R new/demo --squash"
+    for url in ("https://github.com/other/demo/pull/42",
+                "https://github.com/new/demo/pull/43",
+                "https://example.com/new/demo/pull/42",
+                "https://github.com/new/demo/pull/42/files"):
+      self.pulls(dict(self.pull, url=url))
+      self.assertEqual(self.invoke(cmd=cmd, cwd=str(self.root)), "")
+    self.pulls(dict(self.pull, url="https://github.com/new/demo/pull/42"))
+    self.assertIn("Merged #42", self.invoke(cmd=cmd, cwd=str(self.root)))
+    calls = list(map(json.loads, self.calls.read_text().splitlines()))
+    self.assertEqual(len(calls), 5)
+    self.assertTrue(all("github.com/org/demo" in call for call in calls))
+
+  def test_canonical_url_selector_and_fork_mismatch(self):
+    self.own()
+    canonical = "https://github.com/new/demo/pull/42"
+    self.pulls(dict(self.pull, url=canonical))
+    fork = f"gh pr merge {canonical} -R fork/demo"
+    self.assertEqual(self.invoke(cmd=fork), "")
+    self.assertIn("Merged #42", self.invoke(cmd=f"gh pr merge {canonical}"))
+
+  def test_redirected_sweep_verifies_pull_urls(self):
+    self.own()
+    self.config(sweep=True)
+    self.pulls(dict(self.pull, url="https://github.com/new/demo/pull/42"),
+               dict(self.pull, number=43,
+                    url="https://github.com/new/demo/issues/43"))
+    text = self.invoke(mode="session-start")
+    self.assertIn("Merged #42", text)
+    self.assertNotIn("Merged #43", text)
+
+  def test_direct_gh_timeout_uses_remaining_hook_budget(self):
+    self.own()
+    actual = subprocess.run
+    limits = []
+
+    def timed(args, **kw):
+      if args[0] == "gh":
+        limits.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(args, kw["timeout"])
+      return actual(args, **kw)
+
+    with patch("subprocess.run", timed):
+      self.assertEqual(self.invoke(), "")
+      with patch.object(HOOK, "inbox_context", side_effect=self.slow_inbox):
+        with patch("time.monotonic", return_value=100) as clock:
+          self.clock = clock
+          self.assertEqual(self.invoke(), "")
+    self.assertEqual(len(limits), 2)
+    self.assertTrue(7 < limits[0] <= 8, limits)
+    self.assertTrue(0 < limits[1] <= 3, limits)
+
+  def slow_inbox(self, *args):
+    self.clock.return_value += 6
+    return "", None
+
+  def test_successful_empty_sweep_stays_cached(self):
+    self.own()
+    self.config(sweep=True)
+    self.pulls()
+    self.invoke(mode="session-start")
+    self.pulls(self.pull)
+    with patch("time.time", return_value=self.now.timestamp() + 60):
+      self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+    with patch("time.time", return_value=self.now.timestamp() + 310):
+      self.assertIn("Merged #42", self.invoke(mode="session-start"))
+    self.assertEqual(len(self.calls.read_text().splitlines()), 2)
+
+  def test_auto_already_merged_reminds_immediately(self):
+    self.own()
+    self.config(sweep=True)
+    text = self.invoke(cmd="gh pr merge 42 --auto --squash 2>&1 | tail")
+    self.assertIn("Merged #42", text)
+    self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+    self.assertNotIn("Merged #42", self.invoke(mode="session-start"))
+
+  def test_other_foreground_shapes(self):
+    self.own()
+    for i, shape in enumerate((
+        "if ready; then gh pr merge N; fi", "time gh pr merge N",
+        "nohup gh pr merge N", "{ gh pr merge N; }", "! gh pr merge N",
+        "gh pr merge N --body-file - <<'EOF'\ntext\nEOF",
+        "(cd elsewhere && echo ok); gh pr merge N",
+        "pushd elsewhere && popd && gh pr merge N",
+    ), 50):
+      self.pulls(dict(self.pull, number=i, url=self.pull["url"][:-2] + str(i)))
+      with self.subTest(shape=shape):
+        text = self.invoke(cmd=shape.replace("N", str(i)))
+        self.assertIn(f"Merged #{i}", text)
+
+  def test_pushd_enters_literal_directory(self):
+    self.own()
+    cmd = "pushd repo && gh pr merge 42"
+    self.assertIn("Merged #42", self.invoke(cmd=cmd, cwd=str(self.root)))
+
+  def test_only_one_neutral_batch_per_session(self):
+    self.config(sweep=True)
+    self.pulls(*(dict(self.pull, number=i, url=self.pull["url"][:-2] + str(i))
+                 for i in range(100, 105)))
+    self.assertEqual(self.invoke(mode="session-start").count("Merged #"), 3)
+    self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+    self.own()
+    self.assertIn("Log merge", self.invoke(mode="session-start"))
+
+  def test_codex_queued_auto_checks_authoritative_state(self):
+    self.own("codex")
+    self.pulls(dict(self.pull, state="OPEN", mergedAt=None))
+    cmd = "gh pr merge --auto 42"
+    output = "Added to the merge queue"
+    self.assertEqual(self.invoke("codex", cmd=cmd, tool_response=output), "")
+    self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+  def test_prune_only_stale_idle_receipts(self):
+    self.config(sweep=True)
+    self.assertIn("Merged #", self.invoke(mode="session-start"))
+    folder = self.root / "agent-kit/merge-reminders"
+    marker, = folder.glob("merge-*.json")
+    batch, = folder.glob("neutral-*.json")
+    cache, = folder.glob("recent-*.json")
+    keep = HOOK.session_state(SESSION, "claude")
+    HOOK.prune(keep)
+    self.assertTrue(marker.exists())
+    for path in (marker, batch, cache):
+      os.utime(path, (1, 1))
+    with HOOK.state_lock(marker) as locked:
+      self.assertTrue(locked)
+      HOOK.prune(keep)
+      self.assertTrue(marker.exists())
+      self.assertFalse(batch.exists())
+    HOOK.prune(keep)
+    self.assertFalse(marker.exists())
+    self.assertTrue(cache.exists())
+
+  def test_auto_codex_already_merged_still_confirms(self):
+    self.own("codex")
+    output = "Pull request has already been merged"
+    self.assertEqual(self.invoke("codex", tool_response=output), "")
+    cmd = "gh pr merge --auto 42"
+    text = self.invoke("codex", cmd=cmd, tool_response=output)
+    self.assertIn("Merged #42", text)
+    self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+  def test_sweep_rejects_mixed_repositories(self):
+    self.own()
+    self.config(sweep=True)
+    self.pulls(self.pull, dict(self.pull, number=43,
+                               url="https://github.com/fork/demo/pull/43"))
+    self.assertNotIn("Merged #", self.invoke(mode="session-start"))
+
+  def test_sweep_stops_scanning_records_at_deadline(self):
+    self.config(sweep=True)
+    reads = []
+
+    class SlowEntry(dict):
+      def get(self, key, default=None):
+        if key == "date":
+          reads.append(key)
+          clock.return_value += 3
+        return super().get(key, default)
+
+    self.records[:] = [dict(self.records[0], fields=SlowEntry(self.fields))] * 8
+    with patch("time.monotonic", return_value=10) as clock:
+      self.invoke(mode="session-start")
+    self.assertEqual(reads, ["date"])

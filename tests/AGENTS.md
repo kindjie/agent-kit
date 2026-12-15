@@ -618,9 +618,10 @@ stubbed scripts; nothing touches real instruction files.
 Run `python3 -m unittest tests.test_agent_records_merge` for post-merge
 reminders and `agent-changelog new --branch`. Temporary repositories,
 synthetic payloads and a local stand-in for gh exercise completion,
-shell chains, explicit repository and working-directory selection, claim
-and entry matching, worktree files, per-recipient delivery, fresh-session
-notices, retries, cache expiry and lookup bounds. Check legacy output bytes
+shell chains, immediate and deferred auto-merge, redirected origins,
+explicit repository and working-directory selection, claim and entry
+matching, worktree files, per-recipient delivery, fresh-session notices,
+receipt pruning, cache expiry and lookup bounds. Check legacy output bytes
 and that ordinary commands bypass the merge imports. No live PR or
 provider is needed.
 

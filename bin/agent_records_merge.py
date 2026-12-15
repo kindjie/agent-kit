@@ -11,6 +11,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from agent_records_core import (
   RecordsError, comma, parse_record_date, parse_time, read_registry, state_path,
@@ -22,10 +23,18 @@ FIELDS = "number,url,state,headRefName,mergedAt"
 VALUE_FLAGS = ("-A", "--author-email", "-b", "--body", "-F", "--body-file",
                "-t", "--subject", "--match-head-commit", "-R", "--repo")
 FLAGS = ("-d", "--delete-branch", "-m", "--merge", "-s", "--squash",
-         "-r", "--rebase", "--admin")
+         "-r", "--rebase", "--admin", "--auto")
+PULL_URL = re.compile(r"https://github\.com/([\w-]+/[\w.-]+)/pull/([1-9]\d*)/?",
+                      re.I | re.ASCII)
 
 
-def completed(payload, provider):
+class Request(NamedTuple):
+  selector: str
+  repo: str
+  auto: bool
+
+
+def completed(payload, provider, request):
   """Provider completion is necessary. Only the PR can confirm a merge."""
   if payload.get("error") or payload.get("tool_target_is_remote"):
     return False
@@ -50,13 +59,14 @@ def completed(payload, provider):
   if provider != "codex" or not isinstance(result, str):
     return False
   # Codex unified exec gives hooks raw output even on nonzero exit.
+  if not request.auto and re.search(r"already (?:been )?merged", result, re.I):
+    return False
   return not re.search(r"(?im)^[ \t]*(?:GraphQL:|HTTP [45]|fatal:|error[: ]|"
                        r"failed |could not |gh:|usage:|no pull requests found|"
                        r"(?:[^\s:]+: )?command not found: gh|"
                        r"exit (?:code|status):? [1-9]|"
                        r"process exited with code [1-9])|"
-                       r"already (?:been )?merged|"
-                       r"not mergeable|added to the merge queue", result)
+                       r"not mergeable", result)
 
 
 # Only unquoted operators split commands. Keep original text for shlex
@@ -66,7 +76,7 @@ TOKEN = re.compile(r"""
   |(?P<comment>(?<!\S)\#[^\n]*)
   |(?P<sub>\$\()
   |(?P<group>[()])
-  |(?P<redirect>(?<!\S)\d*(?:[<>]&\d+|>>?|<)|[<>]&\d+|>>?|<)
+  |(?P<redirect>(?:(?<!\S)\d+)?(?:[<>]&\d+|>>?|<<-?|<))
   |(?P<op>&&|\|\||[;|&\n])
   |(?P<unclosed>['"`])
 """, re.VERBOSE)
@@ -102,6 +112,9 @@ def segments(command):
       text = "".join(parts).strip()
       if text:
         yield text, before, token
+      if kind == "group":
+        yield "", token, token
+      if text or kind == "group" or before == ")":
         before = token
       parts.clear()
   if not depth:
@@ -128,7 +141,8 @@ def unwrap(words):
                               "GIT_WORK_TREE=")):
         return []
       words = words[1:]
-    elif Path(words[0]).name in ("env", "command"):
+    elif (words[0] in ("then", "!", "{") or
+          Path(words[0]).name in ("env", "command", "time", "nohup")):
       words = words[1:]
     elif (len(words) >= 2 and Path(words[0]).name == "timeout" and
           re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[1])):
@@ -144,11 +158,14 @@ def literal(word):
 
 def parse_args(words):
   selector = repo = ""
+  auto = False
   args = iter(words)
   for word in args:
     flag, sep, value = word.partition("=")
     if (word in FLAGS or re.fullmatch(r"-[dmsr]+", word) or
         (flag in FLAGS and value in ("true", "false"))):
+      if flag == "--auto":
+        auto = value != "false"
       continue
     if flag in VALUE_FLAGS:
       value = value if sep else next(args, "")
@@ -161,34 +178,45 @@ def parse_args(words):
         if not re.fullmatch(r"[\w-]+/[\w.-]+", repo):
           return None
     elif word.startswith("-") or selector or not word or not literal(word):
-      # Includes --auto and --disable-auto. Wait for the sweep instead.
+      # Includes --disable-auto, which does not request a merge.
       return None
     else:
       selector = word
-  return selector, repo
+  return Request(selector, repo, auto)
 
 
 def target(command, commands, cwd=None, depth=0):
   """Find the first literal foreground merge and its effective directory."""
   cwd = cwd or os.getcwd()
   prefixes = [shlex.split(cmd) for cmd in commands if cmd.strip()]
+  groups, dirs = [], []
   for text, before, after in segments(command):
-    words = arguments(text)
+    if not text and after == "(":
+      groups.append((cwd, dirs.copy()))
+      continue
+    if not text and after == ")" and groups:
+      cwd, dirs = groups.pop()
+      continue
+    words = unwrap(arguments(text))
     if not words:
       continue
-    if words[0] == "cd":
+    if words[0] == "popd":
+      if not dirs or len(words) != 1 or before in ("||", "|"):
+        return None
+      cwd = dirs.pop()
+      continue
+    if words[0] in ("cd", "pushd"):
       arg = words[-1]
       if arg.startswith("$HOME/"):
         arg = "~/" + arg[6:]
       if (before in ("||", "|") or not literal(arg) or arg == "-" or
           not (len(words) == 2 or len(words) == 3 and words[1] == "--")):
         return None
+      if words[0] == "pushd":
+        dirs.append(cwd)
       cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(arg)))
       continue
     if before in ("||", "|", "(") or after in ("&", "||"):
-      continue
-    words = unwrap(words)
-    if not words:
       continue
     words[0] = Path(words[0]).name
     if (depth < 2 and len(words) == 3 and words[1] in ("-c", "-lc")
@@ -231,49 +259,73 @@ def repository(cwd, deadline):
 def checkout(cwd, requested, deadline):
   """Resolve -R outside the checkout via a known local repository key.
 
-  The registry is replaced atomically. Verify origin before querying
-  records so a repository of the same name under another owner never wins.
+  Prefer an exact origin. A same-name candidate needs confirmation via
+  its own origin before its records can be associated with the request.
   """
   repo = repository(cwd, deadline)
   if not requested or repo == requested:
     return cwd, repo
   name = requested.split("/")[1]
+  candidate = (cwd, repo) if repo and repo.endswith("/" + name) else None
   keys = read_registry(state_path("repo-keys.json"))["keys"]
   for key, path in keys.items():
-    if (key.lower() == name or Path(path).name.lower() == name) and (
-        repository(path, deadline) == requested):
+    if key.lower() != name and Path(path).name.lower() != name:
+      continue
+    origin = repository(path, deadline)
+    if origin == requested:
       return path, requested
+    if origin and not candidate:
+      candidate = path, origin
+  if candidate:
+    return candidate
   # With no verified checkout only a fully qualified records key can
   # establish the association. Never use the caller's worktree here.
   return None, requested
 
 
+def canonical_repo(pr):
+  """Take the canonical repository from gh's origin-pinned response."""
+  if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+    return None
+  url = PULL_URL.fullmatch(str(pr.get("url")))
+  if url and url[2] == str(pr["number"]):
+    return url[1].lower()
+  return None
+
+
 def lookup(cwd, deadline, repo, request):
+  """Return confirmed rows, distinguishing a failed query from no matches."""
   args = ["--repo", "github.com/" + repo, "--json", FIELDS]
   if request is None:
     args = ["list", "--state", "merged", "--limit", str(LIMIT), *args]
   else:
-    selector, requested = request
-    if requested and requested.lower().removeprefix("github.com/") != repo:
-      return []
+    selector = request.selector
+    explicit = {request.repo} if request.repo else set()
     if "://" in selector:
-      url = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/(\d+)/?",
-                         selector, re.I)
+      url = PULL_URL.fullmatch(selector)
       if not url:
         return []
-      selector = url[1]
+      explicit.add(url[1].lower())
+      selector = url[2]
     if not selector:
       selector = run(cwd, deadline, "git", "branch", "--show-current").strip()
     if not selector or selector.startswith("-"):
       return []
     args = ["view", selector, *args]
   try:
-    data = json.loads(run(cwd, deadline, "gh", "pr", *args))
+    data = json.loads(run(cwd, deadline, "gh", "pr", *args, timeout=8))
   except ValueError:
-    return []
+    return None
   if request is None:
-    return data[:LIMIT] if isinstance(data, list) else []
-  if not isinstance(data, dict):
+    if not isinstance(data, list):
+      return None
+    rows = data[:LIMIT]
+    # A single pinned list cannot span multiple repositories.
+    if len({canonical_repo(pr) for pr in rows} - {None}) > 1:
+      return None
+    return rows
+  canonical = canonical_repo(data)
+  if not canonical or not explicit.issubset({repo, canonical}):
     return []
   expected = data.get("number" if selector.isdecimal() else "headRefName")
   return [data] if str(expected) == selector else []
@@ -344,7 +396,7 @@ def task_branch(ident, branch):
   return re.search(rf"(?<![a-z0-9])t-?0*{number}(?!\d)", branch, re.I)
 
 
-def correlate(pr, path, held, entries, sweep):
+def correlate(pr, path, held, entries, sweep, deadline=float("inf")):
   branch = pr["headRefName"]
   stamp = pr["mergedAt"].replace("Z", "+00:00")
   when = datetime.fromisoformat(stamp).timestamp()
@@ -364,6 +416,8 @@ def correlate(pr, path, held, entries, sweep):
 
   tasks, records, scratch = set(), [], []
   for row in entries:
+    if time.monotonic() >= deadline:
+      return [], []
     fields = row["fields"]
     if sweep and not 0 < timestamp(fields.get("date"),
                                    parse_record_date) <= when:
