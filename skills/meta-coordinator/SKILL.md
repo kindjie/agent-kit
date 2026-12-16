@@ -134,3 +134,5 @@ finish. Have the successor read the note, start watching each task and
 give you its records ID. As the outgoing session, post that ID on each
 task, addressed to the coordinator, as the new address for hand-ups.
 Keep answering hand-ups on each task until you post the change there.
+If the outgoing session has already stopped, the successor posts its own
+records ID on each task instead.
