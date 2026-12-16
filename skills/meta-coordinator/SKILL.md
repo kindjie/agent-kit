@@ -11,10 +11,10 @@ description: >-
 
 # Meta-coordinator
 
-A long-running session can re-send its context on every turn.
-A meta-coordinator keeps that context small. It launches bounded
-coordinators, answers their hand-ups, does the few things only the main
-session may do, and keeps one state note current.
+Token efficiency comes first. A long-running session can re-send its
+context on every turn. Delegate everything you can, including investigation,
+verification and device work. Do delegable work inline only when the
+brief would cost more tokens than the work.
 
 Use `delegation` for model, effort, quota and launch commands, and
 `agent-records` for tasks and messages. This skill adds the roles, the
@@ -22,19 +22,19 @@ hand-up protocol and the handover.
 
 ## Who does what
 
-**The main session** keeps the following work within the authority the
-owner granted it:
+**The main session** retains authority for the following actions within
+the owner's grant. Have lanes gather evidence and prepare the steps.
+Take the final action yourself. Tool permissions alone never transfer
+that authority.
 
 - merges, review-state changes and merge-order announcements;
-- recovery of guards, locks and stuck leases;
-- shared devices, owner-approved account assignments and spending;
+- recovery of guards, locks and stuck leases unless the owner explicitly
+  assigns it elsewhere;
+- shared device assignments, owner-approved account assignments and spending;
 - questions to the owner, one at a time, with context;
 - agreements with other coordinators, such as merge order and shared
   worker budgets;
 - the state note, and launching and stopping coordinators.
-
-Keep these responsibilities with the main session even if permission
-checks allow a delegate to merge.
 
 **A bounded coordinator** owns one outcome with a stated end, for
 example "this pull request ready to merge". It writes lane briefs,
@@ -43,19 +43,21 @@ their results itself, runs the independent review, and hands up. It
 decides what the limits in its brief leave to it and records each
 choice on the task.
 
-**A lane** implements or reviews. It fixes failures caused by its own
-inputs and stops at the first refusal.
+**A lane** investigates, implements, verifies, reviews or runs authorized
+device work. It fixes failures caused by its own inputs and stops at the
+first refusal.
 
 ## Before launching a coordinator
 
 1. Give it one outcome, one end condition and one task. If two outcomes
    share files, required checks or a worker budget, run them in
    sequence.
-2. Check what else will land first. If another change touches the same
-   files, a full qualification before it lands is wasted; plan a quick
-   round now and the binding round after.
-3. Confirm the records tools accept the checkout you hand over: run
-   `agent-task list --here` there. A delegate stops at their refusal.
+2. Check what else will land first. If changes overlap, plan a quick
+   round now and full checks after they land, unless you can test the
+   predicted merge early as described in the brief.
+3. Run `agent-task list --here` in the checkout before handing it over.
+   This registers the repository key on first use. A delegate stops
+   if the records tools refuse the checkout.
 4. Use [the coordinator template](references/coordinator-brief.md)
    with the delegate brief in `delegation`. Name the sessions or runs it
    may resume, by ID, its budgets and what it must leave alone. Point it
@@ -68,7 +70,7 @@ inputs and stops at the first refusal.
    `agent-task watch T-NNNN --for <your id> --until message`. Resume
    with `--after <cursor>` from the last task read or watch. Otherwise
    follow the task reading guidance in `agent-records`.
-7. Record its run and its records ID in the state note.
+7. Record its session or run ID and its records ID in the state note.
 
 ## Hand-ups
 
@@ -83,10 +85,10 @@ Kinds: `MERGE-READY`, `DECISION`, `RECOVERY`, `BLOCKED`. Answer on the
 same task, addressed to the coordinator. Answer promptly so the
 coordinator can keep its lanes moving.
 
-On `MERGE-READY`, verify before merging. A coordinator's summary is a
-claim. Check the pushed head, the required checks on that exact head,
-the hosted run, review comments and the reviewer's verdict yourself,
-then follow `pull-requests`.
+On `MERGE-READY`, have a lane verify the pushed head, required checks
+on that head, hosted run, review comments and reviewer's verdict. Check
+the evidence against the current head yourself before merging under
+`pull-requests`.
 
 ## While coordinators run
 
@@ -94,6 +96,18 @@ Go quiet. Use watches and completion notifications where available.
 Do not poll or narrate lane events. Batch what you tell the owner into
 your next report unless something needs them. If you find
 yourself reading a coordinator's lane logs, ask the coordinator instead.
+
+## Failures and improvements
+
+Keep a running list on the effort's task of failure modes and opportunities
+to improve your own work, coordinators, lanes and tools. Give each a cost
+and a proposed fix. Act safely within your authority. File a task, tighten
+a brief or delegate a tooling fix. Ask the owner before changing rules or
+others' tools. Carry the list into the state note and handover.
+
+After each coordinator or lane run, record wall time, hand-ups and response
+times, refusals, mistakes and gaps in the brief. Do the same for your own
+work before handover. Use repeated findings to revise the template.
 
 ## The state note
 
@@ -116,14 +130,9 @@ hand-ups to your records ID.
 4. Tell the owner in one sentence where the note is.
 
 If coordinators are still running, stay open until their launchers
-finish. The successor reads the state note, then logs its own
-records ID on each running coordinator's task, addressed to that
-coordinator, as the new address for hand-ups, and starts its own
-watch there. You keep answering hand-ups until that message is on
-the task.
-
-## After each coordinator
-
-Record its wall time, each hand-up with how long the answer took, what
-it was refused, what it got wrong, and what it says the brief lacked.
-Revise your brief template from a few such records, not from one.
+finish. Have the successor read the note, start watching each task and
+give you its records ID. As the outgoing session, post that ID on each
+task, addressed to the coordinator, as the new address for hand-ups.
+Keep answering hand-ups on each task until you post the change there.
+If the outgoing session has already stopped, the successor posts its own
+records ID on each task instead.
