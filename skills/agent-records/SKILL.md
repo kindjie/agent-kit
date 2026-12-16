@@ -147,6 +147,17 @@ mutation. Check delivery for each repository. After resolving the cause,
 run `agent-task --agent ID sync` or `agent-changelog --agent ID sync` on the
 pending side. If linked changes need both upstreams together, use
 `agent-task --agent ID sync --both`.
+Task replay preserves upstream log order and accepts a header change on
+one side. If both sides change only `expires`, the later instant wins.
+If another writer wins the push race again, run `sync`. If replay reports
+that publication is blocked for other writers on this checkout, pause
+writes and coordinate one repair.
+When the tool offers `requeue` for your single pending log append, inspect
+`git show COMMIT` and `git diff COMMIT^ UPSTREAM` in the tasks checkout.
+To keep the reviewed upstream edits and append your original line, use
+`agent-task --agent ID requeue COMMIT --onto UPSTREAM` with both full IDs.
+It checks both tips, preserves the journal and follows the push setting.
+Local header edits, moves and other writers' commits need separate review.
 See [publishing records](../../docs/records.md#publishing-records).
 If signing or recovery fails, retain the error and coordinate one recovery
 owner. Continue independent work while avoiding parallel retries.

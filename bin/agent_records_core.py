@@ -40,7 +40,8 @@ TIME_RE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}\Z")
 # A task log line: "- <time> <actor>[ -> <recipients>] -- <text>".
 LOG_LINE_RE = re.compile(
   r"- (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}) "
-  r"[A-Za-z0-9._@:-]{1,64}(?: -> [A-Za-z0-9._@:,-]+)? -- [^\n]*\n\Z")
+  r"(?P<actor>[A-Za-z0-9._@:-]{1,64})(?: -> [A-Za-z0-9._@:,-]+)? -- "
+  r"[^\n]*\n\Z")
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
@@ -991,7 +992,8 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
     journal_path(root).unlink()
   if push_enabled(push, root):
     from agent_records_publish import publish
-    publish(root, other, push, operation, ident, git_timeout, push_timeout)
+    publish(root, other, push, operation, ident, git_timeout, push_timeout,
+            agent=agent)
 
 
 def log_line_time(line):

@@ -620,15 +620,26 @@ local. The records lock covers publication, so readers can wait behind it.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
-fetched tip and validates the result before retrying. Concurrent task log
-appends keep both sides' lines in time order. Conflicting edits or deletions
-require manual resolution. Authentication errors, timeouts and server hook
-rejections do not trigger automatic retries.
+fetched tip and validates the result before retrying. If only one side
+changed a task header, replay keeps that change. If both sides changed
+only `expires`, it keeps the later instant. This lets the owner's log
+renew a claim while another writer appends a message.
+
+Replay merges new local lines by time between upstream lines. Upstream
+order is never changed, even when timestamps go backwards. Within each
+gap the next upstream line wins a tie. Two distinct journals can carry
+identical messages.
+
+If another writer wins the race again, run `sync`. It recognises lines
+inserted by the first replay. Authentication errors, timeouts and server
+hook rejections do not trigger automatic retries.
 
 **On exit 3, keep the local commit.** Repeating `new`, `log` or another
 mutation can duplicate a record. Check the reported task or entry and
-commit. If delivery is uncertain, verify upstream first. After resolving
-the cause, use the affected repository's sync command.
+commit. If delivery is uncertain, verify upstream first. A replay conflict
+blocks publication for every writer sharing this checkout. Pause writes
+and coordinate one repair so more commits do not accumulate. After
+resolving the cause, use the affected repository's sync command.
 
 ```sh
 agent-task --agent helper sync
@@ -639,6 +650,38 @@ A transfer can commit in both repositories. The changelog publishes first.
 The two pushes are separate. If only the task push failed, sync tasks.
 If neither side was delivered, sync both together. A repository with
 pushing disabled never publishes its local commits.
+
+### Requeue your own task log
+
+Automatic replay stops for concurrent header changes beyond `expires`.
+It also stops if either side changes the task body or edits or removes
+existing log lines. If your own `agent-task log` append is the only
+unpublished commit and you accept the upstream edits, you can keep the
+upstream version and append your original line.
+
+Review the full local and fetched upstream commit IDs
+from the failure. In the tasks checkout inspect both changes, substituting
+the actual IDs for `COMMIT` and `UPSTREAM`.
+
+```sh
+git show COMMIT
+git diff COMMIT^ UPSTREAM
+agent-task --agent helper requeue COMMIT --onto UPSTREAM
+```
+
+Use the same agent ID that wrote the line. Requeue fetches again and
+refuses if either tip moved. It requires a clean tree, no pending journal
+and exactly one divergent, journalled commit adding one line to one live
+task. The original timestamp, actor, recipients, message and journal ID
+survive. The command validates the result under the records locks and
+uses the configured push policy. A rejected push leaves the rewritten
+commit local. Check delivery and use `sync` without repeating the write.
+
+Requeue cannot discard a local header edit (including a claim extension),
+restore a deleted task or rewrite another writer's work. For these cases,
+multiple pending commits or a duplicate journal, keep the commits and
+coordinate a reviewed repair. For duplicate task IDs see
+[conflicting allocations](#resolve-conflicting-allocations).
 
 ### Sync linked changes together
 
