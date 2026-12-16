@@ -14,7 +14,7 @@ Use the `steamos` command (see `steamos.md` beside it in agent-kit's
 `bin/`). It reaches devices over ssh and manages the lease, its log,
 launch-window records, and, when asked, Valve's helpers in `~/devkit-utils`,
 uploaded titles in `~/devkit-game`, screenshots and MangoHud logging.
-`wake` sends a UDP broadcast.
+`wake` sends UDP broadcast and unicast packets.
 If it is not configured, say so and ask the user for the device's name
 or address rather than guessing.
 
@@ -39,6 +39,11 @@ yourself, such as deploys, launches and benchmarks, and release it before
 other work (builds, reviews, CI waits) and take it again when you next need
 it. Follow the project's rule for builds that run on the device; a project
 may build there without the lease after checking that no one else holds it.
+For such a build, run `steamos inhibit -- COMMAND [ARGS...]` with the
+device-side build command in the foreground. Its own transient user service
+blocks sleep and idle until the command exits. Direct `systemd-inhibit`
+over ssh can require interactive authorization. If inhibition fails, resolve
+the error before building. Check for a surviving build after an ssh drop.
 Such a build is invisible to the lease, so a benchmark or other quiet-device
 step must confirm after taking the lease that no build or other load is still
 running before it measures.
@@ -145,8 +150,11 @@ the helpers another agent's title may be using.
   and its sibling argv/env/settings files. Check the reported Steam re-sync
   status: exit 1 may mean files were removed but re-sync failed.
 - Title commands refuse helpers without the configured pinned commit.
-- `steamos wake --wait 60` needs configured `mac`, sends a broadcast to
-  port 9, then waits for ssh (exit 0 awake, 3 unreachable). Optional
+- `steamos wake --wait 60` needs configured `mac`. It sends UDP port 9
+  packets to the broadcast and each IP for the configured `address`, then
+  waits for ssh (exit 0 awake, 3 unreachable). Set `address` for routed
+  VPNs where broadcast fails. Unicast can work while the LAN router
+  retains the device's neighbour entry. Optional
   `broadcast` defaults to `255.255.255.255`; on macOS, subnet broadcast may
   work where unicast fails, and Python needs Local Network permission.
   A Steam Deck on Wi-Fi does not wake this way.

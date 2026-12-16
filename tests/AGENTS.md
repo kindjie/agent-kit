@@ -125,13 +125,14 @@ not usability evidence for a real project editor.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_power
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_game
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_bench
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_deploy
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_build_doctor
 ```
 
-The `SteamOS Linux` GitHub Actions check runs all five suites plus
+The `SteamOS Linux` GitHub Actions check runs all six suites plus
 `tests.test_agent_records_privacy` on Ubuntu 24.04. It uses the hosted
 image's Python, git and rsync; the first step records the tested revision
 and tool versions. These are Linux fixture checks, not live-device or
@@ -213,9 +214,11 @@ diagnostics, including benchmark JSON errors, strip
 the transport connection marker.
 Real host HUP/INT/TERM during a fake partial transfer check bounded cleanup,
 preservation of current and removal of only the invocation's partial/lock.
-Wake tests stub sockets and ssh to check packet bytes, broadcast targeting,
-three packets spaced 100 ms apart, validation and unreachable results
-without sending packets. Never use real devices or the network for this suite.
+Power tests stub sockets, DNS and ssh to check wake packet bytes, broadcast
+and unicast destinations, three rounds spaced 100 ms apart, validation,
+route failures and unreachable results. Fake user units check command
+arguments, inhibition failure, exit status and ssh fallback before launch.
+Never use real devices or the network for this suite.
 
 Benchmark tests use `STEAMOS_TEST_SYSFS` only inside the fake device HOME,
 in `.steamos-test-sysfs`; the host CLI never forwards this override and the

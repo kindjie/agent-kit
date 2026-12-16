@@ -73,6 +73,11 @@ project locks and owner-directed breaks.
 `steamos build` runs the repository's build command with your environment.
 Use it only on projects you trust.
 
+If the project allows unleased device builds, check `steamos lease show`
+first. When the device is free, use [`steamos inhibit -- COMMAND`](
+../bin/steamos.md#keep-one-device-command-awake) to keep it awake during
+the remote build. This does not reserve the device.
+
 Put `steamos.json` at the project root. It names the title, bundle,
 inventory and executable, plus optional arguments, runtime and retention.
 Keep machine-specific build input paths in the per-user overlay under
@@ -148,9 +153,10 @@ see the [helper instructions](
 Unpinned benchmarks need no sudo. Check the saved workload, thermals and
 governor restoration before reporting a performance result.
 
-`steamos wake --wait 60` sends a magic packet and waits for ssh. It needs a
-configured MAC and a wired device with Wake-on-LAN enabled. A Steam Deck on
-Wi-Fi does not wake this way.
+`steamos wake --wait 60` sends magic packets and waits for ssh. It needs a
+configured MAC and a wired device with Wake-on-LAN enabled. Configure
+`address` to add unicast when a routed VPN drops broadcasts.
+A Steam Deck on Wi-Fi does not wake this way.
 
 Run `steamos doctor` for read-only local and project checks. Add
 `--device NAME` or `--all` to check devices; without a selector it makes no

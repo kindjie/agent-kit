@@ -36,6 +36,7 @@ jobs:
         run: |
           python3 -m unittest -v \
             tests.test_steamos \
+            tests.test_steamos_power \
             tests.test_steamos_game \
             tests.test_steamos_deploy \
             tests.test_steamos_bench \
