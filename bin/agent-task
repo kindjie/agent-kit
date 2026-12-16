@@ -322,6 +322,12 @@ def parser():
                   "agent-task sync")
   reconcile.add_argument("--both", action="store_true",
                          help="sync tasks and changelog together")
+  requeue = add("requeue", "Reapply your sole pending log append to the "
+                "reviewed upstream, keeping its edits. Uses sync push policy.",
+                "agent-task --agent helper requeue COMMIT --onto UPSTREAM")
+  requeue.add_argument("commit", help="full local commit ID")
+  requeue.add_argument("--onto", required=True,
+                       help="full reviewed upstream commit ID")
   recover = add("recover", "Resolve a pending journal; may write records "
                 "and commit.", "agent-task recover --discard T-0001-task.md")
   recover.add_argument("--keep", action="append", default=[])
@@ -484,7 +490,8 @@ def main():
   inbox = pending = None
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
-                    auto_recover=args.command != "recover") as authoritative:
+                    auto_recover=args.command not in (
+                      "recover", "requeue")) as authoritative:
     if not read and getattr(args, "task", None):
       # Unread messages for the writer, read before its own entry lands.
       import agent_records_inbox as inbox
@@ -524,6 +531,15 @@ def write_or_read(args, cfg, root, changes, agent, authoritative,
   elif args.command == "sync":
     sync(root, push_policy(cfg, root, changes), other=changes,
          both=args.both)
+  elif args.command == "requeue":
+    from agent_records_core import journal_path
+    from agent_records_publish import Requeue, publish
+    if args.unlocked:
+      raise RecordsError("requeue requires records locks", 2)
+    if any(journal_path(r).exists() for r in (root, changes) if r):
+      raise RecordsError("pending journal needs recovery before requeue", 5)
+    publish(root, changes, push_policy(cfg, root, changes), None, None,
+            requeue=Requeue(agent, args.commit, args.onto))
   elif args.command == "recover":
     from agent_records_core import (read_journal, resolve_cross,
                                     recover_single)

@@ -815,6 +815,11 @@ remotes. Cover a stale push, concurrent log appends, duplicate allocations,
 partial delivery, joint sync of a transfer to a new task and recovery
 without repeating the original write. Check that the installer accepts
 drift alone and still reports setup failures.
+Publication tests also cover an upstream header change, equal timestamps
+and repeated messages, a sorted insertion after two rejected pushes, and
+conflicts that block other writers. Test requeue with the exact writer and
+both reviewed revisions, changed tips, pending journals, multiple commits
+and edits to existing lines. Verify the original journal survives.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \

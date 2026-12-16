@@ -93,6 +93,161 @@ class PublishTest(RecordsFixture):
                       "Log T-0001 by agent-b"])
     self.assertFalse(self.git(self.tasks, "status", "--porcelain"))
 
+  def test_local_appends_keep_remote_header_and_distinct_journals(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    name = "T-0001-example.md"
+    self.task("link", task, "--ref", "guide", actor="agent-b", root=peer)
+    self.task("log", task, "peer note", actor="agent-b", root=peer)
+    self.git(peer, "push", "-q")
+    self.task("log", task, "first", "--to", "agent-c")
+    journal = self.git(self.tasks, "log", "-1", "--format=%b")
+    self.policy()
+    self.task("log", task, "second")
+    doc = (self.tasks / name).read_text()
+    self.assertTrue(doc.startswith((peer / name).read_text()))
+    self.assertIn("links: ref:guide", doc)
+    self.assertIn("agent-a -> agent-c -- first\n", doc)
+    self.assertTrue(doc.endswith("agent-a -- second\n"))
+    self.assertEqual(self.git(remote, "log", "-1", "--format=%b", "HEAD^"),
+                     journal)
+    self.assertEqual(self.git(remote, "show", "HEAD:" + name), doc.strip())
+
+  def test_equal_times_preserve_upstream_order_and_identical_messages(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    name = "T-0001-example.md"
+    same = "- 2099-01-01 01:00:00 +0100 agent-a -- identical\n"
+    peer_line = "- 2099-01-01 00:00:00 +0000 agent-b -- peer\n"
+    original = (peer / name).read_text()
+    for root in (peer, self.tasks):
+      self.task("log", task, "identical", root=root)
+      (root / name).write_text(original + same)
+      self.git(root, "commit", "-qa", "--amend", "--no-edit")
+    with (peer / name).open("a") as stream:
+      stream.write(peer_line)
+    self.git(peer, "commit", "-qam", "Peer note")
+    self.git(peer, "push", "-q")
+    self.policy()
+    self.task("sync")
+    self.assertEqual(self.git(remote, "show", "HEAD:" + name),
+                     (original + same + peer_line + same).strip())
+
+  def test_header_conflict_blocks_delivery_and_refuses_requeue(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    self.task("link", task, "--ref", "peer", actor="agent-b", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    error = self.failure("link", task, "--ref", "local")
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    for fragment in ("conflicting task edits", "other writers", "blocked",
+                     "this checkout", "requeue", "sync", head, tip):
+      self.assertIn(fragment, error)
+    self.assertIn("conflicting task edits", self.failure("sync", code=5))
+    self.failure("requeue", head, "--onto", tip, code=5)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
+
+  def test_requeue_only_own_log_onto_reviewed_correction(self):
+    task = self.task("new", "--title", "Example")
+    self.task("log", task, "old text")
+    remote, peer = self.pair(self.tasks)
+    name = "T-0001-example.md"
+    path = peer / name
+    path.write_text(path.read_text().replace("old text", "corrected"))
+    self.git(peer, "commit", "-qam", "Correct earlier entry")
+    self.git(peer, "push", "-q")
+    self.policy()
+    error = self.failure("log", task, "send once", "--to", "agent-b")
+    self.assertIn("conflicting task edits", error)
+    self.assertIn("conflicting task edits", self.failure("sync", code=5))
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    line = (self.tasks / name).read_text().splitlines(True)[-1]
+    message = self.git(self.tasks, "log", "-1", "--format=%B")
+    args = ("requeue", head, "--onto", tip)
+    self.task(*args, actor="agent-b", code=5)
+    self.task("requeue", tip, "--onto", tip, code=5)
+    self.task("requeue", head, "--onto", head, code=5)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
+    self.task(*args)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD^"), tip)
+    self.assertEqual(self.git(remote, "log", "-1", "--format=%B"), message)
+    self.assertEqual((self.tasks / name).read_text(), path.read_text() + line)
+    delivered = self.git(remote, "rev-parse", "HEAD")
+    self.task("requeue", delivered, "--onto", delivered, code=5)
+    self.task("sync")
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), delivered)
+
+  def test_requeue_requires_locks_and_no_pending_journal(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    self.task("log", task, "peer", actor="agent-b", root=peer)
+    self.git(peer, "push", "-q")
+    self.task("log", task, "local")
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    args = ("requeue", head, "--onto", tip)
+    self.policy()
+    journal = self.changes / ".records-journal.json"
+    journal.write_text('{"id": "pending"}')
+    self.assertIn("pending journal", self.failure(*args, code=5))
+    self.assertEqual(journal.read_text(), '{"id": "pending"}')
+    journal.unlink()
+    self.task("--unlocked", *args, code=2)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
+
+  def test_requeue_does_not_retry_onto_unreviewed_tip(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    self.task("log", task, "peer", actor="agent-b", root=peer)
+    self.git(peer, "push", "-q")
+    self.task("log", task, "local")
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    self.policy()
+    self.env["PEER"] = str(peer)
+    self.intercept("""
+if [ "$7" = push ]; then
+  "$REAL_GIT" -C "$PEER" commit -q --allow-empty -m race || exit 1
+  "$REAL_GIT" -C "$PEER" push -q || exit 1
+fi
+""")
+    self.failure("requeue", head, "--onto", tip)
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 1)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD^"), tip)
+    self.env["PATH"] = os.environ["PATH"]
+    self.task("sync")
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
+                     .count(" -- local"), 1)
+
+  def test_requeue_refuses_backlog_and_local_edits(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    self.task("log", task, "peer", actor="agent-b", root=peer)
+    self.git(peer, "push", "-q")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    self.task("log", task, "added")
+    path = self.tasks / "T-0001-example.md"
+    path.write_text(path.read_text().replace("Created task", "edited"))
+    self.git(self.tasks, "commit", "-qa", "--amend", "--no-edit")
+    self.policy()
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    self.assertIn("conflicting task edits", self.failure("sync", code=5))
+    self.task("requeue", head, "--onto", tip, code=5)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
+    self.policy(False)
+    self.task("log", task, "later")
+    head = self.git(self.tasks, "rev-parse", "HEAD")
+    self.policy()
+    self.task("requeue", head, "--onto", tip, code=5)
+    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
+
   def test_same_id_with_same_counter_in_archive_is_not_published(self):
     remote, peer = self.pair(self.tasks)
     task = self.task("new", "--title", "Peer", root=peer)
@@ -149,6 +304,36 @@ fi
     self.task("sync")
     self.assertEqual(self.git(remote, "show", "HEAD:T-0001-example.md")
                      .count("send once"), 1)
+
+  def test_second_rejection_with_sorted_insert_syncs_once(self):
+    task = self.task("new", "--title", "Example")
+    remote, peer = self.pair(self.tasks)
+    name = "T-0001-example.md"
+    with (peer / name).open("a") as stream:
+      stream.write("- 2099-01-01 00:00:00 +0000 agent-b -- first\n")
+    self.git(peer, "commit", "-qam", "First race")
+    self.git(peer, "push", "-q")
+    self.env.update(PEER=str(peer), TASK_FILE=str(peer / name))
+    self.policy()
+    self.intercept("""
+if [ "$7" = push ] && [ "$(grep -c '^push$' "$TRACE")" = 2 ]; then
+  echo '- 2099-01-02 00:00:00 +0000 agent-b -- second' >> "$TASK_FILE"
+  "$REAL_GIT" -C "$PEER" commit -qam "Second race" || exit 1
+  "$REAL_GIT" -C "$PEER" push -q || exit 1
+fi
+""")
+    self.failure("log", task, "local")
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 2)
+    lines = (self.tasks / name).read_text().splitlines()
+    self.assertTrue(lines[-2].endswith(" -- local"))
+    self.assertTrue(lines[-1].endswith(" -- first"))
+    journal = self.git(self.tasks, "log", "-1", "--format=%b")
+    self.env["PATH"] = os.environ["PATH"]
+    self.task("sync")
+    self.assertEqual(self.git(remote, "log", "-1", "--format=%b"), journal)
+    self.assertEqual(self.git(remote, "show", "HEAD:" + name).splitlines(),
+                     lines + [(peer / name).read_text().splitlines()[-1]])
+    self.assertFalse(self.git(self.tasks, "status", "--porcelain"))
 
   def test_timeout_after_delivery_is_unknown_and_not_retried(self):
     remote, _ = self.pair(self.tasks)

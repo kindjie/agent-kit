@@ -144,29 +144,84 @@ def overlap(root, kind, base, head, tip):
   return shared
 
 
-def merged_log(root, path, base, tip, commit):
-  """Only exact appends to a shared log are safe, even for clean Git merges."""
-  def text(rev):
-    return git(root, "show", rev + ":" + path)[1]
-
-  prefix = text(base)
-  before = text(commit + "^")
-  local = text(commit)
-  remote = text(tip)
-  if ("\n## Log\n" not in prefix or not before.startswith(prefix) or
-      not local.startswith(before) or not remote.startswith(prefix) or
-      "\ufffd" in local + remote):
+def task_log(root, rev, path):
+  text = git(root, "show", rev + ":" + path)[1]
+  prefix, marker, log = text.partition("\n## Log\n")
+  if (not marker or "\n\n" not in prefix or "\ufffd" in text or
+      not text.endswith("\n")):
     raise RecordsError("conflicting task edits: " + path, 5)
-  # Sort the complete appended suffix every time. A stable sort puts
-  # upstream first on ties and preserves the existing log's prefix.
-  lines = (remote[len(prefix):].splitlines(True) +
-           local[len(prefix):].splitlines(True))
-  if not all(LOG_LINE_RE.fullmatch(line) for line in lines):
-    raise RecordsError("conflict outside appended log lines: " + path, 5)
-  return (prefix + "".join(sorted(lines, key=log_line_time))).encode()
+  return prefix + marker, [line + "\n" for line in log.split("\n")[:-1]]
 
 
-def replay(root, work, kind, base, head, tip, timeout):
+def insertions(path, original, lines):
+  """Match every original line in order, including repeated occurrences."""
+  added = {}
+  index = 0
+  for line in lines:
+    if index < len(original) and line == original[index]:
+      index += 1
+    elif LOG_LINE_RE.fullmatch(line):
+      added.setdefault(index, []).append(line)
+    else:
+      raise RecordsError("conflict outside appended log lines: " + path, 5)
+  if index != len(original):
+    raise RecordsError("conflicting task edits: " + path, 5)
+  return added
+
+
+def merged_log(root, path, base, tip, commit):
+  """Keep the upstream header. Only new log lines may come from local."""
+  prefix, original = task_log(root, base, path)
+  old_prefix, before = task_log(root, commit + "^", path)
+  local_prefix, local = task_log(root, commit, path)
+  remote_prefix, remote = task_log(root, tip, path)
+  if (prefix != old_prefix or prefix != local_prefix or
+      prefix.partition("\n\n")[2] != remote_prefix.partition("\n\n")[2] or
+      not insertions(path, before, local)):
+    raise RecordsError("conflicting task edits: " + path, 5)
+  # A prior rejected retry can leave new lines *between* base lines.
+  # Merge each gap separately so the base never moves or appears twice.
+  gaps = insertions(path, original, remote)
+  for index, lines in insertions(path, original, local).items():
+    gaps.setdefault(index, []).extend(lines)
+  result = [remote_prefix]
+  for index, line in enumerate(original + [""]):
+    if index in gaps:
+      # Stable on equal instants, upstream first. Distinct journals can
+      # carry identical lines. overlap() checks journal identity.
+      result.extend(sorted(gaps[index], key=log_line_time))
+    result.append(line)
+  return "".join(result).encode()
+
+
+class Requeue(NamedTuple):
+  agent: str
+  commit: str
+  onto: str
+
+
+def requeued_log(root, path, base, tip, request):
+  """Carry only the caller's original log line onto a reviewed revision."""
+  task = task_id(path)
+  commit = request.commit
+  message = git(root, "log", "-1", "--format=%B", commit)[1].rstrip()
+  subject = f"Log {task} by {request.agent}"
+  journal = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+  if (not task or path.startswith("archive/") or not re.fullmatch(
+      re.escape(subject) + r"\n\nRecords-Journal: " + journal, message) or
+      git(root, "diff", "--summary", base, commit)[1]):
+    raise RecordsError("requeue requires your own journalled task log", 5)
+  prefix, before = task_log(root, base, path)
+  local_prefix, local = task_log(root, commit, path)
+  line = LOG_LINE_RE.fullmatch(local[-1]) if local else None
+  if (prefix != local_prefix or local[:-1] != before or
+      not line or line["actor"] != request.agent):
+    raise RecordsError("requeue requires one unchanged log append by you", 5)
+  remote_prefix, remote = task_log(root, tip, path)
+  return (remote_prefix + "".join(remote) + local[-1]).encode()
+
+
+def replay(root, work, kind, base, head, tip, timeout, requeue=None):
   """Restore disjoint edits verbatim, never silently drop a local commit."""
   shared = overlap(root, kind, base, head, tip)
   copy_signing_config(root, work)
@@ -175,11 +230,18 @@ def replay(root, work, kind, base, head, tip, timeout):
     paths = changed(root, commit + "^!")
     if not paths:
       raise RecordsError("cannot replay empty commit " + commit, 5)
+    if requeue:
+      if len(paths) != 1:
+        raise RecordsError("requeue requires a single task path", 5)
+      shared = paths
     if paths - shared:
       git(work, "restore", "--source=" + commit, "--staged", "--worktree",
           "--", *sorted(paths - shared))
     for path in sorted(paths & shared):
-      data = merged_log(root, path, base, tip, commit)
+      if (work / path).is_symlink():
+        raise RecordsError("cannot replay a task symlink: " + path, 5)
+      data = (requeued_log(root, path, base, tip, requeue) if requeue else
+              merged_log(root, path, base, tip, commit))
       (work / path).write_bytes(data)
       git(work, "add", "--", path)
     # -C carries the author, timestamp, operation and Records-Journal ID.
@@ -188,8 +250,11 @@ def replay(root, work, kind, base, head, tip, timeout):
         timeout=timeout)
 
 
-def candidate(stack, root, kind, head, tip, timeout):
+def candidate(stack, root, kind, head, tip, timeout, requeue=None):
   """Build a proposed checkout without mutating the records ref or index."""
+  if requeue and (kind != "tasks" or head != requeue.commit or
+                  tip != requeue.onto or head == tip):
+    raise RecordsError("requeue needs the exact pending HEAD and upstream", 5)
   if head == tip:
     return root
   linear(root, head + "..." + tip)
@@ -197,6 +262,8 @@ def candidate(stack, root, kind, head, tip, timeout):
   if code:
     raise RecordsError("no shared records history", 5)
   base = output.strip()
+  if requeue and (base in (head, tip) or oid(root, head + "^") != base):
+    raise RecordsError("requeue requires exactly one divergent commit", 5)
   if base == tip:
     return root
   work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -210,7 +277,7 @@ def candidate(stack, root, kind, head, tip, timeout):
   git(work, "config", "core.hooksPath", str(work / ".git/hooks"))
   git(work, "checkout", "-q", "--detach", tip)
   if base != head:
-    replay(root, work, kind, base, head, tip, timeout)
+    replay(root, work, kind, base, head, tip, timeout, requeue)
   return work
 
 
@@ -249,9 +316,10 @@ class Publication:
     if oid(self.root) != self.head or upstream(self.root) != self.target:
       raise RecordsError("records HEAD or upstream changed", 5)
 
-  def prepare(self, stack, views, timeout):
+  def prepare(self, stack, views, timeout, requeue=None):
     self.tip = fetch_tip(self.root, self.target, timeout)
-    work = candidate(stack, self.root, self.kind, self.head, self.tip, timeout)
+    work = candidate(stack, self.root, self.kind, self.head, self.tip, timeout,
+                     requeue)
     views[self.kind] = work
     self.proposed = oid(work)
 
@@ -297,13 +365,15 @@ class Publication:
   def report(self):
     delivery = self.delivery if self.enabled else "push disabled"
     text = f"{self.kind}: {delivery}, local commit {self.head}"
+    if self.tip:
+      text += ", fetched upstream " + self.tip
     if self.proposed and self.head != self.proposed:
       text += ", proposed " + self.proposed
     return text
 
 
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
-            push_timeout=PUSH_TIMEOUT, cross=False):
+            push_timeout=PUSH_TIMEOUT, cross=False, requeue=None):
   """Sync or publish once, reconciling at most one stale push per side."""
   syncing = operation is None
   sides = []
@@ -326,7 +396,7 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
           clean(side.root)
         side.target = upstream(side.root)
         if syncing or cross:
-          side.prepare(stack, views, git_timeout)
+          side.prepare(stack, views, git_timeout, requeue)
         else:
           linear(side.root, side.target.tracking + ".." + side.head)
       if (not cross and kind == "tasks" and sides[0].enabled and other and
@@ -348,7 +418,7 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
           if not side.enabled:
             break
           code = 3
-          if side.send(push_timeout, retry=not attempt):
+          if side.send(push_timeout, retry=not attempt and not requeue):
             break
           side.guard()
           side.prepare(stack, views, git_timeout)
@@ -369,5 +439,14 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     guidance = ("Inspect the checkout before continuing." if code == 5 else
                 "Verify uncertain delivery. Use sync for pending records. "
                 "Do not repeat the mutation.")
+    pending = {s.kind for s in sides if s.enabled and
+               s.delivery == "not delivered"}
+    if code == 3 and pending:
+      guidance += ("\nPublication for other writers on this checkout is "
+                   "blocked until the pending commits can be delivered.")
+      if "tasks" in pending and not requeue:
+        guidance += ("\nFor your own single log append, review both tips "
+                     "before using agent-task --agent ID requeue COMMIT "
+                     "--onto UPSTREAM. See docs/records.md.")
     raise RecordsError(f"{description}: {exc}\n{details}\n{guidance}",
                        code) from exc

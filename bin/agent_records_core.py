@@ -40,7 +40,8 @@ TIME_RE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}\Z")
 # A task log line: "- <time> <actor>[ -> <recipients>] -- <text>".
 LOG_LINE_RE = re.compile(
   r"- (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? [+-]\d{4}) "
-  r"[A-Za-z0-9._@:-]{1,64}(?: -> [A-Za-z0-9._@:,-]+)? -- [^\n]*\n\Z")
+  r"(?P<actor>[A-Za-z0-9._@:-]{1,64})(?: -> [A-Za-z0-9._@:,-]+)? -- "
+  r"[^\n]*\n\Z")
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
