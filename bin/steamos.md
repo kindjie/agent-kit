@@ -20,6 +20,8 @@ steamos deploy [--project PATH] [--json] # versioned project publication
 steamos deploy --rollback [--project PATH] [--json]
 steamos deploy --abort-stale [--project PATH] [--json]
 steamos deploy --list [--project PATH] [--json]  # read-only
+steamos game list                   # installed Steam apps, no lease
+steamos game uninstall APPID... [--dry-run] [--allow-unsynced]
 steamos title register Demo1 ./build --start ./run.sh --arg=--verbose
 steamos title launch Demo1 --json
 steamos title list
@@ -428,6 +430,41 @@ Facts found while proving this path, which these helpers do not check:
 - Deleting a title makes Steam re-register every folder in
   `~/devkit-game` that has configuration files, so one invalid leftover
   makes that whole step fail.
+
+## Installed Steam games
+
+`steamos game list` reads the default library's manifests under
+`~/.local/share/Steam/steamapps`. JSON includes app ID, name, install
+directory, size in bytes and last played (Unix seconds, zero if unknown).
+It can include tools and runtimes. Verify the IDs before uninstalling.
+
+In Game Mode the Steam uninstall URL opens a controller prompt. To remove
+games without that prompt, take the device lease and start with
+`steamos game uninstall APPID... --dry-run`. This checks the whole batch
+without stopping Steam or moving files. Both forms require an idle session.
+The command checks the user's processes for Steam game IDs and launchers.
+
+For each local Steam account it checks the per-app Cloud setting in
+`7/remote/sharedconfig.vdf` and requires a nonempty app `remotecache.vdf`.
+Each entry needs sync state 1 and a matching local SHA1. Paths are relative
+to the recorded root in the account's remote directory, game install or
+Proton profile (Documents, Saved Games, Local, LocalLow or Roaming).
+Unknown roots, missing evidence and extra save-like files fail the check.
+Inspect `cloud.errors` and `cloud.unlisted` in the JSON. Save detection is
+heuristic and local records cannot confirm server contents. Use
+`--allow-unsynced` only if losing unverified saves is acceptable, including
+any inside the install directory. It overrides Cloud failures for the batch.
+
+Omit `--dry-run` to request Steam shutdown. If the user's Steam process
+doesn't exit within 60 seconds, nothing moves. The command renames only
+the manifests and their `common` directories into a fresh
+`steamapps/.uninstalled-*` folder on the same filesystem. It waits up to
+60 seconds for Game Mode to restart Steam and checks again after three
+seconds. It deletes the folder only with the lease still active, Steam
+running and the original paths absent. It leaves `compatdata`, `shadercache`
+and `userdata` alone. On failure inspect `refusal`, `holding`, `moved` and
+`deleted` before retrying. If interrupted, compare the holding folder with
+the live library and preserve both copies of any recreated files.
 
 ## Titles
 

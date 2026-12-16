@@ -87,6 +87,13 @@ the helpers another agent's title may be using.
 
 ## Titles and wake
 
+- `steamos game list` reads installed Steam manifests without a lease.
+  To uninstall in idle Game Mode, take the lease, run
+  `steamos game uninstall APPID... --dry-run` and inspect Cloud errors and
+  unlisted saves. Omit `--dry-run` to stop Steam and remove the installs
+  after automatic restart. `--allow-unsynced` risks losing saves. On failure
+  inspect the JSON and any reported holding folder before retrying.
+
 - For projects with a root `steamos.json`, use `steamos stage` to verify
   the built bundle locally, then `steamos deploy` with the lease and pinned
   helpers. Use `--project PATH` from another directory. The config describes

@@ -25,6 +25,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steamos_deploy as publication
 import steamos_doctor as diagnostics
+import steamos_game as games
 import steamos_lease as leasing
 
 OK, REFUSED, USAGE, UNREACHABLE = 0, 1, 2, 3
@@ -576,6 +577,28 @@ rm -f -- "$HOME/devkit-game/$1-argv.json" "$HOME/devkit-game/$1-env.json" \
 echo configs_removed=1
 if [ "$status" -ne 0 ]; then exit 1; fi
 '''
+
+
+def game_command(options):
+  config = load_config()
+  name, entry = device(config, options.device)
+  request = {'action': options.action}
+  if options.action == 'uninstall':
+    ids = options.appids
+    if len(set(ids)) != len(ids) or any(
+        not re.fullmatch(r'[1-9][0-9]{0,9}', app) or int(app) >= 2**32
+        for app in ids):
+      raise Failure(USAGE, 'expected distinct positive Steam app IDs')
+    require_lease(config, name, entry, 'uninstalling games')
+    request.update(appids=ids, dry_run=options.dry_run,
+                   allow_unsynced=options.allow_unsynced,
+                   holder=holder(config), legacy=lease_policy(config)[2])
+  source = Path(games.__file__).read_text()
+  proc = ssh(entry, 'python3 - "$1" <<\'PY\'\n' + source + '\nPY\n',
+             [json.dumps(request)])
+  result = last_json(proc, 'game ' + options.action)
+  print(json.dumps(dict(result, device=name), indent=2))
+  return REFUSED if 'refusal' in result else OK
 
 
 def title_command(options):
@@ -1969,6 +1992,15 @@ def main(argv=None):
   devkit_actions = devkit.add_subparsers(dest='action', required=True)
   install = devkit_actions.add_parser(
     'install', help='copy the pinned devkit-utils to the device')
+  game = commands.add_parser('game', help='list or uninstall Steam games')
+  actions = game.add_subparsers(dest='action', required=True)
+  common_options(actions.add_parser('list'))
+  uninstall = actions.add_parser('uninstall')
+  uninstall.add_argument('appids', nargs='+', metavar='APPID')
+  uninstall.add_argument('--dry-run', action='store_true')
+  uninstall.add_argument('--allow-unsynced', action='store_true',
+                         help='allow failed Steam Cloud checks')
+  common_options(uninstall)
   title = commands.add_parser('title', help='register and run Steam titles')
   title_actions = title.add_subparsers(dest='action', required=True)
   for action in ('register', 'launch', 'remove', 'list'):
@@ -2011,7 +2043,7 @@ def main(argv=None):
       sub.add_argument('--partial', action='store_true',
                        help='allow a session without its summary CSV')
     common_options(sub)
-  for sub in (status, lease, devkit, install, title, wake, logs, capture,
+  for sub in (status, lease, devkit, install, game, title, wake, logs, capture,
               frametimes, bench, stage, build, doctor, deploy):
     common_options(sub)
   options = parser.parse_args(argv)
@@ -2035,6 +2067,8 @@ def main(argv=None):
       return status_command(options)
     if options.command == 'devkit':
       return devkit_command(options)
+    if options.command == 'game':
+      return game_command(options)
     if options.command == 'title':
       return title_command(options)
     if options.command == 'wake':
