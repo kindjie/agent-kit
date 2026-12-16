@@ -14,6 +14,20 @@ import time
 from agent_records_core import (AMBIGUOUS_SESSION, RecordsError, agent_env_id,
                                 session_providers)
 
+# Only fixed shell fragments go here. Keep command locks distinct so they
+# cannot satisfy inhibitor_holds() for a lease whose lock has failed.
+INHIBIT_UNIT = r'''systemd-run --user {options} --collect --quiet \
+    systemd-inhibit --what=sleep:idle --who={who} \
+    --why="{why}" --mode=block'''
+
+COMMAND_INHIBITOR = INHIBIT_UNIT.format(
+  options='--wait --pipe --expand-environment=no',
+  who='agent-kit-steamos-command', why='steamos inhibit')
+
+LEASE_INHIBITOR = INHIBIT_UNIT.format(
+  options='--unit="$unit"', who='agent-kit-steamos',
+  why='steamos lease: $holder')
+
 # Runs on the device with HOME as its root. POSIX sh; Linux-only sleep
 # inhibition is optional so the lease also works on the macOS test host.
 # Prints key=value lines; exit 0 on success, 1 when refused.
@@ -84,9 +98,7 @@ start_inhibitor() {
   # The user manager owns this process outside sshd's session scope, so
   # logind session cleanup cannot kill it. sleep bounds its lifetime.
   pending_unit=1
-  systemd-run --user --unit="$unit" --collect --quiet \
-    systemd-inhibit --what=sleep:idle --who=agent-kit-steamos \
-    --why="steamos lease: $holder" --mode=block sleep "$left" \
+  ''' + LEASE_INHIBITOR + r''' sleep "$left" \
     >/dev/null 2>&1 || return 1
   sleep 0.5
   inhibitor_holds || return 1

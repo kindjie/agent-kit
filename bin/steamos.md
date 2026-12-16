@@ -3,7 +3,7 @@
 Share and inspect SteamOS devices, such as a Steam Deck or a Steam
 Machine, from agents and people working on the same machine. It talks to
 each device over ssh, with optional installation of Valve's helpers and
-title uploads. Wake-on-LAN uses a UDP broadcast.
+title uploads. Wake-on-LAN uses UDP broadcast and unicast.
 
 ```sh
 steamos status                      # device facts and who holds it
@@ -15,6 +15,7 @@ steamos lease break --reason 'why'
 steamos devkit install              # Valve's helpers, at a pinned commit
 steamos stage [--project PATH] [--json]  # local inventory verification
 steamos build [--project PATH] [--dry-run] [--json]
+steamos inhibit -- COMMAND [ARGS...] # run on the device with sleep blocked
 steamos doctor [--project PATH] [--device NAME | --all] [--json]
 steamos deploy [--project PATH] [--json] # versioned project publication
 steamos deploy --rollback [--project PATH] [--json]
@@ -32,13 +33,14 @@ steamos frametimes start | stop      # change MangoHud logging; lease needed
 steamos frametimes pull [--out DIR] [--partial]  # newest session; no lease
 steamos bench run [--pin-governor] [--require-power] [--cpus LIST] \
   [--perf-stat] [--thermals SECONDS_INTERVAL] [--out DIR] -- COMMAND [ARGS...]
-steamos wake [--wait N]              # broadcast, then wait for ssh
+steamos wake [--wait N]              # send magic packets, then wait for ssh
 ```
 
-All commands accept `--device NAME` and `--json`, before the command or
-after its action. Exit codes: 0 success; 1 refused (including helper or
-Steam re-sync failure); 2 usage or configuration; 3 unreachable or an
-unusable device reply; 4 benchmark command failed (including interruption).
+All commands accept `--device NAME`. All except `inhibit` accept `--json`
+before the command or after its action. The usual exit codes are 0 for
+success, 1 for refusal (including helper or Steam re-sync failure), 2 for
+usage or configuration errors, 3 for an unreachable device or unusable
+reply and 4 for benchmark command failure (including interruption).
 A lost connection after a command starts has an
 unknown effect; inspect the device before retrying.
 
@@ -81,7 +83,7 @@ and optionally `broadcast` as an IPv4 address (default
 broadcast address: `255.255.255.255` leaves only via the primary interface.
 
 ```json
-{"devices": {"box": {"name": "steammachine",
+{"devices": {"box": {"name": "demo", "address": "192.0.2.20",
   "mac": "02:00:00:00:00:01", "broadcast": "192.0.2.255"}}}
 ```
 
@@ -172,6 +174,35 @@ includes `inhibit=active|inactive|disabled|failed|unavailable`. Startup
 verification waits 0.5 seconds before checking both the unit and logind
 inhibitor table. For device validation, inspect
 `systemd-inhibit --list` after ssh closes and after release or expiry.
+
+## Keep one device command awake
+
+When a project allows unleased builds on the device, check that the lease
+is free and run the build in the foreground. For example, with a configured
+build tree in the device user's home directory, run
+
+```sh
+steamos lease show
+# Continue only if the device is free.
+steamos inhibit -- cmake --build demo/build
+```
+
+`inhibit` neither checks nor changes the lease. It gives no exclusive access.
+Use it for the remote command itself. `steamos build` still runs the project's
+configured command locally.
+
+The command runs in its own transient service under `systemd-run --user`.
+Running `systemd-inhibit` directly over ssh can require interactive
+authorization. The service blocks sleep and idle with `systemd-inhibit` for
+the life of the command. It never falls back to running without inhibition.
+The lease's sleep settings and status apply only to the separate lease unit.
+
+Pass literal arguments after `--`. The device needs systemd 254 or newer
+for `--expand-environment=no`. The command uses the user manager's environment
+and gets no stdin. Output streams over ssh and the exit code comes from
+the command or a failed startup. Exit 255 is indistinguishable from an ssh
+failure and maps to 3. If the connection drops, the build may still be
+running. Check the device before retrying.
 
 ## Status
 
@@ -797,8 +828,17 @@ No rule is needed to run unpinned benchmarks.
 
 ## Wake
 
-`wake` sends three magic packets about 100 ms apart to the configured MAC
-via UDP broadcast on port 9, then polls ssh for up to 60 seconds.
+`wake` sends three rounds of magic packets for the configured MAC about
+100 ms apart, then polls ssh for up to 60 seconds. Each round targets
+UDP port 9 on the broadcast address and on each distinct IP resolved from
+the device's optional `address`. The automatic `NAME.local` fallback is
+only for ssh. If one route fails, the other can still work.
+
+A routed VPN may carry unicast traffic while dropping subnet broadcasts.
+Unicast can wake the device while the LAN router still has its neighbour
+entry. Once that entry expires, the sleeping device may not answer address
+resolution requests. Broadcast remains useful on the local network.
+
 `--wait N` changes the wait
 (0 to 3600 seconds; 0 sends the packets and checks once). It needs no lease.
 It exits 0 when ssh answers and 3 if the device stays unreachable; JSON

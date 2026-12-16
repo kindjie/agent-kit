@@ -1007,6 +1007,43 @@ def deploy_command(options):
   return OK
 
 
+def inhibit_command(options):
+  command = command_argv(options, 'inhibit')
+  if options.json:
+    raise Failure(USAGE, 'inhibit streams command output without --json')
+  _, entry = device(load_config(), options.device)
+  # Only the harmless probe may fall back. Stream the build directly over
+  # one connection, without buffering its output or replaying a lost run.
+  probe = ssh(entry, ':\n', [])
+  if probe.returncode:
+    raise Failure(UNREACHABLE, f'device probe failed: {probe.stderr.strip()}')
+  script = (f'exec {leasing.COMMAND_INHIBITOR} -- '
+            f'{shlex.join(command)} </dev/null\n')
+  proc = subprocess.run(
+    ['ssh', *ssh_options(entry), f'{entry["user"]}@{probe.steamos_address}',
+     'sh -s'], input=script, text=True)
+  if proc.returncode == 255:
+    raise Failure(UNREACHABLE, 'ssh or command exited 255; check the device '
+                  'before retrying')
+  return proc.returncode
+
+
+def wake_destinations(entry, broadcast):
+  destinations = [(socket.AF_INET, (broadcast, 9))]
+  if entry.get('address'):
+    # Validate the configured host before DNS. The implicit mDNS fallback
+    # is for ssh only: a sleeping device may not answer name queries.
+    address = targets(entry)[0]
+    try:
+      for family, _, _, _, target in socket.getaddrinfo(
+          address, 9, type=socket.SOCK_DGRAM):
+        if (family, target) not in destinations:
+          destinations.append((family, target))
+    except socket.gaierror:
+      pass  # Broadcast can still reach a device whose name is offline.
+  return destinations
+
+
 def wake_command(options):
   config = load_config()
   name, entry = device(config, options.device)
@@ -1022,15 +1059,24 @@ def wake_command(options):
   if not 0 <= options.wait <= 3600:
     raise Failure(USAGE, '--wait must be between 0 and 3600 seconds')
   packet = b'\xff' * 6 + bytes.fromhex(mac.replace(':', '')) * 16
-  try:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-      sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-      for attempt in range(3):
-        if attempt:
-          time.sleep(0.1)
-        sock.sendto(packet, (broadcast, 9))
-  except OSError as error:
-    raise Failure(UNREACHABLE, f'could not send wake packet: {error}')
+  destinations = wake_destinations(entry, broadcast)
+  sent = False
+  errors = {}
+  for attempt in range(3):
+    if attempt:
+      time.sleep(0.1)
+    for family, target in destinations:
+      try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+          if target[0] == broadcast:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+          sock.sendto(packet, target)
+          sent = True
+      except OSError as error:
+        errors[target[0]] = str(error)
+  if not sent:
+    details = ', '.join(f'{host}: {error}' for host, error in errors.items())
+    raise Failure(UNREACHABLE, f'could not send wake packet: {details}')
   deadline = time.monotonic() + options.wait
   awake = False
   while True:
@@ -1863,13 +1909,18 @@ def governor_helper(config):
   return helper
 
 
-def bench_command(options):
+def command_argv(options, action):
   command = options.argv
   if not command or command[0] != '--' or len(command) < 2:
-    raise Failure(USAGE, 'bench run needs -- COMMAND [ARGS...]')
+    raise Failure(USAGE, f'{action} needs -- COMMAND [ARGS...]')
   command = command[1:]
   if not command[0] or any('\0' in arg for arg in command):
     raise Failure(USAGE, 'COMMAND must be nonempty and argv must not have NUL')
+  return command
+
+
+def bench_command(options):
+  command = command_argv(options, 'bench run')
   if options.cpus is not None:
     cpu_list(options.cpus)
   if options.thermals is not None and not 0 < options.thermals < float('inf'):
@@ -2015,6 +2066,13 @@ def main(argv=None):
     common_options(sub)
   wake = commands.add_parser('wake', help='wake a wired device over LAN')
   wake.add_argument('--wait', type=int, default=60, help='seconds to await ssh')
+  inhibit = commands.add_parser(
+    'inhibit', help='block sleep during one device command without a lease',
+    usage='steamos inhibit [--device NAME] -- COMMAND [ARGS...]')
+  inhibit.add_argument('--device', default=argparse.SUPPRESS,
+                       help='configured device name')
+  inhibit.add_argument('argv', nargs=argparse.REMAINDER, metavar='COMMAND',
+                       help='foreground device command and literal arguments')
   logs = commands.add_parser('logs', help='read the latest launch window')
   logs.add_argument('name', nargs='?')
   logs.add_argument('--since', type=int, help='start epoch (device clock)')
@@ -2073,6 +2131,8 @@ def main(argv=None):
       return title_command(options)
     if options.command == 'wake':
       return wake_command(options)
+    if options.command == 'inhibit':
+      return inhibit_command(options)
     if options.command == 'logs':
       return logs_command(options)
     if options.command == 'capture':

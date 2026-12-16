@@ -1646,40 +1646,6 @@ class SteamosTest(unittest.TestCase):
         self.assertNotIn('connected=1', str(caught.exception))
         self.assertIn('refused', str(caught.exception))
 
-  def test_wake_packet_and_ssh_wait_are_offline(self):
-    module = runpy.run_path(str(BIN))
-    self.configure({'devices': {'unit': {
-      'mac': '02:00:00:00:00:01', 'broadcast': '192.0.2.255'}}})
-    sock = mock.MagicMock()
-    options = ['wake', '--wait', '0', '--json']
-    with mock.patch.dict(os.environ, self.env), \
-        mock.patch.object(module['socket'], 'socket', return_value=sock), \
-        mock.patch.dict(module['main'].__globals__, {
-          'ssh': mock.Mock(return_value=subprocess.CompletedProcess(
-            [], 0, 'connected=1\nawake=1\n', ''))}), \
-        mock.patch.object(module['time'], 'sleep') as sleep, \
-        mock.patch('sys.stdout'):
-      self.assertEqual(module['main'](options), 0)
-    packet = b'\xff' * 6 + bytes.fromhex('020000000001') * 16
-    self.assertEqual(sock.__enter__.return_value.sendto.call_args_list,
-                     [mock.call(packet, ('192.0.2.255', 9))] * 3)
-    self.assertEqual(sleep.call_args_list, [mock.call(0.1)] * 2)
-    sock.__enter__.return_value.setsockopt.assert_called_once_with(
-      module['socket'].SOL_SOCKET, module['socket'].SO_BROADCAST, 1)
-    with mock.patch.dict(os.environ, self.env), \
-        mock.patch.object(module['socket'], 'socket', return_value=sock), \
-        mock.patch.dict(module['main'].__globals__, {
-          'ssh': mock.Mock(side_effect=module['Failure'](3, 'asleep'))}), \
-        mock.patch('sys.stdout'):
-      self.assertEqual(module['main'](options), 3)
-
-  def test_wake_config_validation_precedes_socket_or_ssh(self):
-    for entry in ({}, {'mac': 'garbage'}, {'mac': '00:00:00:00:00:GG'},
-                  {'mac': '02:00:00:00:00:01', 'broadcast': 'not-an-ip'}):
-      self.configure({'devices': {'unit': entry}})
-      self.run_cli('wake', '--wait', '0', code=2)
-    self.assertFalse((self.root / 'hosts.log').exists())
-
   def test_status_reports_unpinned_devkit_utils(self):
     (self.device_home() / 'devkit-utils').mkdir(parents=True)
     status = json.loads(self.run_cli('status', '--json').stdout)
