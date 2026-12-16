@@ -147,11 +147,12 @@ mutation. Check delivery for each repository. After resolving the cause,
 run `agent-task --agent ID sync` or `agent-changelog --agent ID sync` on the
 pending side. If linked changes need both upstreams together, use
 `agent-task --agent ID sync --both`.
-Task replay accepts a local log append over upstream header changes.
-After two rejected pushes, use `sync` even if the first replay inserted
-your line before a peer's line. A replay conflict blocks publication for
-other writers on this checkout. Pause writes and coordinate one repair.
-If the only pending commit is your own single task log append, inspect
+Task replay preserves upstream log order and accepts a header change on
+one side. If both sides change only `expires`, the later instant wins.
+If another writer wins the push race again, run `sync`. If replay reports
+that publication is blocked for other writers on this checkout, pause
+writes and coordinate one repair.
+When the tool offers `requeue` for your single pending log append, inspect
 `git show COMMIT` and `git diff COMMIT^ UPSTREAM` in the tasks checkout.
 To keep the reviewed upstream edits and append your original line, use
 `agent-task --agent ID requeue COMMIT --onto UPSTREAM` with both full IDs.

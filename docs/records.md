@@ -620,13 +620,19 @@ local. The records lock covers publication, so readers can wait behind it.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
-fetched tip and validates the result before retrying. A local log append
-can follow an upstream header change. Replay keeps that header and all
-existing log lines in order. Within each gap it sorts new lines by time,
-upstream first on ties. Two distinct journals can carry identical messages.
-If the retry also loses a race, `sync` recognises lines inserted by the
-first replay. Authentication errors, timeouts and server hook rejections
-do not trigger automatic retries.
+fetched tip and validates the result before retrying. If only one side
+changed a task header, replay keeps that change. If both sides changed
+only `expires`, it keeps the later instant. This lets the owner's log
+renew a claim while another writer appends a message.
+
+Replay merges new local lines by time between upstream lines. Upstream
+order is never changed, even when timestamps go backwards. Within each
+gap the next upstream line wins a tie. Two distinct journals can carry
+identical messages.
+
+If another writer wins the race again, run `sync`. It recognises lines
+inserted by the first replay. Authentication errors, timeouts and server
+hook rejections do not trigger automatic retries.
 
 **On exit 3, keep the local commit.** Repeating `new`, `log` or another
 mutation can duplicate a record. Check the reported task or entry and
@@ -647,11 +653,13 @@ pushing disabled never publishes its local commits.
 
 ### Requeue your own task log
 
-Automatic replay stops if both sides edit the header, the task body
-changes, or either side edits or removes existing log lines. If the sole
-unpublished commit is your own `agent-task log` append and you accept the
-upstream edits, you can explicitly keep the upstream version and append
-your original line. Review the full local and fetched upstream commit IDs
+Automatic replay stops for concurrent header changes beyond `expires`.
+It also stops if either side changes the task body or edits or removes
+existing log lines. If your own `agent-task log` append is the only
+unpublished commit and you accept the upstream edits, you can keep the
+upstream version and append your original line.
+
+Review the full local and fetched upstream commit IDs
 from the failure. In the tasks checkout inspect both changes, substituting
 the actual IDs for `COMMIT` and `UPSTREAM`.
 

@@ -992,7 +992,8 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
     journal_path(root).unlink()
   if push_enabled(push, root):
     from agent_records_publish import publish
-    publish(root, other, push, operation, ident, git_timeout, push_timeout)
+    publish(root, other, push, operation, ident, git_timeout, push_timeout,
+            agent=agent)
 
 
 def log_line_time(line):
