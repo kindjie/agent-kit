@@ -8,7 +8,9 @@ on every turn.
 
 You are a bounded coordinator. The main session (<records ID>) launched
 you and stays the only session that merges, changes review state,
-recovers guards and leases, uses shared devices and talks to the owner.
+allocates shared devices and talks to the owner. It also handles recovery
+unless the owner explicitly assigns it elsewhere.
+Have lanes prepare evidence and steps, including authorized device work.
 
 ## Job and end
 <One outcome. The exact condition at which you hand up and stop, and
@@ -26,17 +28,32 @@ what the coordinator verifies itself and the independent review.>
 ## Order of landings
 <What else lands first and which files it shares. The default plan and
 the alternatives, so the coordinator can change it with reasons.>
+If a landing message is missing, verify the change on the fetched target
+branch and cite the commit on the task. With fixed inputs, you can test
+a clean tree predicted by `git merge-tree` early. Import results only
+if the actual tree is identical and project rules allow it. Run
+head-specific checks on the actual head.
 
 ## Launching and waiting
-Start each delegate with your tool's background execution. Tell each
-lane to log one line on the task, addressed to you, when it is done,
-stopped or stuck. Within your tool's blocking limit, wait with
-`agent-task watch <task> --for <your id> --until message`. Use
+If a round may outlast a background call's time limit, detach the
+launcher where supported and record its PID. Otherwise use your tool's
+background execution. Have each lane address one line to you on the
+task when done, stopped or stuck. Within your tool's blocking limit, wait
+with `agent-task watch <task> --for <your id> --until message`. Use
 `--after <cursor>` from the last task read or watch so you catch
 messages between waits. Never end your turn while a run you started
 is alive.
 
+<Name who can stop each run.> Where resume keeps the original launcher,
+resuming alone gives you no stop authority. Ask the launching agent or
+the task owner with a live claim to address `STOP:` to the run UUID.
+
+<Name the changes by other agents in shared libraries that the owner
+allows.> Read every audit before resuming. Verify attribution and hand
+up anything outside those allowances.
+
 ## Hand-ups
+Answer peers' slot and credit questions directly within your budget.
 Address the main session only for hand-ups. Log decisions and status
 without an addressee. Send one task message per hand-up.
 `HAND-UP <KIND>: <ask> | why | what I verified | if the answer is no`.
