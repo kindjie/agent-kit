@@ -161,8 +161,10 @@ class EfficiencyTest(unittest.TestCase):
   def test_empty_events_and_failed_attempts_are_result_based(self):
     empty = {'schema_version': 1, 'cursor': {}, 'events': [],
              'rewritten': []}
+    notice = ('agent-task events: immediate baseline only. '
+              'Pass the cursor to --after to wait.\n')
     events = self.codex_tool('empty', 'agent-task events T-0001',
-      json.dumps({'exit_code': 0, 'output': json.dumps(empty)}))
+      json.dumps({'exit_code': 0, 'output': notice + json.dumps(empty)}))
     events += self.codex_tool('timeout',
       "agent-task events T-0001 --after '{}'", {'exit_code': 4,
         'output': json.dumps(empty)})

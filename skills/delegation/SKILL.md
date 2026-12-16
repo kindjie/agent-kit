@@ -87,7 +87,9 @@ timeout and a fresh model turn. Retain its cursor when rearming after an event
 or timeout. If the runtime requires periodic updates, keep those wakes small;
 a longer watcher cannot waive that requirement. For task batches, prefer
 `agent-task events --actionable` to suppress routine lease-renewal wakes while
-retaining observed expiry and other state changes.
+retaining observed expiry and other state changes. The first call returns a
+baseline immediately. Pass its JSON cursor via `--after` to wait, even when
+changing the task list. Added tasks start from now.
 
 Store a full handoff or verification receipt once on its owning task. Send
 affected peers the task ID and log reference plus the decision or action they

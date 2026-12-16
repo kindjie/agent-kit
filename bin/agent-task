@@ -284,10 +284,13 @@ def parser():
                "agent-task --agent helper reopen T-0001 --reason resumed")
   reopen.add_argument("task")
   reopen.add_argument("--reason", required=True)
-  events = add("events", "Wait for a coalesced multi-task JSON batch.",
+  events = add("events", "Without --after, return an empty JSON batch and "
+               "baseline cursor immediately, even with --timeout. Pass the "
+               "cursor to --after to wait for log or header changes.",
                "agent-task events T-0001 T-0002")
   events.add_argument("tasks", nargs="+")
-  events.add_argument("--after", help="JSON cursor from the preceding batch")
+  events.add_argument("--after", help="Resume from a JSON cursor. Added tasks "
+                      "start from now. Omitted tasks are ignored.")
   events.add_argument("--for", dest="for_id")
   events.add_argument("--json", action="store_true",
                       help="accepted; events always prints JSON")
