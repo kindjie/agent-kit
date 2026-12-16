@@ -1,11 +1,12 @@
 """Resumable, read-only multi-task feed contract."""
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
-from .agent_records_support import RecordsFixture
+from .agent_records_support import BIN, RecordsFixture
 
 
 class EventsTest(RecordsFixture):
@@ -18,6 +19,46 @@ class EventsTest(RecordsFixture):
   def events(self, *args, code=0):
     return json.loads(self.run_cmd('agent-task', 'events', 'T-0001',
                       'T-0002', *args, code=code))
+
+  def test_baseline_explains_how_to_wait(self):
+    result = subprocess.run(
+      [sys.executable, BIN / 'agent-task', 'events', 'T-0001', '--json',
+       '--for', 'reader', '--timeout', '60'], env=self.env, cwd=self.base,
+      text=True, capture_output=True, check=True, timeout=8)
+    self.assertEqual(json.loads(result.stdout)['events'], [])
+    self.assertIn('baseline', result.stderr)
+    self.assertIn('--after', result.stderr)
+    help_text = self.run_cmd('agent-task', 'events', '--help')
+    self.assertIn('immediately', help_text)
+
+  def test_add_and_remove_tasks_without_losing_pending_messages(self):
+    first = json.loads(self.run_cmd('agent-task', 'events', 'T-0001'))
+    for task in ('T-0001', 'T-0002'):
+      self.run_cmd('agent-task', 'log', task, 'before', '--to', 'reader',
+                   '--agent', 'owner')
+    added = self.events('--after', json.dumps(first['cursor']),
+                        '--for', 'reader', '--timeout', '.1')
+    self.assertEqual([e['task'] for e in added['events']], ['T-0001'])
+    self.assertIn('before', added['events'][0]['log'][0])
+    self.assertEqual(set(added['cursor']), {'T-0001', 'T-0002'})
+
+    for task in ('T-0001', 'T-0002'):
+      self.run_cmd('agent-task', 'log', task, 'after', '--agent', 'owner')
+    reduced = json.loads(self.run_cmd(
+      'agent-task', 'events', 'T-0002', '--after', json.dumps(added['cursor']),
+      '--timeout', '.1'))
+    self.assertEqual(list(reduced['cursor']), ['T-0002'])
+    self.assertEqual([e['task'] for e in reduced['events']], ['T-0002'])
+    line, = reduced['events'][0]['log']
+    self.assertIn('after', line)
+
+  def test_disjoint_tasks_wait_from_now(self):
+    first = json.loads(self.run_cmd('agent-task', 'events', 'T-0001'))
+    result = json.loads(self.run_cmd(
+      'agent-task', 'events', 'T-0002', '--after', json.dumps(first['cursor']),
+      '--timeout', '.01', code=4))
+    self.assertEqual(result['events'], [])
+    self.assertEqual(list(result['cursor']), ['T-0002'])
 
   def test_resume_coalesces_and_filters(self):
     initial = self.events()
@@ -42,7 +83,12 @@ class EventsTest(RecordsFixture):
     self.assertEqual(result['events'], [])
 
   def test_bad_cursor_and_unlocked_refused(self):
-    self.run_cmd('agent-task', 'events', 'T-0001', '--after', '{}', code=2)
+    mark = self.events()['cursor']['T-0001']
+    for bad in ('{', '{}', json.dumps({'bad': mark}),
+                json.dumps({'T-0001': mark, 'T-0002': {}})):
+      with self.subTest(bad=bad):
+        self.run_cmd('agent-task', 'events', 'T-0001', '--after', bad,
+                     '--timeout', '.01', code=2)
     self.run_cmd('agent-task', '--unlocked', 'events', 'T-0001', code=2)
 
   def test_rewritten_log_refused(self):

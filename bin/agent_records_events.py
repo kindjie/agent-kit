@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sys
 import time
 
 from agent_records_core import (
@@ -41,10 +42,11 @@ def events(root, changes, args):
   if args.after is not None:
     try:
       previous = json.loads(args.after)
-      if not isinstance(previous, dict) or set(previous) != set(tasks):
+      if not isinstance(previous, dict) or not previous:
         raise ValueError()
-      for item in previous.values():
-        if (not isinstance(item, dict) or set(item) != {'log', 'header'} or
+      for ident, item in previous.items():
+        if (not re.fullmatch(r'T-[0-9]{4,}', ident) or
+            not isinstance(item, dict) or set(item) != {'log', 'header'} or
             not isinstance(item['log'], str) or
             not re.fullmatch(r'\d+:[0-9a-f]{16}', item['log']) or
             not isinstance(item['header'], str) or
@@ -52,9 +54,8 @@ def events(root, changes, args):
           raise ValueError()
     except (ValueError, TypeError):
       raise RecordsError(
-        'invalid cursor or different task set: --after takes the JSON '
-        '"cursor" object a previous events call printed for exactly these '
-        'tasks (' + ', '.join(tasks) + '); omit it to start from now', 2)
+        'invalid cursor: --after takes the JSON "cursor" object printed '
+        'by a previous events call', 2)
   deadline = time.monotonic() + timeout
   while True:
     batch, rewritten, current = [], [], {}
@@ -63,7 +64,7 @@ def events(root, changes, args):
       for ident, (lines, fields, mark) in snapshot(
           root, tasks, args.actionable).items():
         current[ident] = mark
-        if previous is None:
+        if previous is None or ident not in previous:
           continue
         old = previous[ident]
         count = int(old['log'].split(':', 1)[0])
@@ -78,6 +79,9 @@ def events(root, changes, args):
                         else {}})
     expired = time.monotonic() >= deadline
     if previous is None or batch or rewritten or expired:
+      if previous is None:
+        print('agent-task events: immediate baseline only. '
+              'Pass the cursor to --after to wait.', file=sys.stderr)
       print(json.dumps({'schema_version': 1, 'cursor': current,
                         'events': batch, 'rewritten': rewritten}, sort_keys=True))
       return 5 if rewritten else (4 if expired and not batch else 0)

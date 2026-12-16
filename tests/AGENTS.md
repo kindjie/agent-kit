@@ -890,11 +890,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   tests.test_agent_resource_ownership tests.test_agent_efficiency
 ```
 
-Events use real temporary records repositories to check coalescing, recipient
-filtering, cursor advancement, rewriting and refusal of unverified reads.
-They also cover opt-in renewal suppression versus default header delivery,
+Events use real temporary records repositories to check the immediate
+baseline notice, resuming with added, removed or disjoint tasks, malformed
+cursors, coalescing, recipient filtering, cursor advancement, rewriting and
+refusal of unverified reads. Event tests also cover opt-in renewal
+suppression versus default header delivery,
 observed expiry, preserved messages/ownership, actor options after subcommands,
-and literal `--` message arguments.
+and literal `--` message arguments. Efficiency tests cover the baseline
+notice when a shell combines stderr and stdout.
 Resource tests run harmless child processes to check default exclusion,
 weighted concurrency, full-budget exclusion, all-or-none slot scans, small-job
 backfill followed by bounded drain, priority recovery after timeout, signal and

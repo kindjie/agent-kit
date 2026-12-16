@@ -104,10 +104,12 @@ explicitly.
   hook never do, so they repeat until you run it. Without a cursor yet,
   lines older than 24 hours are summarised, not shown. This does not
   replace the watch above.
-  For several tasks, use `agent-task events T-0001 T-0002` and resume with
-  its JSON cursor via `--after`. It returns one batch per wake; `--for ID`
-  filters messages while preserving state changes. Exit 4 is a timeout,
-  not completion; retain the returned cursor. Exit 5 requires inspection.
+  For several tasks, `agent-task events T-0001 T-0002` returns an empty
+  batch and a baseline immediately, even with `--timeout`. To wait, pass
+  the JSON `cursor` object from stdout via `--after`. Reuse it when changing
+  the list. Retained tasks resume, added tasks start from now and omitted
+  tasks drop out. `--for ID` filters messages while preserving state changes.
+  Keep the returned cursor on timeout (exit 4). Exit 5 requires inspection.
   Add `--actionable` to ignore routine lease renewals while retaining observed
   expiry, ownership and other header changes. Keep that mode consistent across
   cursors; changing modes produces a fresh header event. Watcher lifetime and

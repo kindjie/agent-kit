@@ -355,8 +355,14 @@ class Coordination:
             counters['failed_cli_attempts'] += 1
         if not spec['events'] or code not in (0, 4):
           continue
+        output = obj.get('output', '')
+        if spec['bootstrap'] and isinstance(output, str):
+          # Some shells capture the baseline notice and stdout together.
+          output = output.removeprefix(
+            'agent-task events: immediate baseline only. '
+            'Pass the cursor to --after to wait.\n')
         try:
-          batch = json.loads(obj.get('output', ''))
+          batch = json.loads(output)
         except (ValueError, TypeError):
           continue
         if (not isinstance(batch, dict) or batch.get('schema_version') != 1

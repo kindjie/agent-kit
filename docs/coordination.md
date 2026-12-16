@@ -14,14 +14,20 @@ They use the Python standard library on macOS and Linux; no service is installed
 
 ### Multi-task event batches
 
-`agent-task events T-0001 T-0002` returns a JSON snapshot cursor immediately.
-Pass that exact `cursor` object as `--after '<json>'` on the next call to wait
-for a batch of new log entries or header changes. `--for ID` filters log
+`agent-task events T-0001 T-0002` returns an empty JSON batch and a baseline
+cursor immediately, even with `--timeout`. It explains this on stderr.
+To wait for new log entries or header changes, pass the `cursor` object
+from stdout as `--after '<json>'` on the next call. `--for ID` filters log
 messages, including messages to `all`; header changes remain visible. Cursors
 advance over suppressed messages too. A batch contains all changes observed
 in one locked snapshot; it does not delay an actionable event to fill a batch.
 
-The same task set is required on resume. `--timeout 540 --interval 5` bounds
+Reuse the cursor when changing the task list. Tasks still on the list
+resume from their saved positions. Added tasks start at the first locked
+snapshot of this call, so earlier messages on them are skipped. Omitted
+tasks drop out of the returned cursor. A malformed cursor exits 2.
+
+`--timeout 540 --interval 5` bounds
 local polling without model turns; exit 4 means no matching event before the
 deadline and still returns a usable cursor. Exit 5 with `rewritten` task IDs
 means log history changed: inspect those tasks before using the replacement
