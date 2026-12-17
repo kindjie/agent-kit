@@ -10,7 +10,9 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,6 +229,184 @@ class HookTests(unittest.TestCase):
     self.assertIn("T-0002 Open here", text)
     self.assertIn("entries/a.md: Kept for review", text)
     self.assertIn("agent-records skill", text)
+
+
+class ReturnStatusTests(unittest.TestCase):
+  SESSION = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001"
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    root = Path(self.tmp.name)
+    (root / "agent-kit").mkdir()
+    self.records = root / "agent-kit/records.json"
+    self.records.write_text(json.dumps(
+      {"return_status": {"after_minutes": 60}}))
+    self.transcript = root / "session.jsonl"
+    self.env = patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name,
+                                       "XDG_STATE_HOME": self.tmp.name})
+    self.env.start()
+    for name in ("AGENT_TASKS_DIR", "AGENT_CHANGELOG_DIR"):
+      os.environ.pop(name, None)
+    self.tasks = []
+    self.calls = []
+
+  def tearDown(self):
+    self.env.stop()
+    self.tmp.cleanup()
+
+  def write(self, *entries, padding=0):
+    with self.transcript.open("w") as stream:
+      for entry in entries:
+        stream.write(json.dumps(entry) + "\n")
+      if padding:
+        stream.write(json.dumps({"type": "assistant",
+                                 "pad": "x" * padding}) + "\n")
+
+  @staticmethod
+  def user(minutes_ago, kind="human", **extra):
+    stamp = datetime.fromtimestamp(time.time() - minutes_ago * 60,
+                                   timezone.utc)
+    return {"type": "user", "origin": {"kind": kind},
+            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+            "message": {"content": "hi"}} | extra
+
+  def fake(self, args, **kwargs):
+    self.calls.append(args)
+    return subprocess.CompletedProcess(args, 0,
+                                       json.dumps({"tasks": self.tasks}), "")
+
+  def context(self, provider="claude", **payload):
+    payload = {"session_id": self.SESSION, "prompt": "hello",
+               "transcript_path": str(self.transcript)} | payload
+    with patch.object(HOOK.shutil, "which", side_effect=lambda n: n), \
+         patch.object(HOOK.subprocess, "run", side_effect=self.fake):
+      return HOOK.return_context(payload, provider)
+
+  def own(self, provider="claude", status="in-progress", **task):
+    self.tasks.append({"id": "T-0007", "title": "Port the parser",
+                       "status": status,
+                       "owner": HOOK.records_id(provider, self.SESSION),
+                       "helpers": ""} | task)
+
+  def test_last_typed_prompt_skips_automatic_and_sidechain_turns(self):
+    self.write(self.user(150), self.user(90),
+               self.user(5, kind="task-notification"),
+               self.user(3, kind="peer"),
+               self.user(2, isSidechain=True), padding=3 << 20)
+    stamp = HOOK.last_human_prompt(str(self.transcript))
+    self.assertAlmostEqual(time.time() - stamp, 90 * 60, delta=5)
+    self.assertIsNone(HOOK.last_human_prompt("relative.jsonl"))
+    self.assertIsNone(HOOK.last_human_prompt(str(self.transcript) + ".none"))
+
+  def test_scan_stops_at_its_limit(self):
+    self.write(self.user(120), padding=2 << 20)
+    with patch.object(HOOK, "TRANSCRIPT_SCAN", 1 << 20):
+      self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
+
+  def test_claude_owner_back_after_the_threshold(self):
+    self.own()
+    self.write(self.user(125), self.user(1, kind="task-notification"))
+    text = self.context()
+    self.assertIn("previous prompt here was 2h 05m ago", text)
+    self.assertIn("T-0007 Port the parser (in-progress)", text)
+    self.assertIn("greeting you or asking for an update", text)
+    self.assertIn("Returning owner", text)
+    self.assertEqual(self.calls, [
+      ["agent-task", "--wait", "2", "list", "--json"]])
+
+  def test_claude_stays_quiet(self):
+    self.own()
+    self.write(self.user(30))
+    self.assertEqual(self.context(), "")  # not away long enough
+    self.write(self.user(120))
+    for prompt in ("<task-notification>\n<task-id>x</task-id>",
+                   '  <cross-session-message from="uds:/tmp/x">'):
+      self.assertEqual(self.context(prompt=prompt), "")
+    self.assertEqual(self.context(agent_id="sub"), "")
+    self.write(self.user(120, kind="task-notification"))
+    self.assertEqual(self.context(), "")  # no typed prompt to measure from
+    self.assertEqual(self.calls, [])
+    self.write(self.user(120))
+    self.tasks[0]["status"] = "done"
+    self.assertEqual(self.context(), "")  # nothing held
+
+  def test_off_unless_configured(self):
+    self.own()
+    self.write(self.user(600))
+    for options in ({}, {"return_status": {}},
+                    {"return_status": {"after_minutes": 0}},
+                    {"return_status": {"after_minutes": "60"}},
+                    {"return_status": {"after_minutes": True}}):
+      self.records.write_text(json.dumps(options))
+      self.assertEqual(self.context(), "", options)
+    self.assertEqual(self.calls, [])
+
+  def test_helpers_and_learned_ids_count(self):
+    self.tasks.append({"id": "T-0008", "title": "Coordinate", "owner": "x",
+                       "status": "blocked", "helpers": "lane-1"})
+    self.write(self.user(61))
+    self.assertEqual(self.context(), "")
+    HOOK.write_state(HOOK.session_state(self.SESSION, "claude"),
+                     {"ids": ["lane-1"]})
+    self.assertIn("T-0008 Coordinate (blocked)", self.context())
+
+  def test_codex_measures_from_its_own_previous_prompt(self):
+    self.own("codex")
+    start = time.time()
+    with patch.object(HOOK.time, "time", return_value=start):
+      self.assertEqual(self.context("codex"), "")  # first prompt
+    with patch.object(HOOK.time, "time", return_value=start + 1800):
+      self.assertEqual(self.context("codex"), "")
+    with patch.object(HOOK.time, "time", return_value=start + 1800 + 3 * 86400):
+      self.assertIn("was 3d 0h ago", self.context("codex"))
+    with patch.object(HOOK.time, "time", return_value=start + 1801 + 3 * 86400):
+      self.assertEqual(self.context("codex"), "")
+
+  def test_prompt_mode_contract(self):
+    self.own()
+    self.write(self.user(70))
+    payload = {"hook_event_name": "UserPromptSubmit",
+               "session_id": self.SESSION, "prompt": "morning",
+               "transcript_path": str(self.transcript)}
+    out = io.StringIO()
+    with patch.object(HOOK.sys, "stdin", io.StringIO(json.dumps(payload))), \
+         patch.object(HOOK.sys, "stdout", out), \
+         patch.object(HOOK.shutil, "which", side_effect=lambda n: n), \
+         patch.object(HOOK.subprocess, "run", side_effect=self.fake):
+      self.assertEqual(HOOK.main(["prompt"]), 0)
+    output = json.loads(out.getvalue())["hookSpecificOutput"]
+    self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+    self.assertIn("1h 10m", output["additionalContext"])
+    with patch.object(HOOK.sys, "stderr", io.StringIO()), \
+         self.assertRaises(SystemExit):
+      HOOK.main(["prompt", "--provider", "agy"])
+
+  def test_agy_reports_at_invocation_zero(self):
+    session = "22222222-2222-4222-8222-222222222222"
+    self.SESSION = session
+    self.own("agy")
+    data = dict(hookEventName="PreInvocation", conversationId=session,
+                rootConversationId=session)
+    start = time.time()
+
+    def invoke(number, offset):
+      out = io.StringIO()
+      with patch.object(HOOK.sys, "stdin", io.StringIO(json.dumps(
+               data | {"invocationNum": number}))), \
+           patch.object(HOOK.sys, "stdout", out), \
+           patch.object(HOOK.time, "time", return_value=start + offset), \
+           patch.object(HOOK.shutil, "which", side_effect=lambda n: n), \
+           patch.object(HOOK.subprocess, "run", side_effect=self.fake):
+        self.assertEqual(HOOK.main(["pre-invocation", "--provider", "agy"]),
+                         0)
+      value = json.loads(out.getvalue())
+      steps = value.get("injectSteps") or [{"systemMessage": {
+        "systemMessage": ""}}]
+      return steps[0]["systemMessage"]["systemMessage"]
+
+    self.assertNotIn("previous prompt", invoke(0, 0))
+    self.assertNotIn("previous prompt", invoke(1, 7200))  # same turn
+    self.assertIn("previous prompt here was 2h 00m ago", invoke(0, 7200))
 
 
 class ProviderTest(unittest.TestCase):

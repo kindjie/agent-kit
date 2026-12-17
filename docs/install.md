@@ -297,15 +297,31 @@ journal awaits recovery). Claude Code, in `~/.claude/settings.json`:
     "command": "$HOME/bin/agent-kit/agent-records-hook post-tool"}]}],
   "SessionStart": [{"hooks": [{"type": "command",
     "command": "$HOME/bin/agent-kit/agent-records-hook session-start",
-    "timeout": 20}]}]
+    "timeout": 20}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command",
+    "command": "$HOME/bin/agent-kit/agent-records-hook prompt",
+    "timeout": 10}]}]
 }
 ```
 
 Codex uses the same schema in `~/.codex/hooks.json`, with
-`--provider codex` added to both commands so the agent ID it reports is the
+`--provider codex` added to each command so the agent ID it reports is the
 session-derived one that `agent-id show` prints when `AGENT_ID` is unset. A
 subagent's exported `AGENT_ID` takes precedence in `agent-id show`, not in
 this hook's report.
+
+The `prompt` hook does nothing until
+[`return_status`](records.md#returning-owner) is set in `records.json`.
+Then, when the owner's previous prompt is at least that many minutes old
+and the session's IDs own or help on a claimed task, it adds a note asking
+the agent, if the message greets it or asks for an update, to bring stale
+records up to date and open with a status. Claude Code also runs this hook
+for background reports, scheduled runs and messages from other sessions,
+so there the hook measures from the newest prompt the transcript marks as
+typed by the user and skips wrapped deliveries; this needs a Claude Code
+recent enough to record prompt origins. Codex and agy prompts are the
+user's turns, so the session state remembers the last one; that state is
+pruned after seven idle days, and the first prompt after that adds no note.
 
 ## Status lines
 
@@ -358,3 +374,5 @@ reminders. The next invocation delivers them and polls for addressed
 messages, even on resume at invocation zero. Later polls are at most once
 a minute. Delivery leaves messages unread. Neither hook wakes a blocked
 tool or stops a run. Attention clears only on startup or invocation zero.
+Invocation zero also stands for the user's prompt in the returning-owner
+check, which `pre-invocation` runs itself; agy has no `prompt` hook.
