@@ -169,17 +169,29 @@ def last_known_reading(current, previous):
 
 
 def refresh_quota_report(args, path=None, previous=None):
-  """Publish the legacy report and registered observations independently."""
+  """Publish the legacy report and registered observations independently.
+
+  Each provider waits on its own CLI, so all of them are read at once.
+  """
   inventory = codex_inventory()
   collecting = inventory is not None and args.provider in {"all", "codex"}
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
-  claude, lanes = collect_claude_homes(args, path, options)
-  agy, agy_homes = collect_agy_homes(args, path, options)
-  if collecting:
-    desktop = inventory[0]
-    reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
-    options["codex_reading"] = reading
+  lanes = inventory[1:] if collecting else []
+  with ThreadPoolExecutor(max_workers=3 + len(lanes)) as pool:
+    claude_job = pool.submit(collect_claude_homes, args, path, options)
+    agy_job = pool.submit(collect_agy_homes, args, path, options)
+    if collecting:
+      desktop_job = pool.submit(get_codex, args.timeout, args.codex_bin,
+                                home=inventory[0].path)
+    lane_jobs = [pool.submit(probe_registered_codex, home, args.timeout,
+                             args.codex_bin) for home in lanes]
+    claude, claude_lanes = claude_job.result()
+    agy, agy_homes = agy_job.result()
+    if collecting:
+      reading = desktop_job.result()
+      options["codex_reading"] = reading
+    lane_readings = [job.result() for job in lane_jobs]
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)
@@ -188,9 +200,7 @@ def refresh_quota_report(args, path=None, previous=None):
 
   if collecting:
     old_homes, homes = homes, {}
-    for index, home in enumerate(inventory):
-      current = reading if index == 0 else probe_registered_codex(
-        home, args.timeout, args.codex_bin)
+    for home, current in zip(inventory, [reading, *lane_readings]):
       service = registered_codex_reading(
         current, cached_home(old_homes, home), utc_now())
       service["registration"] = home.registration()
@@ -200,7 +210,7 @@ def refresh_quota_report(args, path=None, previous=None):
     legacy["generated_at"] = iso_utc()
   reconcile_homes(legacy, agy, agy_homes, "antigravity")
   reconcile_homes(legacy, inventory, homes)
-  return reconcile_homes(legacy, claude, lanes, "claude")
+  return reconcile_homes(legacy, claude, claude_lanes, "claude")
 
 
 def cached_quota_report(path, previous, args=None):

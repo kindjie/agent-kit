@@ -2044,5 +2044,95 @@ def timeline_service(name: str, label: str, plan: str,
   }
 
 
+
+class RefreshConcurrencyTest(unittest.TestCase):
+  """Providers wait on their own CLIs, so a refresh reads them together."""
+
+  def setUp(self):
+    self.globals = AGENT_QUOTA.__dict__
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+
+  @staticmethod
+  def home(label):
+    return SimpleNamespace(label=label, path=Path("/homes") / label,
+                           registration=lambda: {"label": label})
+
+  def test_every_provider_is_in_flight_at_once(self):
+    import threading
+    inventory = [self.home("desktop"), self.home("lane-a"),
+                 self.home("lane-b")]
+    # Five readers must all wait here together, or the barrier breaks.
+    barrier = threading.Barrier(5, timeout=5)
+    reconciled = {}
+
+    def meet(value):
+      barrier.wait()
+      return value
+
+    def reconcile(document, inventory, homes, provider="codex"):
+      reconciled[provider] = homes
+      return document
+
+    stubs = dict(
+      codex_inventory=lambda: inventory,
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: meet((None, {})),
+      collect_agy_homes=lambda *a: meet((None, {})),
+      get_codex=lambda *a, home: meet({"read": str(home)}),
+      probe_registered_codex=lambda home, *a: meet({"read": home.label}),
+      build_document=lambda *a, **options: {
+        "services": {}, "options": sorted(options)},
+      registered_codex_reading=lambda current, *a: dict(current),
+      reconcile_homes=reconcile,
+      write_cache=lambda *a: None)
+    args = SimpleNamespace(provider="all", timeout=5, codex_bin="codex",
+                           claude_file="~/x", claude_bin="claude",
+                           claude_timeout=5)
+    with patch.dict(self.globals, stubs):
+      document = AGENT_QUOTA.refresh_quota_report(args, None, None)
+    self.assertEqual(document["options"], ["codex_reading"])
+    self.assertEqual(
+      {label: service["read"] for label, service in reconciled["codex"].items()},
+      {"desktop": "/homes/desktop", "lane-a": "lane-a", "lane-b": "lane-b"})
+
+  def test_token_collection_overlaps_the_refresh(self):
+    import threading
+    barrier = threading.Barrier(2, timeout=5)
+    usage = {"status": "ok", "average_tokens": 1}
+    report = {"schema_version": 1, "services": {"claude_code": {}}}
+
+    def refresh(*args):
+      barrier.wait()
+      return report
+
+    def observe(*args):
+      barrier.wait()
+      return usage
+
+    stubs = dict(
+      refresh_quota_report=refresh,
+      agents_module=lambda: SimpleNamespace(claude_observation=observe),
+      exit_status=lambda *a: 0,
+      render_brief=lambda document, color: json.dumps(document))
+    cache = Path(self.tmp.name) / "quota.json"
+    with patch.dict(self.globals, stubs), \
+         patch("sys.stdout", io.StringIO()) as out:
+      self.assertEqual(AGENT_QUOTA.main(
+        ["--brief", "all", "--cache-file", str(cache)]), 0)
+    printed = json.loads(out.getvalue())
+    self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
+
+  def test_cache_bytes_are_unchanged(self):
+    document = {"z": [1, 2.5, None, True], "a": {"naïve": "日本 \u2028"},
+                "n": 10 ** 20, "e": ""}
+    path = Path(self.tmp.name) / "cache.json"
+    AGENT_QUOTA.atomic_cache_file(path, document)
+    expected = io.StringIO()
+    json.dump(document, expected, separators=(",", ":"), ensure_ascii=False)
+    self.assertEqual(path.read_text(encoding="utf-8"),
+                     expected.getvalue() + "\n")
+
+
 if __name__ == "__main__":
   unittest.main()
