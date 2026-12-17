@@ -31,7 +31,7 @@ def codex_inventory():
 
 def inventory_hint(provider):
   # Print a portable command without disclosing paths or account data.
-  return ('Check version 1 and inspect permissions with '
+  return ('Check that it is valid version 1 JSON and inspect permissions with '
           'ls -ld "${XDG_CONFIG_HOME:-$HOME/.config}/agent-kit/'
           f'{provider}-accounts.json"')
 

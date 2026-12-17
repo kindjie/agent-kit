@@ -82,6 +82,10 @@ class AgentViewTest(unittest.TestCase):
     self.tmp = tempfile.TemporaryDirectory()
     self.addCleanup(self.tmp.cleanup)
     self.root = Path(self.tmp.name)
+    homes = patch.dict(os.environ, HOME=str(self.root),
+                       XDG_CONFIG_HOME=str(self.root / ".config"))
+    homes.start()
+    self.addCleanup(homes.stop)
 
   def transcript(self, rows, name="session.jsonl"):
     path = self.root / name

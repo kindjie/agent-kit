@@ -446,6 +446,7 @@ class TimelineTest(unittest.TestCase):
         timeline_limit("c:week", "weekly", 70, timedelta(days=2)))},
     }
     with tempfile.TemporaryDirectory() as tmp, \
+         patch.dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp + "/.config"), \
          patch.object(AGENT_QUOTA, "load_cache", return_value=document), \
          patch.object(AGENT_QUOTA, "reevaluate_document",
                       side_effect=lambda doc, *_: doc), \
@@ -589,7 +590,8 @@ class LiveTest(unittest.TestCase):
     # A real Antigravity source on the host (environment or statusline
     # cache) would force a refresh for the source change; keep it off.
     with tempfile.TemporaryDirectory() as tmp, \
-         patch.dict(os.environ, {"AGENT_QUOTA_ANTIGRAVITY_SOURCE": "off"}):
+         patch.dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp + "/.config",
+                    AGENT_QUOTA_ANTIGRAVITY_SOURCE="off"):
       path = Path(tmp) / "report.json"
       path.write_text("{}")
       old = path.stat().st_mtime
