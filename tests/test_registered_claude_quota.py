@@ -89,6 +89,7 @@ class ClaudeHomes(unittest.TestCase):
                             env=self.env, cwd=self.root, capture_output=True,
                             input=json.dumps(session), text=True, timeout=15)
     self.assertEqual(result.returncode, code, result.stderr or result.stdout)
+    self.stderr = result.stderr
     return result.stdout
 
   def report(self, *args, **kwargs):
@@ -241,11 +242,13 @@ class ClaudeHomes(unittest.TestCase):
   def test_single_home_fallback_and_deadline(self):
     report = self.report("--claude-file", str(self.root / ".claude.json"))
     self.assertNotIn("claude_homes", report)
+    self.assertIn("--claude-file", self.stderr)
     self.configure(delay=2)
     result = self.report("--claude-timeout", "0.8", "--strict", code=1)
     self.assertFalse(result["claude_homes"]["second"]["limits"])
     self.inventory.write_text("{}")
     self.assertNotIn("claude_homes", self.report("--cached"))
+    self.assertIn("agent-kit/claude-accounts.json", self.stderr)
 
   def test_worktree_common_policy(self):
     main = self.root / "repo"

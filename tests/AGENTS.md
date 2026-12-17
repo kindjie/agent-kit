@@ -339,6 +339,10 @@ a plan change, inactive logins, preserved snapshots, and distinct quota IDs.
 The status suite also checks that superseded snapshots cannot produce tmux
 alternate-ready or alternate-reset hints at either display width.
 
+The registered quota suites check that fallback warnings identify the
+inventory or custom home without printing account data.
+Timeline and summary tests that expect a single home isolate both `HOME`
+and `XDG_CONFIG_HOME` from the caller's account registrations.
 `tests.test_registered_codex_quota` runs the quota and status commands with
 disposable HOME and XDG paths and a fake app-server. It covers live and
 cached enrollment, inventory privacy, disabled and unreachable accounts,
