@@ -100,9 +100,9 @@ MERGE_RECEIPT_DAYS = 30
 TRANSCRIPT_SCAN = 64 << 20  # bytes read back for the last typed prompt
 TRANSCRIPT_LINE = 4 << 20  # longer transcript lines are not parsed
 LINE_END = 64 << 10  # bytes at the end of a long line checked for a prompt
-# Top-level keys only: inside a JSON string these quotes are escaped.
+# An object key, not text inside a JSON string, where quotes are escaped.
+# It may still be nested, so a match only means the line could be a prompt.
 HUMAN_ORIGIN = re.compile(rb'(?<!\\)"origin":\s*\{\s*"kind":\s*"human"')
-TIMESTAMP_KEY = re.compile(rb'(?<!\\)"timestamp":\s*"([^"\\]{1,64})"')
 RETURN_BUDGET = 6  # seconds the owned-task lookup may take
 # Claude Code wraps these deliveries; they are not the owner returning.
 AUTOMATIC_PROMPTS = ("<task-notification>", "<cross-session-message")
@@ -769,14 +769,15 @@ def last_human_prompt(transcript) -> float | None:
       tail = lines.pop(0) if position > floor else b""
       if len(tail) > TRANSCRIPT_LINE:
         # Lines are read from their end, so this one is newer than any
-        # line still to come; decide it now from the end alone.
+        # line still to come. If it could be a typed prompt, the gap is
+        # unknown: its time cannot be read safely without parsing it.
         if HUMAN_ORIGIN.search(tail[-LINE_END:]):
-          return oversized_stamp(tail[-LINE_END:])
+          return None
         tail, skipping = b"", True
       for line in reversed(lines):
         if len(line) > TRANSCRIPT_LINE:
           if HUMAN_ORIGIN.search(line[-LINE_END:]):
-            return oversized_stamp(line[-LINE_END:])
+            return None
           continue
         if b'"human"' not in line or b'"origin"' not in line:
           continue
@@ -813,16 +814,6 @@ def held_tasks(tasks: list, ids: set[str], now: float) -> list[dict]:
           and (task.get("owner") in ids
                or ids.intersection(comma(str(task.get("helpers") or ""))))
           and live(task)]
-
-
-def oversized_stamp(end: bytes) -> float | None:
-  """The time on a prompt too long to parse, read from the line's end.
-
-  Claude Code writes `timestamp` and `origin` after the message, so both
-  are near the end. Without a readable time the gap is unknown: None.
-  """
-  stamps = TIMESTAMP_KEY.findall(end)
-  return iso_stamp(stamps[-1].decode("ascii", "replace")) if stamps else None
 
 
 def away_text(seconds: float) -> str:

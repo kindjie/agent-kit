@@ -316,29 +316,32 @@ class ReturnStatusTests(unittest.TestCase):
     return {"type": "user", "message": {"content": "h" * size},
             "timestamp": entry["timestamp"], "origin": entry["origin"]} | extra
 
-  def test_overlong_lines_are_read_from_their_end(self):
+  def test_overlong_lines_that_could_be_prompts_leave_the_gap_unknown(self):
     quoted = json.dumps(self.user(1))  # escaped inside a string: not a key
     with self.transcript.open("w") as stream:
       stream.write(json.dumps(self.user(200)) + "\n")
-      stream.write(json.dumps(self.long_prompt(150, 5 << 20)) + "\n")
       stream.write(json.dumps({"type": "user", "message": {
         "content": "x" * (9 << 20) + quoted}}) + "\n")
       stream.write("not json \"origin\" \"human\"\n")
     with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
       stamp = HOOK.last_human_prompt(str(self.transcript))
-    self.assertAlmostEqual(time.time() - stamp, 150 * 60, delta=5)
+    self.assertAlmostEqual(time.time() - stamp, 200 * 60, delta=5)
+    # A long typed prompt, a sidechain one, or a nested origin key cannot
+    # be told apart without parsing the line, so none of them is measured.
+    for entry in (self.long_prompt(150, 5 << 20),
+                  self.long_prompt(150, 5 << 20, isSidechain=True),
+                  {"type": "assistant", "message": {
+                    "content": "x" * (5 << 20),
+                    "input": {"timestamp": self.user(300)["timestamp"],
+                              "origin": {"kind": "human"}}}}):
+      self.write(self.user(200), entry)
+      with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
+        self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
     with self.transcript.open("a") as stream:
       stream.write(json.dumps(self.user(70)) + "\n")
     with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
       stamp = HOOK.last_human_prompt(str(self.transcript))
     self.assertAlmostEqual(time.time() - stamp, 70 * 60, delta=5)
-    # A long typed prompt without a readable time leaves the gap unknown.
-    with self.transcript.open("a") as stream:
-      entry = self.long_prompt(2, 5 << 20)
-      del entry["timestamp"]
-      stream.write(json.dumps(entry) + "\n")
-    with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
-      self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
 
   def test_a_recent_long_prompt_is_not_an_absence(self):
     self.own()
