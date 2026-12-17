@@ -192,6 +192,35 @@ Give the user a starter prompt that names their chosen skill.
 Markdown preview is optional and needs `uv`; it starts a loopback server:
 `md-preview README.md --no-open`. See the preview skill for asset-serving limits.
 
+### Optional quota readings for multiple logins
+
+With one login per provider, skip this step. For additional logins,
+`agent-quota` reads a local inventory and checks each CLI's signed-in
+identity. The kit does not create homes or manage sign-ins. Use a home
+manager that supports the provider's storage and locking rules.
+
+1. Keep the original login in its default home. Create a separate,
+   owner-only directory (0700) for each additional login, called a lane.
+   Never copy credentials between homes.
+2. Follow the version 1 example and home requirements for
+   [Codex](../bin/agent-quota.md#registered-codex-homes),
+   [Claude Code](../bin/agent-quota.md#registered-claude-code-homes) or
+   [Antigravity](../bin/agent-quota.md#registered-antigravity-homes).
+   Claude and Antigravity need both lock files even in the default home.
+   Antigravity lanes require macOS and qualified file storage.
+3. Keep the inventory private (0600) in
+   `${XDG_CONFIG_HOME:-$HOME/.config}/agent-kit/`. Use exactly one primary
+   entry, with role `legacy-desktop` for Codex or `default` for the others.
+   Start new lanes with `run` set to `false`.
+4. Sign in to the lane. Verify the selected login and recheck the original
+   before enabling the lane. Run `agent-quota codex --brief`,
+   `agent-quota claude --brief` or `agent-quota antigravity --brief` and
+   confirm both readings. Keep the output private.
+
+If only one login appears, check the warning on stderr, the inventory
+location and any home overrides. An invalid inventory falls back to
+single-home quota. A disabled lane can still appear in the report.
+
 ## Always-loaded rules
 
 Several skills defer to rules that bind regardless of which skill is

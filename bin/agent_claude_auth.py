@@ -15,7 +15,7 @@ import stat
 import sys
 import time
 
-from agent_quota_accounts import Home, read_inventory
+from agent_quota_accounts import Home, inventory_hint, read_inventory
 
 
 class Refused(ValueError):
@@ -38,9 +38,11 @@ class ClaudeHome(Home):
 
 
 @cache
-def warn_fallback():
-  print("Warning: invalid Claude inventory or custom state/home. "
-        "Using single-home Claude quota.", file=sys.stderr)
+def warn_fallback(invalid):
+  reason = ("Invalid inventory. " + inventory_hint("claude") if invalid else
+            "For registered homes, omit --claude-file and unset "
+            "CLAUDE_STATE_FILE and CLAUDE_CONFIG_DIR.")
+  print("Warning: using single-home Claude quota.", reason, file=sys.stderr)
 
 
 def claude_inventory(custom=False, *, strict=False):
@@ -53,7 +55,7 @@ def claude_inventory(custom=False, *, strict=False):
     return homes
   if strict:
     raise Refused("claude_registration_unverified")
-  warn_fallback()
+  warn_fallback(not homes)
   return None
 
 

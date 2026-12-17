@@ -439,6 +439,8 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
           self.assertEqual(after.stdout, before.stdout)
           self.assertEqual(len(after.stderr.splitlines()), 1)
           self.assertIn(b"codex-accounts.json", after.stderr)
+          self.assertIn(b'ls -ld "${XDG_CONFIG_HOME:-$HOME/.config}',
+                        after.stderr)
           self.assertNotIn(b"bad@example.test", after.stderr)
       self.assertEqual(self.cache.read_bytes(), cache)
       self.assertFalse(self.registered_cache.exists())

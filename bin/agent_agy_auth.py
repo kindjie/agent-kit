@@ -19,7 +19,8 @@ import tempfile
 import time
 
 from agent_quota_accounts import (
-  cached_home, distinct_keys, load_registered_cache, read_inventory,
+  cached_home, distinct_keys, inventory_hint, load_registered_cache,
+  read_inventory,
 )
 
 FORCE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
@@ -104,7 +105,7 @@ class AgyHome:
 @cache
 def warn_invalid():
   print("Warning: invalid agy inventory. Using single-home Antigravity quota.",
-        file=sys.stderr)
+        inventory_hint("agy"), file=sys.stderr)
 
 
 def agy_inventory():

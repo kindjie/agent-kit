@@ -29,10 +29,17 @@ def codex_inventory():
   return accounts
 
 
+def inventory_hint(provider):
+  # Print a portable command without disclosing paths or account data.
+  return ('Check version 1 and inspect permissions with '
+          'ls -ld "${XDG_CONFIG_HOME:-$HOME/.config}/agent-kit/'
+          f'{provider}-accounts.json"')
+
+
 @cache
 def _warn_invalid_inventory():
-  print("Warning: codex-accounts.json is invalid or unreadable. "
-        "Using single-home Codex quota.", file=sys.stderr)
+  print("Warning: invalid or unreadable inventory. Using single-home Codex "
+        "quota.", inventory_hint("codex"), file=sys.stderr)
 
 
 def _read_codex_inventory():
