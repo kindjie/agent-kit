@@ -98,7 +98,11 @@ INBOX_KEEP_DAYS = 7  # session state older than this is pruned
 INBOX_CURSOR_DAYS = 30  # read cursors untouched this long are pruned
 MERGE_RECEIPT_DAYS = 30
 TRANSCRIPT_SCAN = 64 << 20  # bytes read back for the last typed prompt
-TRANSCRIPT_LINE = 4 << 20  # longer transcript lines are skipped unread
+TRANSCRIPT_LINE = 4 << 20  # longer transcript lines are not parsed
+LINE_END = 64 << 10  # bytes at the end of a long line checked for a prompt
+# Top-level keys only: inside a JSON string these quotes are escaped.
+HUMAN_ORIGIN = re.compile(rb'(?<!\\)"origin":\s*\{\s*"kind":\s*"human"')
+TIMESTAMP_KEY = re.compile(rb'(?<!\\)"timestamp":\s*"([^"\\]{1,64})"')
 RETURN_BUDGET = 6  # seconds the owned-task lookup may take
 # Claude Code wraps these deliveries; they are not the owner returning.
 AUTOMATIC_PROMPTS = ("<task-notification>", "<cross-session-message")
@@ -535,9 +539,9 @@ Delivery = tuple[Path, list[str], dict[str, list[str]], dict[str, set[str]]]
 def save_delivery(path: Path, ids: list[str], unread: dict[str, list[str]],
                   delivered: dict[str, set[str]]) -> None:
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return
-    state = read_state(path)
     current = remembered_ids(state)
     # The live IDs carry the latest learning order. Retain any earlier IDs
     # as well without moving them ahead of IDs learned during delivery.
@@ -647,9 +651,9 @@ def inbox_context(payload: dict, provider: str, command: str,
   deadline = time.monotonic() + INBOX_BUDGET
   explicit = explicit_ids(command)
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return "", None
-    state = read_state(path)
     known = remembered_ids(state)
     ids = [ident for ident in known if ident not in explicit] + explicit
     checked = state.get("checked")
@@ -764,10 +768,17 @@ def last_human_prompt(transcript) -> float | None:
       # The first piece may continue in the chunk before it.
       tail = lines.pop(0) if position > floor else b""
       if len(tail) > TRANSCRIPT_LINE:
+        # Lines are read from their end, so this one is newer than any
+        # line still to come; decide it now from the end alone.
+        if HUMAN_ORIGIN.search(tail[-LINE_END:]):
+          return oversized_stamp(tail[-LINE_END:])
         tail, skipping = b"", True
       for line in reversed(lines):
-        if (len(line) > TRANSCRIPT_LINE or b'"human"' not in line
-            or b'"origin"' not in line):
+        if len(line) > TRANSCRIPT_LINE:
+          if HUMAN_ORIGIN.search(line[-LINE_END:]):
+            return oversized_stamp(line[-LINE_END:])
+          continue
+        if b'"human"' not in line or b'"origin"' not in line:
           continue
         try:
           entry = json.loads(line)
@@ -802,6 +813,16 @@ def held_tasks(tasks: list, ids: set[str], now: float) -> list[dict]:
           and (task.get("owner") in ids
                or ids.intersection(comma(str(task.get("helpers") or ""))))
           and live(task)]
+
+
+def oversized_stamp(end: bytes) -> float | None:
+  """The time on a prompt too long to parse, read from the line's end.
+
+  Claude Code writes `timestamp` and `origin` after the message, so both
+  are near the end. Without a readable time the gap is unknown: None.
+  """
+  stamps = TIMESTAMP_KEY.findall(end)
+  return iso_stamp(stamps[-1].decode("ascii", "replace")) if stamps else None
 
 
 def away_text(seconds: float) -> str:
@@ -1115,9 +1136,9 @@ def agy_context(mode, merges):
     command = payload["toolCall"]["args"]["CommandLine"]
     extra = merges.messages(payload, "agy", session, command)
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return "", None, None
-    state = read_state(path)
     pending = state.get("pending", {})
     if mode == "post-tool":
       call = payload["toolCall"]
@@ -1197,8 +1218,8 @@ def agy_main(mode, merges):
     if snapshot and snapshot[1]:
       path, delivered = snapshot
       with state_lock(path) as locked:
-        if locked:
-          state = read_state(path)
+        state = read_existing_state(path) if locked else None
+        if state is not None:
           pending = state.get("pending", {})
           for kind, item in delivered.items():
             if pending.get(kind) == item:

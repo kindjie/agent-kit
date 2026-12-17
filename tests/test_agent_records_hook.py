@@ -310,23 +310,42 @@ class ReturnStatusTests(unittest.TestCase):
     with patch.object(HOOK, "TRANSCRIPT_SCAN", 1 << 20):
       self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
 
-  def test_overlong_lines_are_skipped_without_buffering_them(self):
-    # Prompts on both sides of a line several chunks longer than the limit;
-    # one prompt is itself over the limit and is skipped.
+  def long_prompt(self, minutes_ago, size, **extra):
+    """A typed prompt in Claude Code's key order: origin after the text."""
+    entry = self.user(minutes_ago)
+    return {"type": "user", "message": {"content": "h" * size},
+            "timestamp": entry["timestamp"], "origin": entry["origin"]} | extra
+
+  def test_overlong_lines_are_read_from_their_end(self):
+    quoted = json.dumps(self.user(1))  # escaped inside a string: not a key
     with self.transcript.open("w") as stream:
       stream.write(json.dumps(self.user(200)) + "\n")
-      stream.write(json.dumps(self.user(150) | {"pad": "h" * (5 << 20)})
-                   + "\n")
-      stream.write('{"type": "assistant", "pad": "' + "x" * (9 << 20) + '"}\n')
+      stream.write(json.dumps(self.long_prompt(150, 5 << 20)) + "\n")
+      stream.write(json.dumps({"type": "user", "message": {
+        "content": "x" * (9 << 20) + quoted}}) + "\n")
       stream.write("not json \"origin\" \"human\"\n")
     with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
       stamp = HOOK.last_human_prompt(str(self.transcript))
-    self.assertAlmostEqual(time.time() - stamp, 200 * 60, delta=5)
+    self.assertAlmostEqual(time.time() - stamp, 150 * 60, delta=5)
     with self.transcript.open("a") as stream:
       stream.write(json.dumps(self.user(70)) + "\n")
     with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
       stamp = HOOK.last_human_prompt(str(self.transcript))
     self.assertAlmostEqual(time.time() - stamp, 70 * 60, delta=5)
+    # A long typed prompt without a readable time leaves the gap unknown.
+    with self.transcript.open("a") as stream:
+      entry = self.long_prompt(2, 5 << 20)
+      del entry["timestamp"]
+      stream.write(json.dumps(entry) + "\n")
+    with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
+      self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
+
+  def test_a_recent_long_prompt_is_not_an_absence(self):
+    self.own()
+    self.write(self.user(125))
+    with self.transcript.open("a") as stream:
+      stream.write(json.dumps(self.long_prompt(2, 5 << 20)) + "\n")
+    self.assertEqual(self.context(), "")
 
   def test_expired_claims_and_lookalike_helpers_do_not_count(self):
     self.write(self.user(120))
@@ -401,13 +420,23 @@ class ReturnStatusTests(unittest.TestCase):
     with patch.object(HOOK.time, "time", return_value=start + 1801 + 3 * 86400):
       self.assertEqual(self.context("codex"), "")
 
+  @staticmethod
+  def unreadable(target):
+    original = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+      if self == target:
+        raise OSError("busy")
+      return original(self, *args, **kwargs)
+    return patch.object(Path, "read_text", read_text)
+
   def test_unreadable_state_is_never_replaced(self):
     self.own("codex")
     path = HOOK.session_state(self.SESSION, "codex")
     HOOK.write_state(path, {"ids": ["a"], "seen": {"a": ["d"]},
                             "prompted": time.time() - 7200})
     before = path.read_text()
-    with patch.object(Path, "read_text", side_effect=OSError("busy")):
+    with self.unreadable(path):
       self.assertEqual(self.context("codex"), "")
     self.assertEqual(path.read_text(), before)
     path.write_text("{broken")
@@ -416,6 +445,19 @@ class ReturnStatusTests(unittest.TestCase):
     path.unlink()
     self.assertEqual(self.context("codex"), "")  # first prompt
     self.assertIn("prompted", json.loads(path.read_text()))
+
+  def test_message_poll_never_replaces_unreadable_state(self):
+    path = HOOK.session_state(self.SESSION, "claude")
+    HOOK.write_state(path, {"ids": ["a"], "seen": {"a": ["d"]},
+                            "prompted": 1.0})
+    before = path.read_text()
+    with self.unreadable(path), \
+         patch.object(HOOK.subprocess, "run", side_effect=self.fake):
+      self.assertEqual(HOOK.inbox_context({"session_id": self.SESSION},
+                                          "claude", "", force=True),
+                       ("", None))
+      HOOK.save_delivery(path, ["b"], {"b": ["e"]}, {"b": {"e"}})
+    self.assertEqual(path.read_text(), before)
 
   def test_prompt_mode_contract(self):
     self.own()
@@ -462,6 +504,15 @@ class ReturnStatusTests(unittest.TestCase):
     self.assertNotIn("previous prompt", invoke(0, 0))
     self.assertNotIn("previous prompt", invoke(1, 7200))  # same turn
     self.assertIn("previous prompt here was 2h 00m ago", invoke(0, 7200))
+
+    path = HOOK.session_state(session, "agy")
+    HOOK.write_state(path, {"ids": ["a"], "seen": {"a": ["d"]},
+                            "pending": {"stash": [1, "record it"]},
+                            "prompted": start, "checked": start})
+    before = path.read_text()
+    with self.unreadable(path):
+      self.assertEqual(invoke(0, 9000), "")
+    self.assertEqual(path.read_text(), before)
 
 
 class ProviderTest(unittest.TestCase):
