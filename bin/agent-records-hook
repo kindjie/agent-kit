@@ -20,6 +20,12 @@ session-start: tell the agent its records ID, the tasks it holds, open
 tasks and open changelog entries for the current repository, and where the
 rules live.
 
+prompt (UserPromptSubmit; agy's pre-invocation at invocation zero): when
+`return_status.after_minutes` is set in records.json, the owner's previous
+prompt is at least that old and the session's IDs hold a claimed task, ask
+the agent, if the message greets it or asks for an update, to bring stale
+records up to date and open with a status.
+
 The agy adapter queues reminders for pre-invocation and emits JSON.
 Legacy hooks stay silent when the records tools are not configured, and on any
 error: a hook must never get in the way of the work. Wire it up as shown in
@@ -91,6 +97,15 @@ INBOX_LINES = 10  # new lines delivered per check, newest first
 INBOX_KEEP_DAYS = 7  # session state older than this is pruned
 INBOX_CURSOR_DAYS = 30  # read cursors untouched this long are pruned
 MERGE_RECEIPT_DAYS = 30
+TRANSCRIPT_SCAN = 64 << 20  # bytes read back for the last typed prompt
+TRANSCRIPT_LINE = 4 << 20  # longer transcript lines are not parsed
+LINE_END = 64 << 10  # bytes at the end of a long line checked for a prompt
+# An object key, not text inside a JSON string, where quotes are escaped.
+# It may still be nested, so a match only means the line could be a prompt.
+HUMAN_ORIGIN = re.compile(rb'(?<!\\)"origin":\s*\{\s*"kind":\s*"human"')
+RETURN_BUDGET = 6  # seconds the owned-task lookup may take
+# Claude Code wraps these deliveries; they are not the owner returning.
+AUTOMATIC_PROMPTS = ("<task-notification>", "<cross-session-message")
 WRAPPERS = ("time", "command", "nohup", "env")
 RECORDS_TOOLS = ("agent-task", "agent-changelog")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9._@:-]{1,64}")
@@ -490,6 +505,17 @@ def read_state(path: Path) -> dict:
   return state if isinstance(state, dict) else {}
 
 
+def read_existing_state(path: Path) -> dict | None:
+  """The state, {} when there is none yet, or None when it cannot be read."""
+  try:
+    state = json.loads(path.read_text(encoding="utf-8"))
+  except FileNotFoundError:
+    return {}
+  except (OSError, ValueError):
+    return None
+  return state if isinstance(state, dict) else None
+
+
 def remembered_ids(state: dict) -> list[str]:
   ids = state.get("ids")
   return ([i for i in ids if isinstance(i, str)]
@@ -513,9 +539,9 @@ Delivery = tuple[Path, list[str], dict[str, list[str]], dict[str, set[str]]]
 def save_delivery(path: Path, ids: list[str], unread: dict[str, list[str]],
                   delivered: dict[str, set[str]]) -> None:
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return
-    state = read_state(path)
     current = remembered_ids(state)
     # The live IDs carry the latest learning order. Retain any earlier IDs
     # as well without moving them ahead of IDs learned during delivery.
@@ -625,9 +651,9 @@ def inbox_context(payload: dict, provider: str, command: str,
   deadline = time.monotonic() + INBOX_BUDGET
   explicit = explicit_ids(command)
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return "", None
-    state = read_state(path)
     known = remembered_ids(state)
     ids = [ident for ident in known if ident not in explicit] + explicit
     checked = state.get("checked")
@@ -690,6 +716,162 @@ def inbox_context(payload: dict, provider: str, command: str,
     sections.append(f"Unread messages addressed to you ({ident}):\n" +
                     "\n".join(lines))
   return "\n".join(sections + [INBOX_NOTE]), delivery
+
+
+def return_minutes() -> float | None:
+  """The configured absence threshold, or None while the check is off."""
+  options = read_state(config_path()).get("return_status")
+  value = options.get("after_minutes") if isinstance(options, dict) else None
+  if type(value) in (int, float) and value > 0:
+    return float(value)
+  return None
+
+
+def iso_stamp(value) -> float | None:
+  try:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")
+                                  ).timestamp()
+  except ValueError:
+    return None
+
+
+def last_human_prompt(transcript) -> float | None:
+  """When the newest prompt Claude Code marks as typed by the user arrived.
+
+  The prompt being submitted is not in the transcript yet, so this is the
+  one before it. Background reports, scheduled runs and messages from other
+  sessions carry other origins and are skipped. Reads backwards and stops
+  after TRANSCRIPT_SCAN bytes.
+  """
+  if not isinstance(transcript, str) or not os.path.isabs(transcript):
+    return None
+  try:
+    stream = open(transcript, "rb")
+  except OSError:
+    return None
+  with stream:
+    position = stream.seek(0, os.SEEK_END)
+    floor = max(0, position - TRANSCRIPT_SCAN)
+    tail = b""
+    skipping = False  # inside a line longer than TRANSCRIPT_LINE
+    while position > floor:
+      size = min(1 << 20, position - floor)
+      position -= size
+      stream.seek(position)
+      chunk = stream.read(size)
+      lines = (chunk if skipping else chunk + tail).split(b"\n")
+      if skipping:
+        if len(lines) == 1:
+          continue
+        lines.pop()  # the start of the skipped line
+        skipping = False
+      # The first piece may continue in the chunk before it.
+      tail = lines.pop(0) if position > floor else b""
+      if len(tail) > TRANSCRIPT_LINE:
+        # Lines are read from their end, so this one is newer than any
+        # line still to come. If it could be a typed prompt, the gap is
+        # unknown: its time cannot be read safely without parsing it.
+        if HUMAN_ORIGIN.search(tail[-LINE_END:]):
+          return None
+        tail, skipping = b"", True
+      for line in reversed(lines):
+        if len(line) > TRANSCRIPT_LINE:
+          if HUMAN_ORIGIN.search(line[-LINE_END:]):
+            return None
+          continue
+        if b'"human"' not in line or b'"origin"' not in line:
+          continue
+        try:
+          entry = json.loads(line)
+        except ValueError:
+          continue
+        if (isinstance(entry, dict) and entry.get("type") == "user"
+            and not entry.get("isSidechain")
+            and isinstance(entry.get("origin"), dict)
+            and entry["origin"].get("kind") == "human"):
+          stamp = iso_stamp(entry.get("timestamp"))
+          if stamp is not None:
+            return stamp
+  return None
+
+
+def held_tasks(tasks: list, ids: set[str], now: float) -> list[dict]:
+  """Claimed tasks whose unexpired claim one of the IDs owns or helps on."""
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+  try:
+    from agent_records_core import RecordsError, comma, parse_time
+  finally:
+    sys.path.pop(0)
+
+  def live(task):
+    try:
+      return parse_time(str(task.get("expires") or "")).timestamp() > now
+    except RecordsError:
+      return False
+
+  return [task for task in tasks
+          if isinstance(task, dict) and task.get("status") in CLAIMED
+          and (task.get("owner") in ids
+               or ids.intersection(comma(str(task.get("helpers") or ""))))
+          and live(task)]
+
+
+def away_text(seconds: float) -> str:
+  minutes = int(seconds // 60)
+  days, minutes = divmod(minutes, 1440)
+  hours, minutes = divmod(minutes, 60)
+  if days:
+    return f"{days}d {hours}h"
+  return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
+
+
+def return_context(payload: dict, provider: str,
+                   budget: float = RETURN_BUDGET) -> str:
+  """A status prompt when the owner returns to an agent holding work.
+
+  Runs on each user prompt. Claude Code's transcript says which earlier
+  prompts the user typed; Codex and agy prompts are the user's turns, so
+  the session state remembers when the last one arrived.
+  """
+  session = str(payload.get("session_id") or "")
+  minutes = return_minutes()
+  if not session or minutes is None or payload.get("agent_id"):
+    return ""
+  now = time.time()
+  path = session_state(session, provider)
+  if provider == "claude":
+    prompt = str(payload.get("prompt") or "").lstrip()
+    if prompt.startswith(AUTOMATIC_PROMPTS):
+      return ""
+    previous = last_human_prompt(payload.get("transcript_path"))
+    state = read_state(path)
+  else:
+    with state_lock(path) as locked:
+      state = read_existing_state(path) if locked else None
+      if state is None:
+        return ""  # never replace state that could not be read
+      previous = state.get("prompted")
+      state["prompted"] = now
+      write_state(path, state)
+    previous = previous if type(previous) in (int, float) else None
+  if previous is None or now - previous < minutes * 60:
+    return ""
+  ids = {records_id(provider, session), *remembered_ids(state)}
+  held = held_tasks(listing("agent-task", ["list"], None, "tasks",
+                            time.monotonic() + budget), ids, now)
+  if not held:
+    return ""
+  tasks = "; ".join(f"{t['id']} {t.get('title')} ({t.get('status')})"
+                    for t in held[:5])
+  more = f"; and {len(held) - 5} more" if len(held) > 5 else ""
+  return (f"The owner's previous prompt here was {away_text(now - previous)} "
+          f"ago, and you hold: {tasks}{more}. Only if this message is the "
+          "owner greeting you or asking for an update (not a task "
+          "notification, scheduled run or another agent): update those "
+          "tasks' logs and statuses, and your changelog entries, where they "
+          "lag what actually happened, then open your reply with a concise "
+          "status. Otherwise ignore this note. See \"Returning owner\" in "
+          "the agent-records skill.")
 
 
 def emit(event: str, context: str) -> bool:
@@ -945,9 +1127,9 @@ def agy_context(mode, merges):
     command = payload["toolCall"]["args"]["CommandLine"]
     extra = merges.messages(payload, "agy", session, command)
   with state_lock(path) as locked:
-    if not locked:
+    state = read_existing_state(path) if locked else None
+    if state is None:
       return "", None, None
-    state = read_state(path)
     pending = state.get("pending", {})
     if mode == "post-tool":
       call = payload["toolCall"]
@@ -990,8 +1172,16 @@ def agy_context(mode, merges):
   number = payload.get("invocationNum")
   if type(number) is not int or number < 0:
     return "", None, None
+  returned = ""
+  if number == 0:
+    # Invocation zero starts a turn the user asked for. Keep the lookup
+    # short so it and the message poll fit the hook's ten seconds.
+    with contextlib.suppress(Exception):
+      returned = return_context(mapped, "agy", budget=3)
   messages, delivery = inbox_context(mapped, "agy", "", force=number == 0)
   texts = [item[1] for item in pending.values()]
+  if returned:
+    texts.append(returned)
   if messages:
     texts.append(messages)
   return "\n".join(texts), delivery, (path, pending)
@@ -1019,8 +1209,8 @@ def agy_main(mode, merges):
     if snapshot and snapshot[1]:
       path, delivered = snapshot
       with state_lock(path) as locked:
-        if locked:
-          state = read_state(path)
+        state = read_existing_state(path) if locked else None
+        if state is not None:
           pending = state.get("pending", {})
           for kind, item in delivered.items():
             if pending.get(kind) == item:
@@ -1036,13 +1226,15 @@ def agy_main(mode, merges):
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   parser.add_argument("mode", choices=("post-tool", "session-start",
-                                      "pre-invocation"))
+                                      "prompt", "pre-invocation"))
   parser.add_argument("--provider", choices=("claude", "codex", "agy"),
                       default="claude",
                       help="which tool runs the hook, for the agent ID")
   args = parser.parse_args(argv)
   with MergeDelivery(args.mode) as merges:
     if args.provider == "agy":
+      if args.mode == "prompt":
+        parser.error("agy reports prompts through pre-invocation")
       return agy_main(args.mode, merges)
     return legacy_main(args, parser, merges)
 
@@ -1067,6 +1259,9 @@ def legacy_main(args, parser, merges):
       extra = merges.messages(payload, args.provider, session, command)
       found.extend(extra.values())
       event, context = "PostToolUse", "\n".join(text for text in found if text)
+    elif args.mode == "prompt":
+      event, context = "UserPromptSubmit", return_context(payload,
+                                                          args.provider)
     else:
       event = "SessionStart"
       context = session_context(payload, args.provider, merges)

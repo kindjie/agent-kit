@@ -28,7 +28,7 @@
 | `agent-efficiency` | Reads local usage and coordination observations without provider/model calls |
 | `agent-changelog` | Tracks persistent machine and repository state |
 | `agent-kit-rules` | Installs or updates the always-loaded rules in agent instructions |
-| `agent-records-hook` | Claude Code and Codex hook: records reminders, unread task messages and a session-start summary |
+| `agent-records-hook` | Claude Code, Codex and agy hook: records reminders, unread task messages, a session-start summary and an optional returning-owner status prompt |
 
 ## Skills
 

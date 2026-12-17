@@ -281,9 +281,31 @@ work, a bad deletion, corrupted state, unintended publication):
 `agent-changelog mistake new` with summary, impact, cause, detection,
 cleanup options, prevention and severity. Tell the owner.
 
+## Returning owner
+
+When the owner greets you or asks for an update after being away, and you
+own, help on or coordinate claimed tasks:
+
+1. Read what arrived while they were away: `agent-task unread`, and as a
+   coordinator, your delegates' task logs since your cursor.
+2. Bring records up to date only where they lag what actually happened:
+   log a milestone, decision or blocker you have not recorded, correct a
+   status that no longer fits, and update or close changelog entries whose
+   state changed. A record that already says where the work stands needs
+   no write; never log the status update itself.
+3. Open your reply with a concise status: for each task, one line on where
+   it stands, what changed since the owner's last message, what is next,
+   and anything that needs their decision. Then answer the message.
+
+Any other message after an absence gets no status update; answer it as
+usual.
+
 ## Hooks
 
 Where the agent-kit hook is installed, a reminder follows commands that
 create lasting state, and each session starts with your ID, your tasks,
-open tasks and open entries here. The reminders are prompts, not proof:
-record the state yourself.
+open tasks and open entries here. Where `return_status` is configured, a
+prompt that arrives after the owner's absence, while you hold claimed
+tasks, carries a note naming the gap and the tasks; follow "Returning
+owner" only if the message is the owner greeting you or asking for an
+update. The reminders are prompts, not proof: record the state yourself.

@@ -602,6 +602,29 @@ Inbox maintenance expires receipts after 30 days.
 agy queues the reminder until its next invocation. A queued reminder
 cannot suppress a session-start sweep before delivery.
 
+## Returning owner
+
+When an owner comes back to an agent that is still working, they usually
+want its records current and a short status. The `prompt` records hook
+(see [install](install.md#records-hooks)) can prompt for both. It is off
+by default; turn it on with the number of minutes that counts as away:
+
+```json
+{
+  "return_status": {"after_minutes": 60}
+}
+```
+
+Missing, zero, negative or non-numeric values leave it off. When the
+owner's previous prompt is at least that old and one of the session's
+agent IDs owns or helps on an in-progress, in-review or blocked task
+with an unexpired claim, the hook adds a note naming the gap and up to
+five of those tasks. The agent
+acts on it only when the message greets it or asks for an update; the
+agent-records skill says what to update and how to report. The note never
+blocks the prompt, and the hook stays silent if the task list cannot be
+read within six seconds (three under agy).
+
 ## Publishing records
 
 Use Git 2.41 or newer for remote sync and drift checks. The commands use
