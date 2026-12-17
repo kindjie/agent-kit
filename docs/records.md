@@ -617,8 +617,9 @@ by default; turn it on with the number of minutes that counts as away:
 
 Missing, zero, negative or non-numeric values leave it off. When the
 owner's previous prompt is at least that old and one of the session's
-agent IDs owns or helps on an in-progress, in-review or blocked task, the
-hook adds a note naming the gap and up to five of those tasks. The agent
+agent IDs owns or helps on an in-progress, in-review or blocked task
+with an unexpired claim, the hook adds a note naming the gap and up to
+five of those tasks. The agent
 acts on it only when the message greets it or asks for an update; the
 agent-records skill says what to update and how to report. The note never
 blocks the prompt, and the hook stays silent if the task list cannot be

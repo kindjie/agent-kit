@@ -245,7 +245,8 @@ class ReturnStatusTests(unittest.TestCase):
     self.env = patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name,
                                        "XDG_STATE_HOME": self.tmp.name})
     self.env.start()
-    for name in ("AGENT_TASKS_DIR", "AGENT_CHANGELOG_DIR"):
+    for name in ("AGENT_TASKS_DIR", "AGENT_CHANGELOG_DIR", "AGENT_KIT_HOOKS",
+                 "ANTIGRAVITY_CONVERSATION_ID"):
       os.environ.pop(name, None)
     self.tasks = []
     self.calls = []
@@ -282,11 +283,17 @@ class ReturnStatusTests(unittest.TestCase):
          patch.object(HOOK.subprocess, "run", side_effect=self.fake):
       return HOOK.return_context(payload, provider)
 
+  @staticmethod
+  def expires(hours):
+    return datetime.fromtimestamp(time.time() + hours * 3600).astimezone(
+      ).strftime("%Y-%m-%d %H:%M:%S %z")
+
   def own(self, provider="claude", status="in-progress", **task):
     self.tasks.append({"id": "T-0007", "title": "Port the parser",
                        "status": status,
                        "owner": HOOK.records_id(provider, self.SESSION),
-                       "helpers": ""} | task)
+                       "helpers": "", "expires": self.expires(24 * 30)}
+                      | task)
 
   def test_last_typed_prompt_skips_automatic_and_sidechain_turns(self):
     self.write(self.user(150), self.user(90),
@@ -302,6 +309,37 @@ class ReturnStatusTests(unittest.TestCase):
     self.write(self.user(120), padding=2 << 20)
     with patch.object(HOOK, "TRANSCRIPT_SCAN", 1 << 20):
       self.assertIsNone(HOOK.last_human_prompt(str(self.transcript)))
+
+  def test_overlong_lines_are_skipped_without_buffering_them(self):
+    # Prompts on both sides of a line several chunks longer than the limit;
+    # one prompt is itself over the limit and is skipped.
+    with self.transcript.open("w") as stream:
+      stream.write(json.dumps(self.user(200)) + "\n")
+      stream.write(json.dumps(self.user(150) | {"pad": "h" * (5 << 20)})
+                   + "\n")
+      stream.write('{"type": "assistant", "pad": "' + "x" * (9 << 20) + '"}\n')
+      stream.write("not json \"origin\" \"human\"\n")
+    with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
+      stamp = HOOK.last_human_prompt(str(self.transcript))
+    self.assertAlmostEqual(time.time() - stamp, 200 * 60, delta=5)
+    with self.transcript.open("a") as stream:
+      stream.write(json.dumps(self.user(70)) + "\n")
+    with patch.object(HOOK, "TRANSCRIPT_LINE", 3 << 20):
+      stamp = HOOK.last_human_prompt(str(self.transcript))
+    self.assertAlmostEqual(time.time() - stamp, 70 * 60, delta=5)
+
+  def test_expired_claims_and_lookalike_helpers_do_not_count(self):
+    self.write(self.user(120))
+    self.own(expires=self.expires(-1))
+    self.own(expires="")
+    self.tasks.append({"id": "T-0009", "title": "Other", "owner": "x",
+                       "status": "in-progress", "helpers": "lane-10",
+                       "expires": self.expires(5)})
+    HOOK.write_state(HOOK.session_state(self.SESSION, "claude"),
+                     {"ids": ["lane-1"]})
+    self.assertEqual(self.context(), "")
+    self.tasks[2]["helpers"] = "lane-10, lane-1"
+    self.assertIn("T-0009 Other", self.context())
 
   def test_claude_owner_back_after_the_threshold(self):
     self.own()
@@ -343,7 +381,8 @@ class ReturnStatusTests(unittest.TestCase):
 
   def test_helpers_and_learned_ids_count(self):
     self.tasks.append({"id": "T-0008", "title": "Coordinate", "owner": "x",
-                       "status": "blocked", "helpers": "lane-1"})
+                       "status": "blocked", "helpers": "lane-1",
+                       "expires": self.expires(1)})
     self.write(self.user(61))
     self.assertEqual(self.context(), "")
     HOOK.write_state(HOOK.session_state(self.SESSION, "claude"),
@@ -361,6 +400,22 @@ class ReturnStatusTests(unittest.TestCase):
       self.assertIn("was 3d 0h ago", self.context("codex"))
     with patch.object(HOOK.time, "time", return_value=start + 1801 + 3 * 86400):
       self.assertEqual(self.context("codex"), "")
+
+  def test_unreadable_state_is_never_replaced(self):
+    self.own("codex")
+    path = HOOK.session_state(self.SESSION, "codex")
+    HOOK.write_state(path, {"ids": ["a"], "seen": {"a": ["d"]},
+                            "prompted": time.time() - 7200})
+    before = path.read_text()
+    with patch.object(Path, "read_text", side_effect=OSError("busy")):
+      self.assertEqual(self.context("codex"), "")
+    self.assertEqual(path.read_text(), before)
+    path.write_text("{broken")
+    self.assertEqual(self.context("codex"), "")
+    self.assertEqual(path.read_text(), "{broken")
+    path.unlink()
+    self.assertEqual(self.context("codex"), "")  # first prompt
+    self.assertIn("prompted", json.loads(path.read_text()))
 
   def test_prompt_mode_contract(self):
     self.own()

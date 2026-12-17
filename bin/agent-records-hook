@@ -98,6 +98,7 @@ INBOX_KEEP_DAYS = 7  # session state older than this is pruned
 INBOX_CURSOR_DAYS = 30  # read cursors untouched this long are pruned
 MERGE_RECEIPT_DAYS = 30
 TRANSCRIPT_SCAN = 64 << 20  # bytes read back for the last typed prompt
+TRANSCRIPT_LINE = 4 << 20  # longer transcript lines are skipped unread
 RETURN_BUDGET = 6  # seconds the owned-task lookup may take
 # Claude Code wraps these deliveries; they are not the owner returning.
 AUTOMATIC_PROMPTS = ("<task-notification>", "<cross-session-message")
@@ -500,6 +501,17 @@ def read_state(path: Path) -> dict:
   return state if isinstance(state, dict) else {}
 
 
+def read_existing_state(path: Path) -> dict | None:
+  """The state, {} when there is none yet, or None when it cannot be read."""
+  try:
+    state = json.loads(path.read_text(encoding="utf-8"))
+  except FileNotFoundError:
+    return {}
+  except (OSError, ValueError):
+    return None
+  return state if isinstance(state, dict) else None
+
+
 def remembered_ids(state: dict) -> list[str]:
   ids = state.get("ids")
   return ([i for i in ids if isinstance(i, str)]
@@ -737,15 +749,25 @@ def last_human_prompt(transcript) -> float | None:
     position = stream.seek(0, os.SEEK_END)
     floor = max(0, position - TRANSCRIPT_SCAN)
     tail = b""
+    skipping = False  # inside a line longer than TRANSCRIPT_LINE
     while position > floor:
       size = min(1 << 20, position - floor)
       position -= size
       stream.seek(position)
-      lines = (stream.read(size) + tail).split(b"\n")
+      chunk = stream.read(size)
+      lines = (chunk if skipping else chunk + tail).split(b"\n")
+      if skipping:
+        if len(lines) == 1:
+          continue
+        lines.pop()  # the start of the skipped line
+        skipping = False
       # The first piece may continue in the chunk before it.
       tail = lines.pop(0) if position > floor else b""
+      if len(tail) > TRANSCRIPT_LINE:
+        tail, skipping = b"", True
       for line in reversed(lines):
-        if b'"human"' not in line or b'"origin"' not in line:
+        if (len(line) > TRANSCRIPT_LINE or b'"human"' not in line
+            or b'"origin"' not in line):
           continue
         try:
           entry = json.loads(line)
@@ -759,6 +781,27 @@ def last_human_prompt(transcript) -> float | None:
           if stamp is not None:
             return stamp
   return None
+
+
+def held_tasks(tasks: list, ids: set[str], now: float) -> list[dict]:
+  """Claimed tasks whose unexpired claim one of the IDs owns or helps on."""
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+  try:
+    from agent_records_core import RecordsError, comma, parse_time
+  finally:
+    sys.path.pop(0)
+
+  def live(task):
+    try:
+      return parse_time(str(task.get("expires") or "")).timestamp() > now
+    except RecordsError:
+      return False
+
+  return [task for task in tasks
+          if isinstance(task, dict) and task.get("status") in CLAIMED
+          and (task.get("owner") in ids
+               or ids.intersection(comma(str(task.get("helpers") or ""))))
+          and live(task)]
 
 
 def away_text(seconds: float) -> str:
@@ -792,9 +835,9 @@ def return_context(payload: dict, provider: str,
     state = read_state(path)
   else:
     with state_lock(path) as locked:
-      if not locked:
-        return ""
-      state = read_state(path)
+      state = read_existing_state(path) if locked else None
+      if state is None:
+        return ""  # never replace state that could not be read
       previous = state.get("prompted")
       state["prompted"] = now
       write_state(path, state)
@@ -802,11 +845,8 @@ def return_context(payload: dict, provider: str,
   if previous is None or now - previous < minutes * 60:
     return ""
   ids = {records_id(provider, session), *remembered_ids(state)}
-  held = [task for task in listing("agent-task", ["list"], None, "tasks",
-                                   time.monotonic() + budget)
-          if task.get("status") in CLAIMED
-          and (task.get("owner") in ids
-               or any(ident in str(task.get("helpers")) for ident in ids))]
+  held = held_tasks(listing("agent-task", ["list"], None, "tasks",
+                            time.monotonic() + budget), ids, now)
   if not held:
     return ""
   tasks = "; ".join(f"{t['id']} {t.get('title')} ({t.get('status')})"

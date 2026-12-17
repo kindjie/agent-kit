@@ -319,7 +319,11 @@ records up to date and open with a status. Claude Code also runs this hook
 for background reports, scheduled runs and messages from other sessions,
 so there the hook measures from the newest prompt the transcript marks as
 typed by the user and skips wrapped deliveries; this needs a Claude Code
-recent enough to record prompt origins. Codex and agy prompts are the
+recent enough to record prompt origins. The hook input does not say where
+the current prompt came from, so a scheduled run or `/loop` iteration
+without a wrapper can still carry the note; the note tells the agent to
+ignore it unless the owner wrote the message. Claims must be unexpired,
+and helper IDs must match exactly. Codex and agy prompts are the
 user's turns, so the session state remembers the last one; that state is
 pruned after seven idle days, and the first prompt after that adds no note.
 
