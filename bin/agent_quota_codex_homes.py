@@ -13,7 +13,8 @@ LANE_WORKERS_LOCK = threading.Lock()
 READ_STOP = threading.Event()
 
 
-def stop_lane_workers():
+def stop_reads():
+  """Stop this process's provider reads: Codex RPCs and lane workers."""
   with LANE_WORKERS_LOCK:
     READ_STOP.set()
     workers = list(LANE_WORKERS)
@@ -210,7 +211,6 @@ def refresh_quota_report(args, path=None, previous=None):
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
   lanes = inventory[1:] if collecting else []
-  READ_STOP.clear()
   pool = ThreadPoolExecutor(max_workers=3)
   lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
   try:
@@ -232,11 +232,13 @@ def refresh_quota_report(args, path=None, previous=None):
     # when the interrupt lands while lanes are still being submitted.
     pool.shutdown(wait=False, cancel_futures=True)
     lane_pool.shutdown(wait=False, cancel_futures=True)
-    stop_lane_workers()
+    stop_reads()
     raise
   finally:
     pool.shutdown()
     lane_pool.shutdown()
+    # A stop ends with the reads it was for; later reads are unaffected.
+    READ_STOP.clear()
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)

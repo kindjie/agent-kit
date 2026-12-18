@@ -2204,13 +2204,26 @@ class RefreshConcurrencyTest(unittest.TestCase):
       collect_agy_homes=lambda *a: (None, {}),
       get_codex=lambda *a, home: {},
       probe_registered_codex=probe,
-      stop_lane_workers=release.set)
+      stop_reads=release.set)
     began = time.monotonic()
     with patch.dict(self.globals, stubs), \
          self.assertRaises(KeyboardInterrupt):
       AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
     self.assertLess(time.monotonic() - began, 3)
     self.assertEqual(len(started), AGENT_QUOTA.LANE_PARALLEL)
+
+  def test_a_stop_ends_with_the_interrupted_refresh(self):
+    def interrupted(*args):
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      codex_inventory=lambda: None,
+      collect_claude_homes=interrupted,
+      collect_agy_homes=lambda *a: (None, {}))
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
 
   def test_stopping_kills_lane_workers_in_their_own_sessions(self):
     import subprocess
@@ -2219,7 +2232,7 @@ class RefreshConcurrencyTest(unittest.TestCase):
     with AGENT_QUOTA.LANE_WORKERS_LOCK:
       AGENT_QUOTA.LANE_WORKERS.add(worker)
     try:
-      AGENT_QUOTA.stop_lane_workers()
+      AGENT_QUOTA.stop_reads()
       self.assertEqual(worker.wait(5), -9)
       # A lane that starts after the stop is killed before it is read.
       with self.assertRaises(KeyboardInterrupt):
@@ -2337,7 +2350,7 @@ class RefreshConcurrencyTest(unittest.TestCase):
       collect_agy_homes=lambda *a: (None, {}),
       get_codex=lambda *a, home: {},
       probe_registered_codex=probe,
-      stop_lane_workers=release.set)
+      stop_reads=release.set)
     began = time.monotonic()
     with patch.dict(self.globals, stubs), \
          self.assertRaises(KeyboardInterrupt):

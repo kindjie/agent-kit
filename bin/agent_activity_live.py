@@ -619,6 +619,11 @@ def run_agent_live(args, cache_path, quota, loader=None):
   except KeyboardInterrupt:
     return 0
   finally:
+    # A refresh may still be reading providers in worker threads, which
+    # the interpreter joins at exit; stop them rather than wait.
+    stop_reads = getattr(quota, 'stop_reads', None)
+    if stop_reads:
+      stop_reads()
     if dashboard:
       clear_attention()
     termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, saved)
