@@ -2670,8 +2670,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def report(args, parser, cache_path, previous, observer) -> int:
   # Local token collection only reads transcripts and writes its own cache,
-  # so a refresh runs it while the providers are queried. It starts once
-  # this run owns the refresh, never alongside another one.
+  # so a refresh runs it while the providers are queried. It starts early
+  # only once this run owns the refresh; otherwise it runs after the
+  # report, as before. separate_caches keeps it off the quota lock.
   observation = None
 
   def observe():

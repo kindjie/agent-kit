@@ -37,6 +37,8 @@ def read_lane_snapshot(home, timeout, codex_bin):
   """Bound the entire RPC worker, including its app-server pipe cleanup."""
   budget = min(timeout, 30.0) if timeout > 0 else 0.0
   deadline = time.monotonic() + budget
+  if LANE_STOP.is_set():
+    raise KeyboardInterrupt
   command = [sys.executable, "-c", LANE_RPC_WORKER,
              str(Path(__file__).resolve()), codex_bin, str(budget)]
   worker = subprocess.Popen(
@@ -59,7 +61,10 @@ def read_lane_snapshot(home, timeout, codex_bin):
       os.killpg(worker.pid, signal.SIGKILL)
     except ProcessLookupError:
       pass
-    worker.poll()
+    try:
+      worker.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+      pass
     raise
   finally:
     with LANE_WORKERS_LOCK:
@@ -206,18 +211,14 @@ def refresh_quota_report(args, path=None, previous=None):
   LANE_STOP.clear()
   pool = ThreadPoolExecutor(max_workers=3)
   lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
-  jobs = []
   try:
     claude_job = pool.submit(collect_claude_homes, args, path, options)
     agy_job = pool.submit(collect_agy_homes, args, path, options)
-    jobs += [claude_job, agy_job]
     if collecting:
       desktop_job = pool.submit(get_codex, args.timeout, args.codex_bin,
                                 home=inventory[0].path)
-      jobs.append(desktop_job)
     lane_jobs = [lane_pool.submit(probe_registered_codex, home, args.timeout,
                                   args.codex_bin) for home in lanes]
-    jobs += lane_jobs
     claude, claude_lanes = claude_job.result()
     agy, agy_homes = agy_job.result()
     if collecting:
@@ -225,8 +226,10 @@ def refresh_quota_report(args, path=None, previous=None):
       options["codex_reading"] = reading
     lane_readings = [job.result() for job in lane_jobs]
   except BaseException:
-    for job in jobs:
-      job.cancel()
+    # Cancel queued reads through the pools, which know every job even
+    # when the interrupt lands while lanes are still being submitted.
+    pool.shutdown(wait=False, cancel_futures=True)
+    lane_pool.shutdown(wait=False, cancel_futures=True)
     stop_lane_workers()
     raise
   finally:

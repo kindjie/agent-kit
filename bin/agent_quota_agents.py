@@ -2021,16 +2021,37 @@ def main(args, quota, script):
 def separate_caches(path, quota_path, quota):
   """Refuse an agent cache that is the quota report, a companion cache or
   one of their locks: token collection can run while a refresh holds the
-  quota lock, and replacing that file would break it."""
-  def owned(file):
-    file = file.resolve()
-    return {file, file.with_name(file.name + ".lock")}
-  reserved = set().union(*(
-    owned(file) for file in (
-      quota_path,
-      *(quota.registered_cache_path(quota_path, provider)
-        for provider in ("codex", "claude", "antigravity")))))
-  if owned(path) & reserved:
+  quota lock, and replacing that file would break it.
+
+  Lock names are derived as cache_lock derives them, from the path as
+  given, and files are compared by identity as well as by name, so a
+  symlink or a name differing only in case cannot slip past.
+  """
+  def lock(file):
+    return file.with_suffix(file.suffix + ".lock")
+
+  def same(one, other):
+    if one.resolve() == other.resolve():
+      return True
+    try:
+      if os.path.samefile(one, other):
+        return True
+    except OSError:
+      pass
+    # On a case-insensitive volume a new file can still alias another.
+    try:
+      return (one.name.casefold() == other.name.casefold()
+              and os.path.samefile(one.parent, other.parent))
+    except OSError:
+      return False
+
+  reserved = [file for report in (
+                quota_path,
+                *(quota.registered_cache_path(quota_path, provider)
+                  for provider in ("codex", "claude", "antigravity")))
+              for file in (report, lock(report),
+                           report.resolve(), lock(report.resolve()))]
+  if any(same(mine, file) for mine in (path, lock(path)) for file in reserved):
     raise ValueError("agent and quota caches must use different paths")
 
 

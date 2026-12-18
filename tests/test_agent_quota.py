@@ -2242,6 +2242,89 @@ class RefreshConcurrencyTest(unittest.TestCase):
         module.separate_caches(clash, quota, names)
     module.separate_caches(root / "agents-v1.json", quota, names)
 
+  def test_agent_cache_cannot_alias_a_quota_file(self):
+    root = Path(self.tmp.name)
+    names = SimpleNamespace(
+      registered_cache_path=AGENT_QUOTA.registered_cache_path)
+    module = AGENT_QUOTA.agents_module()
+    (root / "real").mkdir()
+    target = root / "real" / "report.json"
+    target.write_text("{}")
+    link = root / "report.json"
+    link.symlink_to(target)
+    (root / "report.json.lock").touch()  # cache_lock names it after the link
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "report.json.lock", link, names)
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "real" / "report.json.lock", link, names)
+    # Whatever the volume, a name differing only in case is refused.
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "REPORT.JSON.LOCK", link, names)
+    module.separate_caches(root / "agents-v1.json", link, names)
+
+  def test_contended_refresh_keeps_the_holders_lock(self):
+    usage = {"status": "ok", "average_tokens": 2}
+    calls = []
+    cache = Path(self.tmp.name) / "quota.json"
+    AGENT_QUOTA.write_cache(cache, {"schema_version": 1, "services": {}})
+    stubs = dict(
+      load_cache=lambda *a: {"services": {}},
+      cached_quota_report=lambda *a: {"services": {"claude_code": {}}},
+      refresh_quota_report=lambda *a: self.fail("unexpected refresh"),
+      agents_module=lambda: SimpleNamespace(
+        claude_observation=lambda *a: calls.append(a) or usage),
+      exit_status=lambda *a: 0,
+      render_brief=lambda document, color: json.dumps(document))
+    with patch.dict(self.globals, stubs), \
+         AGENT_QUOTA.cache_lock(cache) as held, \
+         patch("sys.stdout", io.StringIO()) as out:
+      self.assertTrue(held)
+      lock = cache.with_name(cache.name + ".lock")
+      before = lock.stat().st_ino
+      self.assertEqual(AGENT_QUOTA.main(
+        ["--brief", "--cache-file", str(cache)]), 0)
+      self.assertEqual(lock.stat().st_ino, before)
+    self.assertEqual(len(calls), 1)
+    printed = json.loads(out.getvalue())
+    self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
+
+  def test_an_interrupt_while_submitting_lanes_cancels_them(self):
+    import concurrent.futures
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(12)]
+    started, release = [], threading.Event()
+
+    def probe(home, *args):
+      started.append(home.label)
+      release.wait(5)
+      return {}
+
+    class Pool(concurrent.futures.ThreadPoolExecutor):
+      submitted = 0
+
+      def submit(self, fn, *args, **kwargs):
+        if fn is probe:
+          Pool.submitted += 1
+          if Pool.submitted == 10:
+            raise KeyboardInterrupt
+        return super().submit(fn, *args, **kwargs)
+
+    stubs = dict(
+      ThreadPoolExecutor=Pool,
+      codex_inventory=lambda: [self.home("desktop"), *lanes],
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {},
+      probe_registered_codex=probe,
+      stop_lane_workers=release.set)
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertLessEqual(len(started), AGENT_QUOTA.LANE_PARALLEL)
+
   def test_no_collection_without_the_refresh(self):
     calls = []
     stubs = dict(agents_module=lambda: SimpleNamespace(
