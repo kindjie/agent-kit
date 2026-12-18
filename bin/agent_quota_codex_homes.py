@@ -4,16 +4,18 @@ import signal
 import stat
 
 LANE_PARALLEL = 4  # registered Codex lanes read at once
-# Lane workers run in their own sessions, so an interrupt does not reach
-# them; the thread waiting on the readings stops them itself.
+# Provider reads run in worker threads, which an interrupt does not reach,
+# and lane workers in their own sessions, which the terminal's signal does
+# not reach. When a refresh is interrupted the waiting thread sets
+# READ_STOP: Codex RPCs stop at it, and lane workers are killed.
 LANE_WORKERS = set()
 LANE_WORKERS_LOCK = threading.Lock()
-LANE_STOP = threading.Event()
+READ_STOP = threading.Event()
 
 
 def stop_lane_workers():
   with LANE_WORKERS_LOCK:
-    LANE_STOP.set()
+    READ_STOP.set()
     workers = list(LANE_WORKERS)
   for worker in workers:
     try:
@@ -37,7 +39,7 @@ def read_lane_snapshot(home, timeout, codex_bin):
   """Bound the entire RPC worker, including its app-server pipe cleanup."""
   budget = min(timeout, 30.0) if timeout > 0 else 0.0
   deadline = time.monotonic() + budget
-  if LANE_STOP.is_set():
+  if READ_STOP.is_set():
     raise KeyboardInterrupt
   command = [sys.executable, "-c", LANE_RPC_WORKER,
              str(Path(__file__).resolve()), codex_bin, str(budget)]
@@ -47,7 +49,7 @@ def read_lane_snapshot(home, timeout, codex_bin):
     start_new_session=True)
   with LANE_WORKERS_LOCK:
     LANE_WORKERS.add(worker)
-    stopping = LANE_STOP.is_set()
+    stopping = READ_STOP.is_set()
   try:
     if stopping:
       raise KeyboardInterrupt
@@ -208,7 +210,7 @@ def refresh_quota_report(args, path=None, previous=None):
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
   lanes = inventory[1:] if collecting else []
-  LANE_STOP.clear()
+  READ_STOP.clear()
   pool = ThreadPoolExecutor(max_workers=3)
   lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
   try:

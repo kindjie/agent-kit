@@ -1166,11 +1166,13 @@ def codex_rpc(
     send({"method": method, "id": request_id, "params": params})
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-      remaining = max(0.01, deadline - time.monotonic())
+      if READ_STOP.is_set():  # an interrupted refresh; see codex homes
+        raise KeyboardInterrupt
+      remaining = max(0.01, min(0.25, deadline - time.monotonic()))
       try:
         tag, line = events.get(timeout=remaining)
       except queue.Empty:
-        break
+        continue  # the loop ends at the deadline
       if line is None:
         if proc.poll() is not None:
           stdout_thread.join(timeout=0.2)

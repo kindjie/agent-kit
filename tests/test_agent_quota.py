@@ -2227,7 +2227,21 @@ class RefreshConcurrencyTest(unittest.TestCase):
       self.assertEqual(AGENT_QUOTA.LANE_WORKERS, {worker})
     finally:
       AGENT_QUOTA.LANE_WORKERS.discard(worker)
-      AGENT_QUOTA.LANE_STOP.clear()
+      AGENT_QUOTA.READ_STOP.clear()
+
+  def test_an_interrupted_refresh_stops_the_desktop_rpc(self):
+    import threading
+    fake = Path(self.tmp.name) / "codex"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o755)
+    threading.Timer(.3, AGENT_QUOTA.READ_STOP.set).start()
+    began = time.monotonic()
+    try:
+      with self.assertRaises(KeyboardInterrupt):
+        AGENT_QUOTA.codex_rpc(timeout=6, codex_bin=str(fake), snapshot=True)
+    finally:
+      AGENT_QUOTA.READ_STOP.clear()
+    self.assertLess(time.monotonic() - began, 3)
 
   def test_agent_cache_cannot_be_a_quota_file(self):
     root = Path(self.tmp.name)
