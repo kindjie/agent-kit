@@ -354,7 +354,8 @@ def order_by_activity(agents):
     -agent.get("last_seen", 0)))
 
 
-def parse_session(path, provider):
+def parse_session(path, provider, stop=None):
+  """Summarise one transcript; a set `stop` event abandons it."""
   warnings, models, efforts, speeds = set(), set(), set(), set()
   latest = {"model": None, "effort": None}
   agent = {
@@ -400,6 +401,8 @@ def parse_session(path, provider):
     status["last_done"] = None
     pending.clear()
   for row in records(path, warnings):
+    if stop is not None and stop.is_set():
+      raise KeyboardInterrupt
     kind = row.get("type")
     if provider == 'claude' and kind in ('custom-title', 'ai-title'):
       if row.get('sessionId') in (None, agent['id']):
@@ -1240,7 +1243,12 @@ def session_titles(codex_root):
   return titles
 
 
-def collect(cache, codex_root, claude_root, now, days):
+def collect(cache, codex_root, claude_root, now, days, stop=None):
+  """Scan recent transcripts; a set `stop` event abandons the scan."""
+  def check():
+    if stop is not None and stop.is_set():
+      raise KeyboardInterrupt
+
   result = copy.deepcopy(cache)
   sessions = result["sessions"]
   # Prune deleted sources and entries outside retention, not just view filters.
@@ -1257,6 +1265,7 @@ def collect(cache, codex_root, claude_root, now, days):
     ("claude", claude_root.glob("**/*.jsonl")),
   ):
     for path in paths:
+      check()
       try:
         stat = path.stat()
       except OSError:
@@ -1268,6 +1277,7 @@ def collect(cache, codex_root, claude_root, now, days):
   candidates.sort(key=lambda item: item[0], reverse=True)
   result["scan_truncated"] = len(candidates) > 100
   for _, provider, path, stat in candidates[:100]:
+    check()
     source = str(path)
     signature = [stat.st_mtime_ns, stat.st_size]
     cached = sessions.get(source, {})
@@ -1275,7 +1285,7 @@ def collect(cache, codex_root, claude_root, now, days):
         "records_ids" in cached.get("agent", {})):
       continue
     try:
-      agent = parse_session(path, provider)
+      agent = parse_session(path, provider, stop)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
       result.setdefault("scan_errors", {})[source] = clean(str(exc), 120)
       continue
@@ -2018,6 +2028,38 @@ def main(args, quota, script):
   return 0
 
 
+def separate_caches(path, quota_path, quota):
+  """Refuse an agent cache that is the quota report, a companion cache or
+  one of their locks: token collection can run while a refresh holds the
+  quota lock, and replacing that file would break it.
+
+  Lock names are derived as cache_lock derives them, from the path as
+  given, and files are compared by identity as well as by name, so a
+  symlink or a name differing only in case cannot slip past.
+  """
+  def lock(file):
+    return file.with_suffix(file.suffix + ".lock")
+
+  def same(one, other):
+    # On a case-insensitive volume a file or directory that does not exist
+    # yet can still alias another, so names are compared without case.
+    if str(one.resolve()).casefold() == str(other.resolve()).casefold():
+      return True
+    try:
+      return os.path.samefile(one, other)
+    except OSError:
+      return False
+
+  reserved = [file for report in (
+                quota_path,
+                *(quota.registered_cache_path(quota_path, provider)
+                  for provider in ("codex", "claude", "antigravity")))
+              for file in (report, lock(report),
+                           report.resolve(), lock(report.resolve()))]
+  if any(same(mine, file) for mine in (path, lock(path)) for file in reserved):
+    raise ValueError("agent and quota caches must use different paths")
+
+
 def agent_paths(args, quota):
   """(agent cache path, quota cache path)."""
   quota_path = (
@@ -2030,8 +2072,7 @@ def agent_paths(args, quota):
     if args.agent_cache_file
     else (quota_path.with_name("agents-v1.json"))
   )
-  if path.resolve() == quota_path.resolve():
-    raise ValueError("agent and quota caches must use different paths")
+  separate_caches(path, quota_path, quota)
   return path, quota_path
 
 
@@ -2335,15 +2376,17 @@ def agent_alerts(previous, agents, now, sent):
   return alerts
 
 
-def claude_observation(args, quota, quota_path):
-  """Local token collection never starts a model request."""
+def claude_observation(args, quota, quota_path, stop=None):
+  """Local token collection never starts a model request.
+
+  A set `stop` event abandons the scan before its cache is written.
+  """
   path = (
     Path(args.agent_cache_file).expanduser()
     if args.agent_cache_file
     else (quota_path.with_name("agents-v1.json"))
   )
-  if path.resolve() == quota_path.resolve():
-    raise ValueError("agent and quota caches must use different paths")
+  separate_caches(path, quota_path, quota)
   now = time.time()
   empty = {"version": CACHE_VERSION, "sessions": {}, "summaries": {}}
   cache = empty if args.no_cache else load_cache(path)
@@ -2354,10 +2397,13 @@ def claude_observation(args, quota, quota_path):
       Path(args.claude_projects_dir).expanduser(),
     )
     if args.no_cache:
-      cache = collect(cache, *roots, now, args.agent_days)
+      cache = collect(cache, *roots, now, args.agent_days, stop)
     else:
       with quota.cache_lock(path) as acquired:
         if acquired:
-          cache = collect(load_cache(path), *roots, now, args.agent_days)
+          cache = collect(load_cache(path), *roots, now, args.agent_days,
+                          stop)
+          if stop is not None and stop.is_set():
+            raise KeyboardInterrupt
           quota.write_cache(path, cache)
   return local_claude_usage(cache, now)

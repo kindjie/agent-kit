@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -1165,11 +1166,13 @@ def codex_rpc(
     send({"method": method, "id": request_id, "params": params})
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-      remaining = max(0.01, deadline - time.monotonic())
+      if READ_STOP.is_set():  # an interrupted refresh; see codex homes
+        raise KeyboardInterrupt
+      remaining = max(0.01, min(0.25, deadline - time.monotonic()))
       try:
         tag, line = events.get(timeout=remaining)
       except queue.Empty:
-        break
+        continue  # the loop ends at the deadline
       if line is None:
         if proc.poll() is not None:
           stdout_thread.join(timeout=0.2)
@@ -1904,6 +1907,32 @@ def write_cache(path: Path, document: dict[str, Any]) -> None:
   atomic_cache_file(path, document)
 
 
+def json_chunks(value: Any, depth: int = 3) -> Iterator[str]:
+  """Compact JSON, byte for byte as json.dump writes it, in pieces.
+
+  json.dump to a stream always uses the pure-Python encoder, and one
+  json.dumps of a large cache holds the whole text (four bytes a
+  character once any is outside Latin-1). Encoding the top levels item by
+  item keeps the C encoder and bounds memory by the largest item.
+  """
+  if depth and isinstance(value, dict) and all(
+      isinstance(key, str) for key in value):
+    yield "{"
+    for index, (key, item) in enumerate(value.items()):
+      yield ("," if index else "") + json.dumps(key, ensure_ascii=False) + ":"
+      yield from json_chunks(item, depth - 1)
+    yield "}"
+  elif depth and isinstance(value, (list, tuple)):
+    yield "["
+    for index, item in enumerate(value):
+      if index:
+        yield ","
+      yield from json_chunks(item, depth - 1)
+    yield "]"
+  else:
+    yield json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
 def atomic_cache_file(path, document):
   fd, temporary = tempfile.mkstemp(
     dir=path.parent,
@@ -1913,7 +1942,7 @@ def atomic_cache_file(path, document):
   try:
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-      json.dump(document, stream, separators=(",", ":"), ensure_ascii=False)
+      stream.writelines(json_chunks(document))
       stream.write("\n")
       stream.flush()
       os.fsync(stream.fileno())
@@ -2637,6 +2666,31 @@ def main(argv: list[str] | None = None) -> int:
   )
   previous = None if args.no_cache else load_cache(cache_path)
 
+  # Leaving the executor joins token collection: stop it first when the
+  # report ends early, as on an interrupt.
+  halt = threading.Event()
+  with ThreadPoolExecutor(max_workers=1) as observer:
+    try:
+      return report(args, parser, cache_path, previous, observer, halt)
+    except BaseException:
+      halt.set()
+      raise
+
+
+def report(args, parser, cache_path, previous, observer, halt) -> int:
+  # Local token collection only reads transcripts and writes its own cache,
+  # so a refresh runs it while the providers are queried. It starts early
+  # only once this run owns the refresh; otherwise it runs after the
+  # report, as before. separate_caches keeps it off the quota lock.
+  observation = None
+
+  def observe():
+    nonlocal observation
+    if args.provider in ("all", "claude"):
+      observation = observer.submit(
+        agents_module().claude_observation, args,
+        SimpleNamespace(**globals()), cache_path, halt)
+
   if args.cached:
     if previous is None:
       parser.error("no compatible agent-quota cache is available")
@@ -2645,6 +2699,7 @@ def main(argv: list[str] | None = None) -> int:
       args.provider,
     )
   elif args.no_cache:
+    observe()
     document = refresh_quota_report(args)
   else:
     with cache_lock(cache_path) as acquired:
@@ -2653,6 +2708,7 @@ def main(argv: list[str] | None = None) -> int:
           parser.error("quota refresh is already running and no cache exists")
         document = cached_quota_report(cache_path, previous, args)
       else:
+        observe()
         previous = load_cache(cache_path)
         document = refresh_quota_report(args, cache_path, previous)
 
@@ -2661,11 +2717,13 @@ def main(argv: list[str] | None = None) -> int:
     document = select_services(document, args.provider)
   document = visible_antigravity(document, args.provider)
   if "claude_code" in document.get("services", {}):
-    module = agents_module()
     try:
+      if observation is None:
+        observation = observer.submit(
+          agents_module().claude_observation, args,
+          SimpleNamespace(**globals()), cache_path, halt)
       document["services"]["claude_code"]["token_usage"] = (
-        module.claude_observation(args, SimpleNamespace(**globals()), cache_path)
-      )
+        observation.result())
     except (OSError, ValueError):
       document["services"]["claude_code"]["token_usage"] = {
         "status": "unavailable", "average_tokens": None,

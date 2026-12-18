@@ -2044,5 +2044,432 @@ def timeline_service(name: str, label: str, plan: str,
   }
 
 
+
+class RefreshConcurrencyTest(unittest.TestCase):
+  """Providers wait on their own CLIs, so a refresh reads them together."""
+
+  def setUp(self):
+    self.globals = AGENT_QUOTA.__dict__
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+
+  @staticmethod
+  def home(label):
+    return SimpleNamespace(label=label, path=Path("/homes") / label,
+                           registration=lambda: {"label": label})
+
+  @staticmethod
+  def args():
+    return SimpleNamespace(provider="all", timeout=5, codex_bin="codex",
+                           claude_file="~/x", claude_bin="claude",
+                           claude_timeout=5)
+
+  def test_every_provider_is_in_flight_at_once(self):
+    import threading
+    inventory = [self.home("desktop"), self.home("lane-a"),
+                 self.home("lane-b")]
+    # Five readers must all wait here together, or the barrier breaks.
+    barrier = threading.Barrier(5, timeout=5)
+    reconciled = {}
+
+    def meet(value):
+      barrier.wait()
+      return value
+
+    def reconcile(document, inventory, homes, provider="codex"):
+      reconciled[provider] = homes
+      return document
+
+    stubs = dict(
+      codex_inventory=lambda: inventory,
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: meet((None, {})),
+      collect_agy_homes=lambda *a: meet((None, {})),
+      get_codex=lambda *a, home: meet({"read": str(home)}),
+      probe_registered_codex=lambda home, *a: meet({"read": home.label}),
+      build_document=lambda *a, **options: {
+        "services": {}, "options": sorted(options)},
+      registered_codex_reading=lambda current, *a: dict(current),
+      reconcile_homes=reconcile,
+      write_cache=lambda *a: None)
+    args = SimpleNamespace(provider="all", timeout=5, codex_bin="codex",
+                           claude_file="~/x", claude_bin="claude",
+                           claude_timeout=5)
+    with patch.dict(self.globals, stubs):
+      document = AGENT_QUOTA.refresh_quota_report(args, None, None)
+    self.assertEqual(document["options"], ["codex_reading"])
+    self.assertEqual(
+      {label: service["read"] for label, service in reconciled["codex"].items()},
+      {"desktop": "/homes/desktop", "lane-a": "lane-a", "lane-b": "lane-b"})
+
+  def test_token_collection_overlaps_the_refresh(self):
+    import threading
+    barrier = threading.Barrier(2, timeout=5)
+    usage = {"status": "ok", "average_tokens": 1}
+    report = {"schema_version": 1, "services": {"claude_code": {}}}
+
+    def refresh(*args):
+      barrier.wait()
+      return report
+
+    def observe(*args):
+      barrier.wait()
+      return usage
+
+    stubs = dict(
+      refresh_quota_report=refresh,
+      agents_module=lambda: SimpleNamespace(claude_observation=observe),
+      exit_status=lambda *a: 0,
+      render_brief=lambda document, color: json.dumps(document))
+    cache = Path(self.tmp.name) / "quota.json"
+    with patch.dict(self.globals, stubs), \
+         patch("sys.stdout", io.StringIO()) as out:
+      self.assertEqual(AGENT_QUOTA.main(
+        ["--brief", "all", "--cache-file", str(cache)]), 0)
+    printed = json.loads(out.getvalue())
+    self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
+
+  def test_an_interrupt_stops_token_collection(self):
+    import threading
+    started, seen = threading.Event(), []
+
+    def refresh(*args):
+      started.wait(5)
+      raise KeyboardInterrupt
+
+    def observe(args, quota, path, stop):
+      started.set()
+      seen.append(stop.wait(5))
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      refresh_quota_report=refresh,
+      agents_module=lambda: SimpleNamespace(claude_observation=observe))
+    cache = Path(self.tmp.name) / "quota.json"
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.main(["--brief", "all", "--cache-file", str(cache)])
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertEqual(seen, [True])
+
+  def test_stopped_token_collection_writes_no_cache(self):
+    import threading
+    root = Path(self.tmp.name)
+    sessions = root / "claude" / "project"
+    sessions.mkdir(parents=True)
+    (sessions / "one.jsonl").write_text("{}\n")
+    (root / "codex").mkdir()
+    agent_cache = root / "agents.json"
+    args = SimpleNamespace(
+      agent_cache_file=str(agent_cache), no_cache=False, cached=False,
+      codex_sessions_dir=str(root / "codex"),
+      claude_projects_dir=str(root / "claude"), agent_days=7)
+    stop = threading.Event()
+    stop.set()
+    module = AGENT_QUOTA.agents_module()
+    with self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(args, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
+    # A stop during the last transcript, or once the scan is done, still
+    # leaves the cache unwritten.
+    rows = "".join(json.dumps({"type": "user", "message": {
+      "role": "user", "content": f"row {i}"}}) + "\n" for i in range(10))
+    (sessions / "one.jsonl").write_text(rows)
+    with self.assertRaises(KeyboardInterrupt):
+      module.parse_session(sessions / "one.jsonl", "claude", stop)
+    parse = module.parse_session
+
+    def parse_then_stop(path, provider, stop=None):
+      result = parse(path, provider, stop)
+      stop.set()
+      return result
+
+    stop.clear()
+    with patch.object(module, "parse_session", parse_then_stop), \
+         self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(args, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
+    stop.set()
+    empty = SimpleNamespace(**{**vars(args),
+                               "claude_projects_dir": str(root / "codex")})
+    with self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(empty, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
+    stop.clear()
+    module.claude_observation(args, SimpleNamespace(**self.globals),
+                              root / "quota.json", stop)
+    self.assertTrue(agent_cache.exists())
+
+  def test_cache_bytes_are_unchanged(self):
+    document = {"z": [1, 2.5, None, True, (3, [4, {"k": "v"}])],
+                "a": {"naïve": "日本 \u2028 😀", "q": 'say "hi"\\'},
+                "n": 10 ** 20, "e": "", "empty": [{}, []],
+                "keys": {1: "int", True: "bool", None: "none", 2.5: "float"},
+                "sessions": {f"/p/{i}": {"t": [i, {"x": [i] * 3}]}
+                             for i in range(5)}}
+    path = Path(self.tmp.name) / "cache.json"
+    for value in (document, [], {}, "plain", [document, [document]]):
+      AGENT_QUOTA.atomic_cache_file(path, value)
+      expected = io.StringIO()
+      json.dump(value, expected, separators=(",", ":"), ensure_ascii=False)
+      self.assertEqual(path.read_text(encoding="utf-8"),
+                       expected.getvalue() + "\n")
+
+  def test_large_cache_is_encoded_in_bounded_pieces(self):
+    document = {"version": 1, "sessions": {
+      f"/s/{i}": {"text": "😀" * 1000} for i in range(200)}}
+    largest = max(len(chunk) for chunk in AGENT_QUOTA.json_chunks(document))
+    self.assertLess(largest, 2000)
+
+  def test_lane_reads_are_bounded(self):
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(10)]
+    inventory = [self.home("desktop"), *lanes]
+    active, peak, guard = [0], [0], threading.Lock()
+
+    def probe(home, *args):
+      with guard:
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+      time.sleep(.05)
+      with guard:
+        active[0] -= 1
+      return {"read": home.label}
+
+    read = {}
+    stubs = dict(
+      codex_inventory=lambda: inventory,
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {"read": "desktop"},
+      probe_registered_codex=probe,
+      build_document=lambda *a, **options: {"services": {}},
+      registered_codex_reading=lambda current, *a: dict(current),
+      reconcile_homes=lambda document, inventory, homes, provider="codex":
+        read.update(homes if provider == "codex" else {}) or document,
+      write_cache=lambda *a: None)
+    with patch.dict(self.globals, stubs):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertEqual(peak[0], AGENT_QUOTA.LANE_PARALLEL)
+    self.assertEqual(sorted(read), sorted(h.label for h in inventory))
+
+  def test_an_interrupt_stops_lanes_and_skips_queued_ones(self):
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(8)]
+    started, release = [], threading.Event()
+
+    def probe(home, *args):
+      started.append(home.label)
+      release.wait(5)
+      return {}
+
+    def interrupted(*args):
+      time.sleep(.1)
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      codex_inventory=lambda: [self.home("desktop"), *lanes],
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=interrupted,
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {},
+      probe_registered_codex=probe,
+      stop_reads=release.set)
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertEqual(len(started), AGENT_QUOTA.LANE_PARALLEL)
+
+  def test_a_stop_ends_with_the_interrupted_refresh(self):
+    def interrupted(*args):
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      codex_inventory=lambda: None,
+      collect_claude_homes=interrupted,
+      collect_agy_homes=lambda *a: (None, {}))
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
+
+  def test_a_stop_reaches_the_report_built_after_collection(self):
+    seen = []
+
+    def build(*args, **kwargs):  # the single-home Codex read runs here
+      AGENT_QUOTA.stop_reads()
+      seen.append(AGENT_QUOTA.READ_STOP.is_set())
+      return {}
+
+    stubs = dict(
+      codex_inventory=lambda: None,
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      build_document=build)
+    with patch.dict(self.globals, stubs):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertEqual(seen, [True])
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
+
+  def test_a_stop_with_no_refresh_running_changes_nothing(self):
+    AGENT_QUOTA.stop_reads()  # as a live view closing while idle does
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
+
+  def test_stopping_kills_lane_workers_in_their_own_sessions(self):
+    import subprocess
+    worker = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    self.addCleanup(lambda: worker.poll() is None and worker.kill())
+    with AGENT_QUOTA.LANE_WORKERS_LOCK:
+      AGENT_QUOTA.LANE_WORKERS.add(worker)
+    self.globals["REFRESHES"] = 1  # as within refresh_quota_report
+    try:
+      AGENT_QUOTA.stop_reads()
+      self.assertEqual(worker.wait(5), -9)
+      # A lane that starts after the stop is killed before it is read.
+      with self.assertRaises(KeyboardInterrupt):
+        AGENT_QUOTA.read_lane_snapshot(self.home("late"), 5, "codex")
+      self.assertEqual(AGENT_QUOTA.LANE_WORKERS, {worker})
+    finally:
+      self.globals["REFRESHES"] = 0
+      AGENT_QUOTA.LANE_WORKERS.discard(worker)
+      AGENT_QUOTA.READ_STOP.clear()
+
+  def test_an_interrupted_refresh_stops_the_desktop_rpc(self):
+    import threading
+    fake = Path(self.tmp.name) / "codex"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o755)
+    threading.Timer(.3, AGENT_QUOTA.READ_STOP.set).start()
+    began = time.monotonic()
+    try:
+      with self.assertRaises(KeyboardInterrupt):
+        AGENT_QUOTA.codex_rpc(timeout=6, codex_bin=str(fake), snapshot=True)
+    finally:
+      AGENT_QUOTA.READ_STOP.clear()
+    self.assertLess(time.monotonic() - began, 3)
+
+  def test_agent_cache_cannot_be_a_quota_file(self):
+    root = Path(self.tmp.name)
+    quota = root / "quota.json"
+    names = SimpleNamespace(
+      registered_cache_path=AGENT_QUOTA.registered_cache_path)
+    module = AGENT_QUOTA.agents_module()
+    for clash in (quota, root / "quota.json.lock",
+                  root / "quota.json.claude-homes-v1.json",
+                  root / "quota.json.codex-homes-v1.json.lock"):
+      with self.subTest(clash=clash.name), self.assertRaises(ValueError):
+        module.separate_caches(clash, quota, names)
+    module.separate_caches(root / "agents-v1.json", quota, names)
+
+  def test_agent_cache_cannot_alias_a_quota_file(self):
+    root = Path(self.tmp.name)
+    names = SimpleNamespace(
+      registered_cache_path=AGENT_QUOTA.registered_cache_path)
+    module = AGENT_QUOTA.agents_module()
+    (root / "real").mkdir()
+    target = root / "real" / "report.json"
+    target.write_text("{}")
+    link = root / "report.json"
+    link.symlink_to(target)
+    (root / "report.json.lock").touch()  # cache_lock names it after the link
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "report.json.lock", link, names)
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "real" / "report.json.lock", link, names)
+    # Whatever the volume, a name differing only in case is refused.
+    with self.assertRaises(ValueError):
+      module.separate_caches(root / "REPORT.JSON.LOCK", link, names)
+    module.separate_caches(root / "agents-v1.json", link, names)
+    # Nothing exists yet in a fresh directory, and case still cannot alias.
+    fresh = root / "fresh"
+    for clash in (fresh / "REPORT.JSON", fresh / "Report.json.LOCK"):
+      with self.subTest(clash=clash.name), self.assertRaises(ValueError):
+        module.separate_caches(clash, fresh / "report.json", names)
+    self.assertFalse(fresh.exists())
+
+  def test_contended_refresh_keeps_the_holders_lock(self):
+    usage = {"status": "ok", "average_tokens": 2}
+    calls = []
+    cache = Path(self.tmp.name) / "quota.json"
+    AGENT_QUOTA.write_cache(cache, {"schema_version": 1, "services": {}})
+    stubs = dict(
+      load_cache=lambda *a: {"services": {}},
+      cached_quota_report=lambda *a: {"services": {"claude_code": {}}},
+      refresh_quota_report=lambda *a: self.fail("unexpected refresh"),
+      agents_module=lambda: SimpleNamespace(
+        claude_observation=lambda *a: calls.append(a) or usage),
+      exit_status=lambda *a: 0,
+      render_brief=lambda document, color: json.dumps(document))
+    with patch.dict(self.globals, stubs), \
+         AGENT_QUOTA.cache_lock(cache) as held, \
+         patch("sys.stdout", io.StringIO()) as out:
+      self.assertTrue(held)
+      lock = cache.with_name(cache.name + ".lock")
+      before = lock.stat().st_ino
+      self.assertEqual(AGENT_QUOTA.main(
+        ["--brief", "--cache-file", str(cache)]), 0)
+      self.assertEqual(lock.stat().st_ino, before)
+    self.assertEqual(len(calls), 1)
+    printed = json.loads(out.getvalue())
+    self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
+
+  def test_an_interrupt_while_submitting_lanes_cancels_them(self):
+    import concurrent.futures
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(12)]
+    started, release = [], threading.Event()
+
+    def probe(home, *args):
+      started.append(home.label)
+      release.wait(5)
+      return {}
+
+    class Pool(concurrent.futures.ThreadPoolExecutor):
+      submitted = 0
+
+      def submit(self, fn, *args, **kwargs):
+        if fn is probe:
+          Pool.submitted += 1
+          if Pool.submitted == 10:
+            raise KeyboardInterrupt
+        return super().submit(fn, *args, **kwargs)
+
+    stubs = dict(
+      ThreadPoolExecutor=Pool,
+      codex_inventory=lambda: [self.home("desktop"), *lanes],
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {},
+      probe_registered_codex=probe,
+      stop_reads=release.set)
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertLessEqual(len(started), AGENT_QUOTA.LANE_PARALLEL)
+
+  def test_no_collection_without_the_refresh(self):
+    calls = []
+    stubs = dict(agents_module=lambda: SimpleNamespace(
+      claude_observation=lambda *a: calls.append(a)))
+    cache = Path(self.tmp.name) / "quota.json"
+    with patch.dict(self.globals, stubs), \
+         AGENT_QUOTA.cache_lock(cache) as held, \
+         patch("sys.stderr", io.StringIO()), \
+         self.assertRaises(SystemExit):
+      self.assertTrue(held)
+      AGENT_QUOTA.main(["--brief", "--cache-file", str(cache)])
+    self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
   unittest.main()

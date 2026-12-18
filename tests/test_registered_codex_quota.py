@@ -171,6 +171,10 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
     path = self.root / "calls"
     return path.read_text().splitlines() if path.exists() else []
 
+  def called(self):
+    """Homes are read concurrently, so only the set of calls is fixed."""
+    return sorted(self.calls())
+
   def test_live_cached_brief_and_tmux_keep_the_disabled_unreachable_row(self):
     self.inventory()
     self.env.pop("CODEX_HOME")
@@ -207,7 +211,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
       self.assertNotIn("private-", output)
       self.assertNotIn("workspace-", output)
     self.assertNotIn("Token lookup failed: lane-one@example.test", brief)
-    self.assertEqual(self.calls(), ["desktop-demo", "lane-one"])
+    self.assertEqual(self.called(), ["desktop-demo", "lane-one"])
 
   def test_shared_lane_is_read_without_mutation_and_exclusive_is_skipped(self):
     self.inventory()
@@ -226,8 +230,7 @@ class RegisteredCodexQuotaTest(unittest.TestCase):
       self.assertEqual(lane["data_status"], "unavailable")
     self.assertEqual(sorted(p.name for p in self.lane.iterdir()),
                      [".agent-kit.lock"])
-    self.assertEqual(self.calls(), ["desktop-demo", "lane-one",
-                                   "desktop-demo", "lane-one", "desktop-demo"])
+    self.assertEqual(self.called(), ["desktop-demo"] * 3 + ["lane-one"] * 2)
 
   def test_per_home_history_recovers_after_failure_and_rejects_identity_change(self):
     self.inventory(run=True)

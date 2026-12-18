@@ -1149,7 +1149,7 @@ class AgentViewTest(unittest.TestCase):
     del cache["sessions"][str(path)]["agent"]["records_ids"]
     with patch.object(AGENTS, "parse_session", wraps=AGENTS.parse_session) as parse:
       upgraded = AGENTS.collect(cache, self.root, self.root / "missing", now, 1)
-      parse.assert_called_once_with(path, "codex")
+      parse.assert_called_once_with(path, "codex", None)
     self.assertIn("records_ids", upgraded["sessions"][str(path)]["agent"])
     self.assertEqual(upgraded["summaries"], cache["summaries"])
     path.unlink()

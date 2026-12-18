@@ -3,6 +3,31 @@
 import signal
 import stat
 
+LANE_PARALLEL = 4  # registered Codex lanes read at once
+# Provider reads run in worker threads, which an interrupt does not reach,
+# and lane workers in their own sessions, which the terminal's signal does
+# not reach. When a refresh is interrupted the waiting thread sets
+# READ_STOP: Codex RPCs stop at it, and lane workers are killed. It is
+# set only while a refresh runs, and cleared when the last one ends, so a
+# stop never outlives the reads it was for.
+LANE_WORKERS = set()
+LANE_WORKERS_LOCK = threading.Lock()
+READ_STOP = threading.Event()
+REFRESHES = 0  # refreshes running; guarded by LANE_WORKERS_LOCK
+
+
+def stop_reads():
+  """Stop the provider reads of this process's running refreshes."""
+  with LANE_WORKERS_LOCK:
+    if REFRESHES:
+      READ_STOP.set()
+    workers = list(LANE_WORKERS)
+  for worker in workers:
+    try:
+      os.killpg(worker.pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+
 
 LANE_RPC_WORKER = """
 import json
@@ -19,13 +44,20 @@ def read_lane_snapshot(home, timeout, codex_bin):
   """Bound the entire RPC worker, including its app-server pipe cleanup."""
   budget = min(timeout, 30.0) if timeout > 0 else 0.0
   deadline = time.monotonic() + budget
+  if READ_STOP.is_set():
+    raise KeyboardInterrupt
   command = [sys.executable, "-c", LANE_RPC_WORKER,
              str(Path(__file__).resolve()), codex_bin, str(budget)]
   worker = subprocess.Popen(
     command, env={**os.environ, "CODEX_HOME": str(home.path)},
     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     start_new_session=True)
+  with LANE_WORKERS_LOCK:
+    LANE_WORKERS.add(worker)
+    stopping = READ_STOP.is_set()
   try:
+    if stopping:
+      raise KeyboardInterrupt
     payload, _ = worker.communicate(timeout=max(0, deadline - time.monotonic()))
     if time.monotonic() >= deadline:
       raise subprocess.TimeoutExpired(command, budget)
@@ -36,9 +68,14 @@ def read_lane_snapshot(home, timeout, codex_bin):
       os.killpg(worker.pid, signal.SIGKILL)
     except ProcessLookupError:
       pass
-    worker.poll()
+    try:
+      worker.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+      pass
     raise
   finally:
+    with LANE_WORKERS_LOCK:
+      LANE_WORKERS.discard(worker)
     worker.stdout.close()
   if worker.returncode:
     raise RuntimeError("Codex lane RPC worker failed")
@@ -169,17 +206,54 @@ def last_known_reading(current, previous):
 
 
 def refresh_quota_report(args, path=None, previous=None):
-  """Publish the legacy report and registered observations independently."""
+  """Publish the legacy report and registered observations independently.
+
+  Each provider waits on its own CLI, so all of them are read at once.
+  """
+  global REFRESHES
+  with LANE_WORKERS_LOCK:
+    REFRESHES += 1
+  try:
+    return collect_quota_report(args, path, previous)
+  finally:
+    with LANE_WORKERS_LOCK:
+      REFRESHES -= 1
+      if not REFRESHES:
+        READ_STOP.clear()
+
+
+def collect_quota_report(args, path, previous):
   inventory = codex_inventory()
   collecting = inventory is not None and args.provider in {"all", "codex"}
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
-  claude, lanes = collect_claude_homes(args, path, options)
-  agy, agy_homes = collect_agy_homes(args, path, options)
-  if collecting:
-    desktop = inventory[0]
-    reading = get_codex(args.timeout, args.codex_bin, home=desktop.path)
-    options["codex_reading"] = reading
+  lanes = inventory[1:] if collecting else []
+  pool = ThreadPoolExecutor(max_workers=3)
+  lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
+  try:
+    claude_job = pool.submit(collect_claude_homes, args, path, options)
+    agy_job = pool.submit(collect_agy_homes, args, path, options)
+    if collecting:
+      desktop_job = pool.submit(get_codex, args.timeout, args.codex_bin,
+                                home=inventory[0].path)
+    lane_jobs = [lane_pool.submit(probe_registered_codex, home, args.timeout,
+                                  args.codex_bin) for home in lanes]
+    claude, claude_lanes = claude_job.result()
+    agy, agy_homes = agy_job.result()
+    if collecting:
+      reading = desktop_job.result()
+      options["codex_reading"] = reading
+    lane_readings = [job.result() for job in lane_jobs]
+  except BaseException:
+    # Cancel queued reads through the pools, which know every job even
+    # when the interrupt lands while lanes are still being submitted.
+    pool.shutdown(wait=False, cancel_futures=True)
+    lane_pool.shutdown(wait=False, cancel_futures=True)
+    stop_reads()
+    raise
+  finally:
+    pool.shutdown()
+    lane_pool.shutdown()
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)
@@ -188,9 +262,7 @@ def refresh_quota_report(args, path=None, previous=None):
 
   if collecting:
     old_homes, homes = homes, {}
-    for index, home in enumerate(inventory):
-      current = reading if index == 0 else probe_registered_codex(
-        home, args.timeout, args.codex_bin)
+    for home, current in zip(inventory, [reading, *lane_readings]):
       service = registered_codex_reading(
         current, cached_home(old_homes, home), utc_now())
       service["registration"] = home.registration()
@@ -200,7 +272,7 @@ def refresh_quota_report(args, path=None, previous=None):
     legacy["generated_at"] = iso_utc()
   reconcile_homes(legacy, agy, agy_homes, "antigravity")
   reconcile_homes(legacy, inventory, homes)
-  return reconcile_homes(legacy, claude, lanes, "claude")
+  return reconcile_homes(legacy, claude, claude_lanes, "claude")
 
 
 def cached_quota_report(path, previous, args=None):

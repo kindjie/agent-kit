@@ -812,18 +812,21 @@ def loader():
                               ('child','root','thinking')]]
   return dict(agents=agents,cache={},command=None), {}
 module = NS(group_internal=lambda a:a, live_header=lambda *a:['Provider quota'])
-quota = NS(agents_module=lambda:module, LIVE_INTERVAL=.1)
+quota = NS(agents_module=lambda:module, LIVE_INTERVAL=.1,
+           stop_reads=lambda: Path(sys.argv[2]).touch())
 args = NS(interval=.1, notify=False, verbose=False, color_on=False)
 run_agent_live(args, Path('/unused'), quota, loader)
 '''
     for sig in (None, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-      with self.subTest(signal=sig):
+      with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmp:
+        stopped = Path(tmp) / 'stopped'
         master, slave = pty.openpty()
         try:
           saved = termios.tcgetattr(slave)
           fcntl.ioctl(slave, termios.TIOCSWINSZ,
                       struct.pack('HHHH', 24, 100, 0, 0))
-          proc = subprocess.Popen([sys.executable, '-c', script, binary_dir],
+          proc = subprocess.Popen([sys.executable, '-c', script, binary_dir,
+                                   str(stopped)],
             stdin=slave, stdout=slave, stderr=slave,
             env=dict(os.environ, TERM='xterm-256color',
                      PYTHONDONTWRITEBYTECODE='1'))
@@ -885,6 +888,7 @@ run_agent_live(args, Path('/unused'), quota, loader)
                 os.read(master, 65536)
             proc.wait(timeout=1)
             self.assertEqual(proc.returncode, 0)
+            self.assertTrue(stopped.exists())  # provider reads were stopped
             restored = termios.tcgetattr(slave)
             for attrs in (saved, restored):
               attrs[3] &= ~getattr(termios, 'PENDIN', 0)
