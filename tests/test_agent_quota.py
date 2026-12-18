@@ -2225,12 +2225,17 @@ class RefreshConcurrencyTest(unittest.TestCase):
       AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
     self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
 
+  def test_a_stop_with_no_refresh_running_changes_nothing(self):
+    AGENT_QUOTA.stop_reads()  # as a live view closing while idle does
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
+
   def test_stopping_kills_lane_workers_in_their_own_sessions(self):
     import subprocess
     worker = subprocess.Popen(["sleep", "30"], start_new_session=True)
     self.addCleanup(lambda: worker.poll() is None and worker.kill())
     with AGENT_QUOTA.LANE_WORKERS_LOCK:
       AGENT_QUOTA.LANE_WORKERS.add(worker)
+    self.globals["REFRESHES"] = 1  # as within refresh_quota_report
     try:
       AGENT_QUOTA.stop_reads()
       self.assertEqual(worker.wait(5), -9)
@@ -2239,6 +2244,7 @@ class RefreshConcurrencyTest(unittest.TestCase):
         AGENT_QUOTA.read_lane_snapshot(self.home("late"), 5, "codex")
       self.assertEqual(AGENT_QUOTA.LANE_WORKERS, {worker})
     finally:
+      self.globals["REFRESHES"] = 0
       AGENT_QUOTA.LANE_WORKERS.discard(worker)
       AGENT_QUOTA.READ_STOP.clear()
 

@@ -7,16 +7,20 @@ LANE_PARALLEL = 4  # registered Codex lanes read at once
 # Provider reads run in worker threads, which an interrupt does not reach,
 # and lane workers in their own sessions, which the terminal's signal does
 # not reach. When a refresh is interrupted the waiting thread sets
-# READ_STOP: Codex RPCs stop at it, and lane workers are killed.
+# READ_STOP: Codex RPCs stop at it, and lane workers are killed. It is
+# set only while a refresh runs, and cleared when the last one ends, so a
+# stop never outlives the reads it was for.
 LANE_WORKERS = set()
 LANE_WORKERS_LOCK = threading.Lock()
 READ_STOP = threading.Event()
+REFRESHES = 0  # refreshes running; guarded by LANE_WORKERS_LOCK
 
 
 def stop_reads():
-  """Stop this process's provider reads: Codex RPCs and lane workers."""
+  """Stop the provider reads of this process's running refreshes."""
   with LANE_WORKERS_LOCK:
-    READ_STOP.set()
+    if REFRESHES:
+      READ_STOP.set()
     workers = list(LANE_WORKERS)
   for worker in workers:
     try:
@@ -213,6 +217,9 @@ def refresh_quota_report(args, path=None, previous=None):
   lanes = inventory[1:] if collecting else []
   pool = ThreadPoolExecutor(max_workers=3)
   lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
+  global REFRESHES
+  with LANE_WORKERS_LOCK:
+    REFRESHES += 1
   try:
     claude_job = pool.submit(collect_claude_homes, args, path, options)
     agy_job = pool.submit(collect_agy_homes, args, path, options)
@@ -237,8 +244,10 @@ def refresh_quota_report(args, path=None, previous=None):
   finally:
     pool.shutdown()
     lane_pool.shutdown()
-    # A stop ends with the reads it was for; later reads are unaffected.
-    READ_STOP.clear()
+    with LANE_WORKERS_LOCK:
+      REFRESHES -= 1
+      if not REFRESHES:
+        READ_STOP.clear()
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)
