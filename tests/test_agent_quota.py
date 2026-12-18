@@ -2172,6 +2172,33 @@ class RefreshConcurrencyTest(unittest.TestCase):
       module.claude_observation(args, SimpleNamespace(**self.globals),
                                 root / "quota.json", stop)
     self.assertFalse(agent_cache.exists())
+    # A stop during the last transcript, or once the scan is done, still
+    # leaves the cache unwritten.
+    rows = "".join(json.dumps({"type": "user", "message": {
+      "role": "user", "content": f"row {i}"}}) + "\n" for i in range(10))
+    (sessions / "one.jsonl").write_text(rows)
+    with self.assertRaises(KeyboardInterrupt):
+      module.parse_session(sessions / "one.jsonl", "claude", stop)
+    parse = module.parse_session
+
+    def parse_then_stop(path, provider, stop=None):
+      result = parse(path, provider, stop)
+      stop.set()
+      return result
+
+    stop.clear()
+    with patch.object(module, "parse_session", parse_then_stop), \
+         self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(args, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
+    stop.set()
+    empty = SimpleNamespace(**{**vars(args),
+                               "claude_projects_dir": str(root / "codex")})
+    with self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(empty, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
     stop.clear()
     module.claude_observation(args, SimpleNamespace(**self.globals),
                               root / "quota.json", stop)

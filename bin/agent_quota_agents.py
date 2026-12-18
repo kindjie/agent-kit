@@ -354,7 +354,8 @@ def order_by_activity(agents):
     -agent.get("last_seen", 0)))
 
 
-def parse_session(path, provider):
+def parse_session(path, provider, stop=None):
+  """Summarise one transcript; a set `stop` event abandons it."""
   warnings, models, efforts, speeds = set(), set(), set(), set()
   latest = {"model": None, "effort": None}
   agent = {
@@ -400,6 +401,8 @@ def parse_session(path, provider):
     status["last_done"] = None
     pending.clear()
   for row in records(path, warnings):
+    if stop is not None and stop.is_set():
+      raise KeyboardInterrupt
     kind = row.get("type")
     if provider == 'claude' and kind in ('custom-title', 'ai-title'):
       if row.get('sessionId') in (None, agent['id']):
@@ -1282,7 +1285,7 @@ def collect(cache, codex_root, claude_root, now, days, stop=None):
         "records_ids" in cached.get("agent", {})):
       continue
     try:
-      agent = parse_session(path, provider)
+      agent = parse_session(path, provider, stop)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
       result.setdefault("scan_errors", {})[source] = clean(str(exc), 120)
       continue
@@ -2400,5 +2403,7 @@ def claude_observation(args, quota, quota_path, stop=None):
         if acquired:
           cache = collect(load_cache(path), *roots, now, args.agent_days,
                           stop)
+          if stop is not None and stop.is_set():
+            raise KeyboardInterrupt
           quota.write_cache(path, cache)
   return local_claude_usage(cache, now)
