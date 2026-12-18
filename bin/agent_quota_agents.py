@@ -1240,7 +1240,12 @@ def session_titles(codex_root):
   return titles
 
 
-def collect(cache, codex_root, claude_root, now, days):
+def collect(cache, codex_root, claude_root, now, days, stop=None):
+  """Scan recent transcripts; a set `stop` event abandons the scan."""
+  def check():
+    if stop is not None and stop.is_set():
+      raise KeyboardInterrupt
+
   result = copy.deepcopy(cache)
   sessions = result["sessions"]
   # Prune deleted sources and entries outside retention, not just view filters.
@@ -1257,6 +1262,7 @@ def collect(cache, codex_root, claude_root, now, days):
     ("claude", claude_root.glob("**/*.jsonl")),
   ):
     for path in paths:
+      check()
       try:
         stat = path.stat()
       except OSError:
@@ -1268,6 +1274,7 @@ def collect(cache, codex_root, claude_root, now, days):
   candidates.sort(key=lambda item: item[0], reverse=True)
   result["scan_truncated"] = len(candidates) > 100
   for _, provider, path, stat in candidates[:100]:
+    check()
     source = str(path)
     signature = [stat.st_mtime_ns, stat.st_size]
     cached = sessions.get(source, {})
@@ -2366,8 +2373,11 @@ def agent_alerts(previous, agents, now, sent):
   return alerts
 
 
-def claude_observation(args, quota, quota_path):
-  """Local token collection never starts a model request."""
+def claude_observation(args, quota, quota_path, stop=None):
+  """Local token collection never starts a model request.
+
+  A set `stop` event abandons the scan before its cache is written.
+  """
   path = (
     Path(args.agent_cache_file).expanduser()
     if args.agent_cache_file
@@ -2384,10 +2394,11 @@ def claude_observation(args, quota, quota_path):
       Path(args.claude_projects_dir).expanduser(),
     )
     if args.no_cache:
-      cache = collect(cache, *roots, now, args.agent_days)
+      cache = collect(cache, *roots, now, args.agent_days, stop)
     else:
       with quota.cache_lock(path) as acquired:
         if acquired:
-          cache = collect(load_cache(path), *roots, now, args.agent_days)
+          cache = collect(load_cache(path), *roots, now, args.agent_days,
+                          stop)
           quota.write_cache(path, cache)
   return local_claude_usage(cache, now)

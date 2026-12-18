@@ -2129,6 +2129,54 @@ class RefreshConcurrencyTest(unittest.TestCase):
     printed = json.loads(out.getvalue())
     self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
 
+  def test_an_interrupt_stops_token_collection(self):
+    import threading
+    started, seen = threading.Event(), []
+
+    def refresh(*args):
+      started.wait(5)
+      raise KeyboardInterrupt
+
+    def observe(args, quota, path, stop):
+      started.set()
+      seen.append(stop.wait(5))
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      refresh_quota_report=refresh,
+      agents_module=lambda: SimpleNamespace(claude_observation=observe))
+    cache = Path(self.tmp.name) / "quota.json"
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.main(["--brief", "all", "--cache-file", str(cache)])
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertEqual(seen, [True])
+
+  def test_stopped_token_collection_writes_no_cache(self):
+    import threading
+    root = Path(self.tmp.name)
+    sessions = root / "claude" / "project"
+    sessions.mkdir(parents=True)
+    (sessions / "one.jsonl").write_text("{}\n")
+    (root / "codex").mkdir()
+    agent_cache = root / "agents.json"
+    args = SimpleNamespace(
+      agent_cache_file=str(agent_cache), no_cache=False, cached=False,
+      codex_sessions_dir=str(root / "codex"),
+      claude_projects_dir=str(root / "claude"), agent_days=7)
+    stop = threading.Event()
+    stop.set()
+    module = AGENT_QUOTA.agents_module()
+    with self.assertRaises(KeyboardInterrupt):
+      module.claude_observation(args, SimpleNamespace(**self.globals),
+                                root / "quota.json", stop)
+    self.assertFalse(agent_cache.exists())
+    stop.clear()
+    module.claude_observation(args, SimpleNamespace(**self.globals),
+                              root / "quota.json", stop)
+    self.assertTrue(agent_cache.exists())
+
   def test_cache_bytes_are_unchanged(self):
     document = {"z": [1, 2.5, None, True, (3, [4, {"k": "v"}])],
                 "a": {"naïve": "日本 \u2028 😀", "q": 'say "hi"\\'},

@@ -2666,11 +2666,18 @@ def main(argv: list[str] | None = None) -> int:
   )
   previous = None if args.no_cache else load_cache(cache_path)
 
+  # Leaving the executor joins token collection: stop it first when the
+  # report ends early, as on an interrupt.
+  halt = threading.Event()
   with ThreadPoolExecutor(max_workers=1) as observer:
-    return report(args, parser, cache_path, previous, observer)
+    try:
+      return report(args, parser, cache_path, previous, observer, halt)
+    except BaseException:
+      halt.set()
+      raise
 
 
-def report(args, parser, cache_path, previous, observer) -> int:
+def report(args, parser, cache_path, previous, observer, halt) -> int:
   # Local token collection only reads transcripts and writes its own cache,
   # so a refresh runs it while the providers are queried. It starts early
   # only once this run owns the refresh; otherwise it runs after the
@@ -2682,7 +2689,7 @@ def report(args, parser, cache_path, previous, observer) -> int:
     if args.provider in ("all", "claude"):
       observation = observer.submit(
         agents_module().claude_observation, args,
-        SimpleNamespace(**globals()), cache_path)
+        SimpleNamespace(**globals()), cache_path, halt)
 
   if args.cached:
     if previous is None:
@@ -2714,7 +2721,7 @@ def report(args, parser, cache_path, previous, observer) -> int:
       if observation is None:
         observation = observer.submit(
           agents_module().claude_observation, args,
-          SimpleNamespace(**globals()), cache_path)
+          SimpleNamespace(**globals()), cache_path, halt)
       document["services"]["claude_code"]["token_usage"] = (
         observation.result())
     except (OSError, ValueError):
