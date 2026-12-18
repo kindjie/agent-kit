@@ -2058,6 +2058,12 @@ class RefreshConcurrencyTest(unittest.TestCase):
     return SimpleNamespace(label=label, path=Path("/homes") / label,
                            registration=lambda: {"label": label})
 
+  @staticmethod
+  def args():
+    return SimpleNamespace(provider="all", timeout=5, codex_bin="codex",
+                           claude_file="~/x", claude_bin="claude",
+                           claude_timeout=5)
+
   def test_every_provider_is_in_flight_at_once(self):
     import threading
     inventory = [self.home("desktop"), self.home("lane-a"),
@@ -2124,14 +2130,130 @@ class RefreshConcurrencyTest(unittest.TestCase):
     self.assertEqual(printed["services"]["claude_code"]["token_usage"], usage)
 
   def test_cache_bytes_are_unchanged(self):
-    document = {"z": [1, 2.5, None, True], "a": {"naïve": "日本 \u2028"},
-                "n": 10 ** 20, "e": ""}
+    document = {"z": [1, 2.5, None, True, (3, [4, {"k": "v"}])],
+                "a": {"naïve": "日本 \u2028 😀", "q": 'say "hi"\\'},
+                "n": 10 ** 20, "e": "", "empty": [{}, []],
+                "keys": {1: "int", True: "bool", None: "none", 2.5: "float"},
+                "sessions": {f"/p/{i}": {"t": [i, {"x": [i] * 3}]}
+                             for i in range(5)}}
     path = Path(self.tmp.name) / "cache.json"
-    AGENT_QUOTA.atomic_cache_file(path, document)
-    expected = io.StringIO()
-    json.dump(document, expected, separators=(",", ":"), ensure_ascii=False)
-    self.assertEqual(path.read_text(encoding="utf-8"),
-                     expected.getvalue() + "\n")
+    for value in (document, [], {}, "plain", [document, [document]]):
+      AGENT_QUOTA.atomic_cache_file(path, value)
+      expected = io.StringIO()
+      json.dump(value, expected, separators=(",", ":"), ensure_ascii=False)
+      self.assertEqual(path.read_text(encoding="utf-8"),
+                       expected.getvalue() + "\n")
+
+  def test_large_cache_is_encoded_in_bounded_pieces(self):
+    document = {"version": 1, "sessions": {
+      f"/s/{i}": {"text": "😀" * 1000} for i in range(200)}}
+    largest = max(len(chunk) for chunk in AGENT_QUOTA.json_chunks(document))
+    self.assertLess(largest, 2000)
+
+  def test_lane_reads_are_bounded(self):
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(10)]
+    inventory = [self.home("desktop"), *lanes]
+    active, peak, guard = [0], [0], threading.Lock()
+
+    def probe(home, *args):
+      with guard:
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+      time.sleep(.05)
+      with guard:
+        active[0] -= 1
+      return {"read": home.label}
+
+    read = {}
+    stubs = dict(
+      codex_inventory=lambda: inventory,
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {"read": "desktop"},
+      probe_registered_codex=probe,
+      build_document=lambda *a, **options: {"services": {}},
+      registered_codex_reading=lambda current, *a: dict(current),
+      reconcile_homes=lambda document, inventory, homes, provider="codex":
+        read.update(homes if provider == "codex" else {}) or document,
+      write_cache=lambda *a: None)
+    with patch.dict(self.globals, stubs):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertEqual(peak[0], AGENT_QUOTA.LANE_PARALLEL)
+    self.assertEqual(sorted(read), sorted(h.label for h in inventory))
+
+  def test_an_interrupt_stops_lanes_and_skips_queued_ones(self):
+    import threading
+    lanes = [self.home(f"lane-{i}") for i in range(8)]
+    started, release = [], threading.Event()
+
+    def probe(home, *args):
+      started.append(home.label)
+      release.wait(5)
+      return {}
+
+    def interrupted(*args):
+      time.sleep(.1)
+      raise KeyboardInterrupt
+
+    stubs = dict(
+      codex_inventory=lambda: [self.home("desktop"), *lanes],
+      load_registered_cache=lambda *a: {},
+      collect_claude_homes=interrupted,
+      collect_agy_homes=lambda *a: (None, {}),
+      get_codex=lambda *a, home: {},
+      probe_registered_codex=probe,
+      stop_lane_workers=release.set)
+    began = time.monotonic()
+    with patch.dict(self.globals, stubs), \
+         self.assertRaises(KeyboardInterrupt):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertLess(time.monotonic() - began, 3)
+    self.assertEqual(len(started), AGENT_QUOTA.LANE_PARALLEL)
+
+  def test_stopping_kills_lane_workers_in_their_own_sessions(self):
+    import subprocess
+    worker = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    self.addCleanup(lambda: worker.poll() is None and worker.kill())
+    with AGENT_QUOTA.LANE_WORKERS_LOCK:
+      AGENT_QUOTA.LANE_WORKERS.add(worker)
+    try:
+      AGENT_QUOTA.stop_lane_workers()
+      self.assertEqual(worker.wait(5), -9)
+      # A lane that starts after the stop is killed before it is read.
+      with self.assertRaises(KeyboardInterrupt):
+        AGENT_QUOTA.read_lane_snapshot(self.home("late"), 5, "codex")
+      self.assertEqual(AGENT_QUOTA.LANE_WORKERS, {worker})
+    finally:
+      AGENT_QUOTA.LANE_WORKERS.discard(worker)
+      AGENT_QUOTA.LANE_STOP.clear()
+
+  def test_agent_cache_cannot_be_a_quota_file(self):
+    root = Path(self.tmp.name)
+    quota = root / "quota.json"
+    names = SimpleNamespace(
+      registered_cache_path=AGENT_QUOTA.registered_cache_path)
+    module = AGENT_QUOTA.agents_module()
+    for clash in (quota, root / "quota.json.lock",
+                  root / "quota.json.claude-homes-v1.json",
+                  root / "quota.json.codex-homes-v1.json.lock"):
+      with self.subTest(clash=clash.name), self.assertRaises(ValueError):
+        module.separate_caches(clash, quota, names)
+    module.separate_caches(root / "agents-v1.json", quota, names)
+
+  def test_no_collection_without_the_refresh(self):
+    calls = []
+    stubs = dict(agents_module=lambda: SimpleNamespace(
+      claude_observation=lambda *a: calls.append(a)))
+    cache = Path(self.tmp.name) / "quota.json"
+    with patch.dict(self.globals, stubs), \
+         AGENT_QUOTA.cache_lock(cache) as held, \
+         patch("sys.stderr", io.StringIO()), \
+         self.assertRaises(SystemExit):
+      self.assertTrue(held)
+      AGENT_QUOTA.main(["--brief", "--cache-file", str(cache)])
+    self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

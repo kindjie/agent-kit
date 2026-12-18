@@ -3,6 +3,24 @@
 import signal
 import stat
 
+LANE_PARALLEL = 4  # registered Codex lanes read at once
+# Lane workers run in their own sessions, so an interrupt does not reach
+# them; the thread waiting on the readings stops them itself.
+LANE_WORKERS = set()
+LANE_WORKERS_LOCK = threading.Lock()
+LANE_STOP = threading.Event()
+
+
+def stop_lane_workers():
+  with LANE_WORKERS_LOCK:
+    LANE_STOP.set()
+    workers = list(LANE_WORKERS)
+  for worker in workers:
+    try:
+      os.killpg(worker.pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+
 
 LANE_RPC_WORKER = """
 import json
@@ -25,7 +43,12 @@ def read_lane_snapshot(home, timeout, codex_bin):
     command, env={**os.environ, "CODEX_HOME": str(home.path)},
     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     start_new_session=True)
+  with LANE_WORKERS_LOCK:
+    LANE_WORKERS.add(worker)
+    stopping = LANE_STOP.is_set()
   try:
+    if stopping:
+      raise KeyboardInterrupt
     payload, _ = worker.communicate(timeout=max(0, deadline - time.monotonic()))
     if time.monotonic() >= deadline:
       raise subprocess.TimeoutExpired(command, budget)
@@ -39,6 +62,8 @@ def read_lane_snapshot(home, timeout, codex_bin):
     worker.poll()
     raise
   finally:
+    with LANE_WORKERS_LOCK:
+      LANE_WORKERS.discard(worker)
     worker.stdout.close()
   if worker.returncode:
     raise RuntimeError("Codex lane RPC worker failed")
@@ -178,20 +203,35 @@ def refresh_quota_report(args, path=None, previous=None):
   homes = load_registered_cache(path) if inventory and path is not None else {}
   options = {}
   lanes = inventory[1:] if collecting else []
-  with ThreadPoolExecutor(max_workers=3 + len(lanes)) as pool:
+  LANE_STOP.clear()
+  pool = ThreadPoolExecutor(max_workers=3)
+  lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
+  jobs = []
+  try:
     claude_job = pool.submit(collect_claude_homes, args, path, options)
     agy_job = pool.submit(collect_agy_homes, args, path, options)
+    jobs += [claude_job, agy_job]
     if collecting:
       desktop_job = pool.submit(get_codex, args.timeout, args.codex_bin,
                                 home=inventory[0].path)
-    lane_jobs = [pool.submit(probe_registered_codex, home, args.timeout,
-                             args.codex_bin) for home in lanes]
+      jobs.append(desktop_job)
+    lane_jobs = [lane_pool.submit(probe_registered_codex, home, args.timeout,
+                                  args.codex_bin) for home in lanes]
+    jobs += lane_jobs
     claude, claude_lanes = claude_job.result()
     agy, agy_homes = agy_job.result()
     if collecting:
       reading = desktop_job.result()
       options["codex_reading"] = reading
     lane_readings = [job.result() for job in lane_jobs]
+  except BaseException:
+    for job in jobs:
+      job.cancel()
+    stop_lane_workers()
+    raise
+  finally:
+    pool.shutdown()
+    lane_pool.shutdown()
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)

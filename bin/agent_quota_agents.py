@@ -2018,6 +2018,22 @@ def main(args, quota, script):
   return 0
 
 
+def separate_caches(path, quota_path, quota):
+  """Refuse an agent cache that is the quota report, a companion cache or
+  one of their locks: token collection can run while a refresh holds the
+  quota lock, and replacing that file would break it."""
+  def owned(file):
+    file = file.resolve()
+    return {file, file.with_name(file.name + ".lock")}
+  reserved = set().union(*(
+    owned(file) for file in (
+      quota_path,
+      *(quota.registered_cache_path(quota_path, provider)
+        for provider in ("codex", "claude", "antigravity")))))
+  if owned(path) & reserved:
+    raise ValueError("agent and quota caches must use different paths")
+
+
 def agent_paths(args, quota):
   """(agent cache path, quota cache path)."""
   quota_path = (
@@ -2030,8 +2046,7 @@ def agent_paths(args, quota):
     if args.agent_cache_file
     else (quota_path.with_name("agents-v1.json"))
   )
-  if path.resolve() == quota_path.resolve():
-    raise ValueError("agent and quota caches must use different paths")
+  separate_caches(path, quota_path, quota)
   return path, quota_path
 
 
@@ -2342,8 +2357,7 @@ def claude_observation(args, quota, quota_path):
     if args.agent_cache_file
     else (quota_path.with_name("agents-v1.json"))
   )
-  if path.resolve() == quota_path.resolve():
-    raise ValueError("agent and quota caches must use different paths")
+  separate_caches(path, quota_path, quota)
   now = time.time()
   empty = {"version": CACHE_VERSION, "sessions": {}, "summaries": {}}
   cache = empty if args.no_cache else load_cache(path)
