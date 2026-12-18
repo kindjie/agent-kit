@@ -2031,17 +2031,12 @@ def separate_caches(path, quota_path, quota):
     return file.with_suffix(file.suffix + ".lock")
 
   def same(one, other):
-    if one.resolve() == other.resolve():
+    # On a case-insensitive volume a file or directory that does not exist
+    # yet can still alias another, so names are compared without case.
+    if str(one.resolve()).casefold() == str(other.resolve()).casefold():
       return True
     try:
-      if os.path.samefile(one, other):
-        return True
-    except OSError:
-      pass
-    # On a case-insensitive volume a new file can still alias another.
-    try:
-      return (one.name.casefold() == other.name.casefold()
-              and os.path.samefile(one.parent, other.parent))
+      return os.path.samefile(one, other)
     except OSError:
       return False
 

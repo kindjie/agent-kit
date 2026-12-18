@@ -2261,6 +2261,12 @@ class RefreshConcurrencyTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       module.separate_caches(root / "REPORT.JSON.LOCK", link, names)
     module.separate_caches(root / "agents-v1.json", link, names)
+    # Nothing exists yet in a fresh directory, and case still cannot alias.
+    fresh = root / "fresh"
+    for clash in (fresh / "REPORT.JSON", fresh / "Report.json.LOCK"):
+      with self.subTest(clash=clash.name), self.assertRaises(ValueError):
+        module.separate_caches(clash, fresh / "report.json", names)
+    self.assertFalse(fresh.exists())
 
   def test_contended_refresh_keeps_the_holders_lock(self):
     usage = {"status": "ok", "average_tokens": 2}
