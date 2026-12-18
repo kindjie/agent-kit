@@ -2225,6 +2225,24 @@ class RefreshConcurrencyTest(unittest.TestCase):
       AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
     self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
 
+  def test_a_stop_reaches_the_report_built_after_collection(self):
+    seen = []
+
+    def build(*args, **kwargs):  # the single-home Codex read runs here
+      AGENT_QUOTA.stop_reads()
+      seen.append(AGENT_QUOTA.READ_STOP.is_set())
+      return {}
+
+    stubs = dict(
+      codex_inventory=lambda: None,
+      collect_claude_homes=lambda *a: (None, {}),
+      collect_agy_homes=lambda *a: (None, {}),
+      build_document=build)
+    with patch.dict(self.globals, stubs):
+      AGENT_QUOTA.refresh_quota_report(self.args(), None, None)
+    self.assertEqual(seen, [True])
+    self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())
+
   def test_a_stop_with_no_refresh_running_changes_nothing(self):
     AGENT_QUOTA.stop_reads()  # as a live view closing while idle does
     self.assertFalse(AGENT_QUOTA.READ_STOP.is_set())

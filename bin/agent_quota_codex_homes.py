@@ -210,6 +210,19 @@ def refresh_quota_report(args, path=None, previous=None):
 
   Each provider waits on its own CLI, so all of them are read at once.
   """
+  global REFRESHES
+  with LANE_WORKERS_LOCK:
+    REFRESHES += 1
+  try:
+    return collect_quota_report(args, path, previous)
+  finally:
+    with LANE_WORKERS_LOCK:
+      REFRESHES -= 1
+      if not REFRESHES:
+        READ_STOP.clear()
+
+
+def collect_quota_report(args, path, previous):
   inventory = codex_inventory()
   collecting = inventory is not None and args.provider in {"all", "codex"}
   homes = load_registered_cache(path) if inventory and path is not None else {}
@@ -217,9 +230,6 @@ def refresh_quota_report(args, path=None, previous=None):
   lanes = inventory[1:] if collecting else []
   pool = ThreadPoolExecutor(max_workers=3)
   lane_pool = ThreadPoolExecutor(max_workers=LANE_PARALLEL)
-  global REFRESHES
-  with LANE_WORKERS_LOCK:
-    REFRESHES += 1
   try:
     claude_job = pool.submit(collect_claude_homes, args, path, options)
     agy_job = pool.submit(collect_agy_homes, args, path, options)
@@ -244,10 +254,6 @@ def refresh_quota_report(args, path=None, previous=None):
   finally:
     pool.shutdown()
     lane_pool.shutdown()
-    with LANE_WORKERS_LOCK:
-      REFRESHES -= 1
-      if not REFRESHES:
-        READ_STOP.clear()
   legacy = build_document(
     args.provider, Path(args.claude_file).expanduser(), args.claude_bin,
     args.claude_timeout, args.codex_bin, args.timeout, previous, **options)
