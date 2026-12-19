@@ -162,6 +162,42 @@ with unreadable or malformed unrelated records is marked `UNVERIFIED`
 (`authoritative: false` in JSON) because its dependent list may be incomplete.
 Run `lint` to diagnose graph errors after reconciling records from other clones.
 
+### Batch task writes
+
+Use `agent-task --agent ID batch [FILE|-]` to share the cost of locking,
+validation, committing and publishing across many writes. Omit the file or
+pass `-` to read standard input.
+
+```sh
+agent-task --agent helper batch <<'OPS'
+set T-0001 --priority P1
+set T-0002 --priority P2
+log T-0001 --to peer,other 'Start with issue #4'
+OPS
+```
+
+Write one command per UTF-8 line. Use the usual arguments for `set`, `log`,
+`check`, `uncheck`, `claim`, `release`, `close`, `status` and `link`.
+Blank lines are ignored. Shell-style quotes and escapes group text.
+There is no shell execution, expansion, comment syntax or line continuation.
+Supply the actor once on the batch. Give `set --known` and `--plan` their text
+inline because batch lines cannot request more input with `-`.
+
+The command parses the entire input before locking. Under the usual ordered
+locks it checks each operation against the results of previous lines in
+memory. For example, a claim can authorize the next line, and a release
+can revoke that authority. A refused operation identifies its line on
+stderr and leaves the batch unapplied. The usual single-command exit codes
+apply. Unread notices appear once per named task and remain unacknowledged.
+
+On success stdout has one result per operation, such as `3 log T-0001 ok`.
+The batch makes one task commit and publishes it once when push is enabled.
+A close that transfers open changelog records uses the existing paired
+journal with one commit per repository. The usual publication retries and
+partial-delivery rules apply. Exit 3 means the changes were committed
+locally. Check delivery and [sync](#publishing-records) without repeating
+the batch.
+
 ### Live task view
 
 ```sh

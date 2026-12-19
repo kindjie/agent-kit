@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import sys
 import textwrap
@@ -23,7 +24,7 @@ from agent_records_core import (
   duration, one_line, record_locks, require_agent, sync, unexpected_error,
   validate_root,
 )
-from agent_records_tasks import (alter_task, close_task, lint_tasks, new_task,
+from agent_records_tasks import (TaskPlan, lint_tasks, new_task,
                                  dependency_view, task_read, watch_task,
                                  SHOW_TAIL)
 
@@ -38,7 +39,7 @@ def positive_index(value):
   return number
 
 
-def parser():
+def parser(batch_line=False):
   details = (
     textwrap.fill("Formats: live T-NNNN-slug.md or "
                   "archive/T-NNNN-slug.md; key: value header, ## Known, "
@@ -83,14 +84,21 @@ def parser():
   sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
   def add(name, description, example):
-    command = sub.add_parser(name, description=textwrap.fill(
-                            description + " " + EXIT_TEXT),
-                          epilog=textwrap.fill("Example: " + example),
-                          formatter_class=argparse.RawDescriptionHelpFormatter)
+    command = sub.add_parser(
+      name, add_help=not batch_line,
+      description=textwrap.fill(description + " " + EXIT_TEXT),
+      epilog=textwrap.fill("Example: " + example),
+      formatter_class=argparse.RawDescriptionHelpFormatter)
     command.add_argument('--agent', default=argparse.SUPPRESS,
                          help='explicit actor ID; also accepted before command')
     return command
 
+  batch = add("batch", "Apply set, log, check, uncheck, claim, release, "
+              "close, status or link lines in order, one transaction. "
+              "Use shell quoting, one --agent for the whole batch.",
+              "agent-task --agent helper batch operations.txt")
+  batch.add_argument("file", nargs="?", default="-",
+                     help="UTF-8 command file, default - (stdin)")
   init = add("init", "Create or adopt a dedicated git records repository; "
              "writes marker, README and initial commit.",
              "agent-task init /path/to/tasks")
@@ -416,8 +424,57 @@ def parser():
   return p
 
 
+BATCH_COMMANDS = ("set", "log", "check", "uncheck", "claim", "release",
+                  "close", "status", "link")
+
+
+def validate_force(args):
+  if getattr(args, "force", None) is not None:
+    one_line(args.force, "force reason")
+    if not args.force.strip():
+      raise RecordsError("--force requires an owner instruction reason", 2)
+
+
+def batch_lines(filename):
+  try:
+    if filename == "-":
+      lines = sys.stdin.buffer.read().decode("utf-8")
+    else:
+      lines = Path(filename).read_text(encoding="utf-8")
+  except (OSError, UnicodeError) as exc:
+    raise RecordsError("cannot read batch: " + str(exc), 2) from exc
+  commands = parser(batch_line=True)
+  operations = []
+  for number, line in enumerate(lines.split("\n"), 1):
+    try:
+      words = shlex.split(line)
+      if not words:
+        continue
+      if words[0] not in BATCH_COMMANDS:
+        raise RecordsError("unsupported batch command: " + words[0], 2)
+      op = parse(commands, words)
+      if op.agent is not None:
+        raise RecordsError("put --agent on the batch command", 2)
+      if op.command == "set" and "-" in (op.known, op.plan):
+        raise RecordsError("batch cannot read section text from stdin", 2)
+      validate_force(op)
+      operations.append((number, op))
+    except SystemExit as exc:
+      raise RecordsError(f"batch line {number}: invalid arguments", 2) from exc
+    except (ValueError, RecordsError) as exc:
+      raise RecordsError(f"batch line {number}: {exc}", 2) from exc
+  if not operations:
+    raise RecordsError("batch has no commands", 2)
+  return operations
+
+
 def main():
   args = parse(parser())
+  batch = args.command == "batch"
+  if batch and args.unlocked:
+    raise RecordsError("batch requires records locks", 2)
+  operations = batch_lines(args.file) if batch else [(None, args)]
+  closes = [op for _, op in operations if op.command == "close"]
   dependency_read = args.command == "dependency" and args.action == "show"
   if args.command == "dependency":
     if dependency_read and (args.prerequisite or args.reason or args.force):
@@ -439,10 +496,7 @@ def main():
                                "interval")
       if args.interval < 0.1:
         raise RecordsError("interval must be at least 0.1 second", 2)
-  if getattr(args, "force", None) is not None:
-    one_line(args.force, "force reason")
-    if not args.force.strip():
-      raise RecordsError("--force requires an owner instruction reason", 2)
+  validate_force(args)
   cfg = config()
   if args.command == "init":
     refuse_pinned_init(cfg)
@@ -454,7 +508,7 @@ def main():
     raise RecordsError("tasks directory is not configured; run "
                        "agent-records init --default to set up a local "
                        "starter queue", 2)
-  if args.command in ("show", "close") or (
+  if closes or args.command == "show" or (
       args.command == "list" and args.with_changes):
     if changes is None:
       raise RecordsError("changelog directory is not configured", 2)
@@ -479,7 +533,7 @@ def main():
           dependency_read)
   agent = "reader" if read else require_agent(args.agent)
   roots_to_write = [] if read else [root]
-  if args.command == "close" and (args.transfer or args.by):
+  if any(op.transfer or op.by for op in closes):
     roots_to_write.append(changes)
   if args.command == "sync" and args.both:
     if changes is None:
@@ -487,28 +541,37 @@ def main():
     roots_to_write.append(changes)
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
-  inbox = pending = None
+  pending = {}
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,
                     auto_recover=args.command not in (
                       "recover", "requeue")) as authoritative:
-    if not read and getattr(args, "task", None):
-      # Unread messages for the writer, read before its own entry lands.
+    if not read:
       import agent_records_inbox as inbox
-      pending = inbox.before_write(root, args.task, agent)
+      for _, op in operations:
+        if getattr(op, "task", None) and op.task not in pending:
+          pending[op.task] = inbox.before_write(root, op.task, agent)
     try:
-      code = write_or_read(args, cfg, root, changes, agent, authoritative,
+      if batch:
+        plan = TaskPlan(root, changes)
+        for number, op in operations:
+          try:
+            plan.apply(op, agent, number)
+          except RecordsError as exc:
+            raise RecordsError(
+              f"batch line {number} ({op.command} {op.task}): {exc}",
+              exc.code) from exc
+        plan.commit(f"Batch {len(operations)} task operations", agent,
+                    push_policy(cfg, root, changes))
+        for number, op in operations:
+          print(number, op.command, op.task, "ok")
+        return 0
+      return write_or_read(args, cfg, root, changes, agent, authoritative,
                            dependency_read)
-    except BaseException:
-      if inbox:
-        # A refused or failed write still shows them, unacknowledged.
-        inbox.print_pending(pending)
-      raise
-    if inbox:
-      # Printing is not reading: stderr may be discarded or filtered, so
-      # only `agent-task unread` acknowledges.
-      inbox.print_pending(pending)
-  return code
+    finally:
+      # Even refused writes show pending messages. Only unread acknowledges.
+      for found in pending.values():
+        inbox.print_pending(found)
 
 
 def write_or_read(args, cfg, root, changes, agent, authoritative,
@@ -556,10 +619,10 @@ def write_or_read(args, cfg, root, changes, agent, authoritative,
       else:
         recover_single(root, keep=args.keep, discard=args.discard,
                        validator=lambda: lint_tasks(root, changes))
-  elif args.command == "close":
-    close_task(root, changes, args, agent, push_policy(cfg, root, changes))
   else:
-    alter_task(root, args, agent, push_policy(cfg, root, changes), changes)
+    plan = TaskPlan(root, changes)
+    operation = plan.apply(args, agent)
+    plan.commit(operation, agent, push_policy(cfg, root, changes))
   return 0
 
 

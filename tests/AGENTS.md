@@ -761,6 +761,12 @@ initialization, task claims, permissions, help, checklist corrections
 added-check marker text, invalid value markers, legacy ambiguous values,
 exact and ambiguous text lookup, non-empty correction reasons,
 closing and watch cursors.
+`test_agent_records_batch.py` exercises ordered multi-task writes through
+the CLI, including one commit and push to a local bare remote, file and
+stdin parsing, ownership changes, recipients, unread notices, related
+tasks, chained changelog transfers, dirty files, refusal and delivery
+failure. Run it with `python3 -B -m unittest tests.test_agent_records_batch`.
+
 `test_agent_records_arguments.py` covers accepted flag variants (`--last`,
 `events --json`), changelog `--agent` placement, precedence and `AGENT_ID`
 fallback, unchanged abbreviations, and the corrective errors for unknown

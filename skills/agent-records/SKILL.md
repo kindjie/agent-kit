@@ -74,6 +74,14 @@ explicitly.
   that entry in peer messages instead of copying the same narrative. Routine
   reads, waits and acknowledgments need no log entry. `status` moves between
   in-progress, in-review and blocked.
+- **Many writes:** `agent-task --agent ID batch [FILE|-]` reads one
+  shell-quoted `set`, `log`, `check`, `uncheck`, `claim`, `release`, `close`,
+  `status` or `link` command per line from a file or stdin. Give the actor
+  once and use inline text. Lines see earlier changes. A refusal reports
+  the line and applies none of the batch. Success prints one result per
+  line and commits once per affected repository. On exit 3, sync without
+  repeating the batch.
+  See [batch task writes](../../docs/records.md#batch-task-writes).
 - **Planning:** `dependency add TASK PREREQUISITE` declares a dependency;
   `dependency remove TASK PREREQUISITE` revokes it. `dependency show TASK`
   lists direct prerequisites and dependents with status. `next` skips tasks
