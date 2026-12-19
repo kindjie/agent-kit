@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from tests.agent_records_support import BIN, RecordsFixture
 
 
-class PublishTest(RecordsFixture):
+class PublishFixture(RecordsFixture):
   def setUp(self):
     super().setUp()
     self.init()
@@ -77,6 +77,9 @@ class PublishTest(RecordsFixture):
     self.env.update(REAL_GIT=shutil.which("git"), TRACE=str(self.trace),
                     PATH=str(self.base) + os.pathsep + self.env["PATH"])
 
+
+
+class PublishTest(PublishFixture):
   def test_stale_write_replays_mixed_writers_and_preserves_fetch_head(self):
     task = self.task("new", "--title", "Example")
     other = self.task("new", "--title", "Other")

@@ -56,6 +56,12 @@ class RecordsError(Exception):
     self.code = code
 
 
+class DirtyPath(RecordsError):
+  def __init__(self, relative, advice=""):
+    super().__init__(relative + " is dirty" + advice, 1)
+    self.relative = relative
+
+
 def now():
   return datetime.now().astimezone()
 
@@ -948,7 +954,7 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
     raise RecordsError("active git hook: " + hook, 2)
   dirty = dirty_paths(root, [".next-id", *changes])
   if dirty:
-    raise RecordsError(dirty[0] + " is dirty; commit or recover --discard", 1)
+    raise DirtyPath(dirty[0], "; commit or recover --discard")
   before_status = snapshot(root)
   warn_other_dirty(before_status, changes)
   paths = {p: {"pre": state_encode(file_bytes(root / p)),
@@ -1457,7 +1463,7 @@ def mutate_cross(tasks, changes, task_changes, change_changes, operation,
       raise RecordsError("active git hook: " + hook, 2)
     dirty = dirty_paths(root, [".next-id", *edits])
     if dirty:
-      raise RecordsError(dirty[0] + " is dirty", 1)
+      raise DirtyPath(dirty[0])
   ident = str(uuid.uuid4())
   journal = {"id": ident, "cross": True, "operation": operation,
              "agent": agent}

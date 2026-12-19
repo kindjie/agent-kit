@@ -14,7 +14,8 @@ from datetime import timedelta
 from pathlib import Path
 
 from agent_records_core import (
-  EXIT_TEXT, FORCE_TEXT, RecordsError, comma, config, directory, doctor,
+  DirtyPath, EXIT_TEXT, FORCE_TEXT, RecordsError, comma, config, directory,
+  doctor,
   duration, file_bytes, git, init_repo, joined, locks, machine, mutate,
   mutate_cross, now, one_line, parse_document, parse_time, pending_seconds,
   record_locks,
@@ -317,10 +318,13 @@ def task_files(root, archived=False):
 
 
 def task_path(root, ident, archived=True):
+  return find_task(task_files(root, archived), ident)
+
+
+def find_task(paths, ident):
   if not re.fullmatch(r"T-\d{4,}", ident):
     raise RecordsError("invalid task ID", 2)
-  matches = [p for p in task_files(root, archived)
-             if p.name.startswith(ident + "-")]
+  matches = [p for p in paths if p.name.startswith(ident + "-")]
   if len(matches) != 1:
     raise RecordsError("task not found or duplicate: " + ident, 1)
   return matches[0]
@@ -510,13 +514,14 @@ def new_task(root, args, agent, push, changes=None):
   print(ident)
 
 
-def associations(root, ident):
+def associations(root, ident, overrides=None):
   if root is None:
     raise RecordsError("changelog directory is not configured", 2)
   found = []
   for path in sorted((root / "entries").glob("*.md")) + sorted(
       (root / "mistakes").glob("*.md")):
-    fields, _, _ = parse_document(path.read_bytes())
+    raw = (overrides or {}).get(str(path.relative_to(root)))
+    fields, _, _ = parse_document(path.read_bytes() if raw is None else raw)
     if ident in comma(fields.get("tasks", "")):
       found.append((path, fields))
   return found
@@ -605,7 +610,8 @@ def close_refusal(ident, state, problems):
           "\n".join("- " + problem for problem in problems))
 
 
-def close_problems(fields, body, changes, ident, state, agent):
+def close_problems(fields, body, changes, ident, state, agent,
+                   overrides=None):
   """Return (open records, problems): every reason a done close would be
   refused, each with the command that clears it, so one refusal lists
   them all."""
@@ -651,14 +657,66 @@ def close_problems(fields, body, changes, ident, state, agent):
       problems.append("task is blocked on owner; run agent-task --agent " +
                       agent + " set " + task + " --blocked-on-owner no once "
                       "the owner has answered")
-  open_records = [(p, f) for p, f in associations(changes, ident)
+  open_records = [(p, f) for p, f in associations(changes, ident, overrides)
                   if f.get("status") not in ("closed", "mitigated", "resolved")]
   return open_records, problems
 
 
-def alter_task(root, args, agent, push, changes=None):
-  path = task_path(root, args.task)
-  fields, order, body = read_task(path)
+class TaskPlan:
+  """Proposed records under the ordered locks, including earlier operations."""
+
+  def __init__(self, root, changes):
+    self.root = root
+    self.changes = changes
+    self.tasks = {}
+    self.entries = {}
+    self.lines = {}
+    self.paths = {str(p.relative_to(root)): p for p in task_files(root, True)}
+
+  def load(self, ident, archived=True):
+    paths = (p for p in self.paths.values()
+             if archived or p.parent == self.root)
+    path = find_task(paths, ident)
+    raw = self.tasks.get(str(path.relative_to(self.root)))
+    return path, read_task(path, raw)
+
+  def apply(self, args, agent, line=None):
+    if args.command == "close":
+      operation, edits = close_task(self, args, agent)
+    else:
+      operation, edits = alter_task(self, args, agent)
+    if line is not None:
+      for key in edits:
+        self.lines.setdefault(key, line)
+      if args.command == "close":
+        for key in self.entries:
+          self.lines.setdefault(key, line)
+    for relative, data in edits.items():
+      if data is None:
+        self.paths.pop(relative, None)
+      else:
+        self.paths[relative] = self.root / relative
+    # The batch commands preserve IDs and dependencies, and link always
+    # edits both ends. After a full lint, recheck each changed document.
+    touched = set(edits) if self.tasks else None
+    self.tasks.update(edits)
+    validate_task_post(self.root, self.tasks, touched, self.paths)
+    return operation
+
+  def commit(self, operation, agent, push):
+    try:
+      mutate_cross(self.root, self.changes, self.tasks, self.entries,
+                   operation, agent, push)
+    except DirtyPath as exc:
+      if exc.relative not in self.lines:
+        raise
+      line = self.lines[exc.relative]
+      raise RecordsError(f"batch line {line}: {exc}", exc.code) from exc
+
+
+def alter_task(plan, args, agent):
+  root = plan.root
+  path, (fields, order, body) = plan.load(args.task)
   original = dict(fields)
   command = args.command
   force = getattr(args, "force", None)
@@ -967,8 +1025,7 @@ def alter_task(root, args, agent, push, changes=None):
       if not (args.reason or "").strip():
         raise RecordsError("--reason required", 2)
       if args.remove in comma(fields.get("related", "")):
-        other = task_path(root, args.remove)
-        ofields, oorder, obody = read_task(other)
+        other, (ofields, oorder, obody) = plan.load(args.remove)
         other_forced = False
         if ofields["status"] in LIVE:
           other_forced = permission(ofields, agent, command, force,
@@ -991,18 +1048,14 @@ def alter_task(root, args, agent, push, changes=None):
         edits = {
           str(path.relative_to(root)): put_task(fields, order, body),
           str(other.relative_to(root)): put_task(ofields, oorder, obody)}
-        validate_task_post(root, edits)
-        mutate(root, edits, "Unlink " + args.task, agent, push,
-               other=changes)
-        return
+        return "Unlink " + args.task, edits
       if not any(x.split(":", 1)[-1] == args.remove for x in links):
         raise RecordsError("link not found", 1)
       links = [x for x in links if x.split(":", 1)[-1] != args.remove]
     elif args.related:
       if args.related == args.task:
         raise RecordsError("task cannot relate to itself", 2)
-      other = task_path(root, args.related)
-      ofields, oorder, obody = read_task(other)
+      other, (ofields, oorder, obody) = plan.load(args.related)
       other_forced = False
       if ofields["status"] in LIVE:
         other_forced = permission(ofields, agent, command, force,
@@ -1023,10 +1076,7 @@ def alter_task(root, args, agent, push, changes=None):
       edits = {str(path.relative_to(root)): put_task(fields, order, body),
                str(other.relative_to(root)):
                put_task(ofields, oorder, obody)}
-      validate_task_post(root, edits)
-      mutate(root, edits, "Link " + args.task, agent, push,
-             other=changes)
-      return
+      return "Link " + args.task, edits
     fields["links"] = joined(links)
     body = append_log(body, agent, "Updated links" +
                       (": " + args.reason if args.reason else ""))
@@ -1070,14 +1120,12 @@ def alter_task(root, args, agent, push, changes=None):
   edits = {relative: None} if command == "reopen" else {}
   target = path.name if command == "reopen" else relative
   edits[target] = put_task(fields, order, body)
-  validate_task_post(root, edits)
-  mutate(root, edits, command.capitalize() + " " + args.task, agent, push,
-         other=changes)
+  return command.capitalize() + " " + args.task, edits
 
 
-def close_task(root, changes, args, agent, push):
-  path = task_path(root, args.task)
-  fields, order, body = read_task(path)
+def close_task(plan, args, agent):
+  root, changes = plan.root, plan.changes
+  path, (fields, order, body) = plan.load(args.task)
   if fields["status"] in CLOSED:
     raise RecordsError("task is already closed", 1)
   if args.state not in CLOSED:
@@ -1099,8 +1147,8 @@ def close_task(root, changes, args, agent, push):
     problems.append(str(exc))
   if args.force and not overridden and not problems:
     raise RecordsError("--force does not apply to this action", 2)
-  open_records, readiness = close_problems(fields, body, changes,
-                                          args.task, args.state, agent)
+  open_records, readiness = close_problems(
+    fields, body, changes, args.task, args.state, agent, plan.entries)
   problems.extend(readiness)
   target_id = args.transfer or args.by
   if open_records and args.state == "done" and not args.transfer:
@@ -1123,26 +1171,26 @@ def close_task(root, changes, args, agent, push):
   if open_records and not target_id:
     raise RecordsError("open records require --transfer or closure", 1)
   task_edits = {}
-  change_edits = {}
   if target_id:
     if target_id == args.task:
       raise RecordsError("cannot transfer to same task", 2)
-    target_path = task_path(root, target_id, archived=False)
-    target, target_order, target_body = read_task(target_path)
+    target_path, (target, target_order, target_body) = plan.load(
+      target_id, archived=False)
     if target["status"] in CLOSED:
       raise RecordsError("transfer target is archived", 1)
     transferred = []
     from agent_records_changelog import ENTRY_ORDER, MISTAKE_ORDER
     for record_path, record in open_records:
+      relative = str(record_path.relative_to(changes))
+      raw = plan.entries.get(relative)
       record_fields, record_order, record_body = parse_document(
-        record_path.read_bytes())
+        record_path.read_bytes() if raw is None else raw)
       record_fields["tasks"] = joined(
         target_id if value == args.task else value
         for value in comma(record_fields.get("tasks", "")))
-      relative = str(record_path.relative_to(changes))
       canonical = (ENTRY_ORDER if record_path.parent.name == "entries"
                    else MISTAKE_ORDER)
-      change_edits[relative] = render_document(
+      plan.entries[relative] = render_document(
         record_fields, list(canonical) + [k for k in record_order
                                           if k not in canonical], record_body)
       transferred.append(relative)
@@ -1168,9 +1216,7 @@ def close_task(root, changes, args, agent, push):
     body = forced(body, agent, args.force)
   task_edits[str(path.relative_to(root))] = None
   task_edits["archive/" + path.name] = put_task(fields, order, body)
-  validate_task_post(root, task_edits)
-  mutate_cross(root, changes, task_edits, change_edits,
-               "Close " + args.task, agent, push)
+  return "Close " + args.task, task_edits
 
 
 def format_task(fields):
@@ -1370,33 +1416,36 @@ def watch_task(root, changes, args):
     time.sleep(min(interval, deadline - time.monotonic()))
 
 
-def validate_task_post(root, edits):
-  errors = lint_tasks(root, overrides=edits)
+def validate_task_post(root, edits, touched=None, paths=None):
+  errors = lint_tasks(root, overrides=edits, touched=touched, paths=paths)
   if errors:
     raise RecordsError("task post-state fails lint: " +
                        "; ".join(errors), 1)
 
 
-def lint_tasks(root, changes=None, overrides=None):
+def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None):
   overrides = overrides or {}
-  errors = lint_layout(root, "tasks")
+  errors = lint_layout(root, "tasks") if touched is None else []
   highest = 0
   graph = {}
-  paths = {p.relative_to(root).as_posix(): p
-           for p in task_files(root, True)}
-  for relative, data in overrides.items():
-    if relative == ".next-id":
-      continue
-    if data is None:
-      paths.pop(relative, None)
-    else:
-      paths[relative] = root / relative
+  if paths is None:
+    paths = {p.relative_to(root).as_posix(): p
+             for p in task_files(root, True)}
+    for relative, data in overrides.items():
+      if relative == ".next-id":
+        continue
+      if data is None:
+        paths.pop(relative, None)
+      else:
+        paths[relative] = root / relative
   virtual = list(paths.values())
   def read_current(path):
     relative = path.relative_to(root).as_posix()
     return read_task(path, overrides.get(relative))
 
-  for path in sorted(virtual):
+  check = virtual if touched is None else [
+    paths[key] for key in touched if key in paths]
+  for path in sorted(check):
     try:
       fields, _, body = read_current(path)
       for key in ORDER:
@@ -1499,6 +1548,8 @@ def lint_tasks(root, changes=None, overrides=None):
           errors.append(str(path) + ": missing related task")
     except (RecordsError, KeyError) as exc:
       errors.append(str(path) + ": " + str(exc))
+  if touched is not None:
+    return errors
   # Iterative traversal keeps long dependency chains independent of recursion.
   visited = set()
   active = set()
