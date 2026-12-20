@@ -20,7 +20,7 @@ import time
 import traceback
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -553,7 +553,7 @@ def init_repo(root, kind, adopt=False, allow=()):
       hook = active_hook(work)
       if hook:
         raise RecordsError("active git hook: " + hook, 2)
-    (work / ".records.lock").touch(mode=0o600, exist_ok=True)
+    provision_locks(work)
     marker = {"kind": kind, "allow": list(allow)}
     atomic(work / ".agent-records", (json.dumps(marker) + "\n").encode())
     ignores = (".records.lock", ".records-journal.json", ".records-tmp-*")
@@ -652,76 +652,120 @@ def active_hook(root):
   return None
 
 
+def intent_path(root):
+  # Keep local coordination out of the worktree, including on old stores
+  # whose tracked .gitignore knows only about the main lock.
+  directory = root / ".git"
+  if not directory.is_dir():
+    directory = git_path(root, ".")
+  return directory / "records.write-intent"
+
+
+def provision_locks(root):
+  for path in (root / ".records.lock", intent_path(root)):
+    path.touch(mode=0o600, exist_ok=True)
+
+
+def open_lock(path, write, stack):
+  flags = os.O_RDWR | os.O_CREAT if write else os.O_RDONLY | os.O_NONBLOCK
+  fd = os.open(path, flags, 0o600)
+  stack.callback(os.close, fd)
+  if not stat.S_ISREG(os.fstat(fd).st_mode):
+    raise OSError("records lock is not a regular file: " + str(path))
+  return fd
+
+
+def acquire_lock(fd, mode, deadline, path):
+  while True:
+    try:
+      fcntl.flock(fd, mode | fcntl.LOCK_NB)
+      return
+    except BlockingIOError:
+      remaining = deadline - time.monotonic()
+      if remaining > 0:
+        time.sleep(min(0.05, remaining))
+        continue
+      os.lseek(fd, 0, os.SEEK_SET)
+      holder = os.read(fd, 4096).decode(errors="replace").strip()
+      message = "lock held by "
+      try:
+        info = json.loads(holder)
+        held_for = int((now() - parse_time(
+          info["started"])).total_seconds())
+        pid = int(info["pid"])
+        if pid <= 0:
+          raise ValueError("invalid lock pid")
+        holder = (str(pid) + " " + info["agent"] + " " +
+                  info["operation"] + " for " + str(held_for) + "s")
+        try:
+          os.kill(pid, 0)
+        except ProcessLookupError:
+          message = "lock held; last writer "
+        except PermissionError:
+          pass
+      except (ValueError, KeyError, TypeError, RecordsError):
+        holder = holder or "another reader or writer"
+      raise RecordsError(str(path) + ": " + message + holder + "; retry", 1)
+
+
 @contextmanager
 def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
           unlocked=False):
   held = []
-  token = None
-  try:
+  with ExitStack() as lifetime:
     for root in roots:
       if root is None:
         continue
-      path = root / ".records.lock"
-      try:
-        flags = (os.O_RDWR | os.O_CREAT if root in writes else
-                 os.O_RDONLY | os.O_NONBLOCK)
-        fd = os.open(path, flags, 0o600)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-          os.close(fd)
-          raise OSError("records lock is not a regular file: " + str(path))
-      except OSError as exc:
-        if unlocked and root not in writes:
-          yield False
-          return
-        raise RecordsError("cannot open lock; run doctor to provision missing "
-                           "locks, or check records directory access: " +
-                           str(exc), 1)
-      mode = fcntl.LOCK_EX if root in writes else fcntl.LOCK_SH
-      deadline = time.monotonic() + wait
-      while True:
+      write = root in writes
+      mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+      # In caller order (tasks, then changes), take intent then main per
+      # root. Readers drop intent immediately after joining the snapshot.
+      # A writer can then close admission while existing readers drain.
+      with ExitStack() as admission:
         try:
-          fcntl.flock(fd, mode | fcntl.LOCK_NB)
-          break
-        except BlockingIOError:
-          if time.monotonic() >= deadline:
-            os.lseek(fd, 0, os.SEEK_SET)
-            holder = os.read(fd, 4096).decode(errors="replace").strip()
-            os.close(fd)
-            message = "lock held by "
-            try:
-              info = json.loads(holder)
-              held_for = int((now() - parse_time(
-                info["started"])).total_seconds())
-              pid = int(info["pid"])
-              if pid <= 0:
-                raise ValueError("invalid lock pid")
-              holder = (str(pid) + " " + info["agent"] + " " +
-                        info["operation"] + " for " + str(held_for) + "s")
-              try:
-                os.kill(pid, 0)
-              except ProcessLookupError:
-                message = "lock held; last writer "
-              except PermissionError:
-                pass
-            except (ValueError, KeyError, TypeError, RecordsError):
-              holder = holder or "another reader or writer"
-            raise RecordsError(message + holder + "; retry", 1)
-          time.sleep(min(0.05, deadline - time.monotonic()))
-      if root in writes:
+          fd = open_lock(root / ".records.lock", write, lifetime)
+          try:
+            intent = intent_path(root)
+            gate = open_lock(intent, write,
+                             lifetime if write else admission)
+          except FileNotFoundError:
+            if write:
+              raise
+            # Legacy store: the first writer creates the gate. This
+            # already-started reader still contends on the main lock.
+            gate = None
+        except (OSError, RecordsError) as exc:
+          if unlocked and not write:
+            yield False
+            return
+          raise RecordsError("cannot open lock; run doctor to provision missing "
+                             "locks, or check records directory access: " +
+                             str(exc), 1)
+        deadline = time.monotonic() + wait
+        if gate is not None:
+          acquire_lock(gate, mode, deadline, intent)
+        if write:
+          held.append(gate)
+          info = (json.dumps({"pid": os.getpid(), "agent": agent,
+                              "operation": operation,
+                              "started": stamp()}) + "\n").encode()
+          os.ftruncate(gate, 0)
+          os.write(gate, info)
+        acquire_lock(fd, mode, deadline, root / ".records.lock")
+      if write:
         os.ftruncate(fd, 0)
-        os.write(fd, (json.dumps({"pid": os.getpid(), "agent": agent,
-                                  "operation": operation,
-                                  "started": stamp()}) + "\n").encode())
+        os.write(fd, info)
         os.fsync(fd)
       held.append(fd)
+    # A Git descendant may keep a duplicate open. Explicitly unlock on
+    # normal unwinding, while preserving inheritance if this process dies.
+    for fd in held:
+      lifetime.callback(fcntl.flock, fd, fcntl.LOCK_UN)
     token = HELD_LOCKS.set(HELD_LOCKS.get() + tuple(held))
-    yield True
-  finally:
-    if token is not None:
+    try:
+      yield True
+    finally:
       HELD_LOCKS.reset(token)
-    for fd in reversed(held):
-      fcntl.flock(fd, fcntl.LOCK_UN)
-      os.close(fd)
 
 
 def status(root):
@@ -1648,7 +1692,7 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
   ordered = ([root, other] if kind == "tasks" else [other, root])
   for path in ordered:
     if path:
-      (path / ".records.lock").touch(mode=0o600, exist_ok=True)
+      provision_locks(path)
   with locks(ordered, [root], wait, "doctor", "probe"):
     if any(read_journal(path) for path in ordered if path):
       raise RecordsError("pending journal needs recovery", 5)

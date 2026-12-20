@@ -744,6 +744,10 @@ subagent/compact hook suppression, bell deduplication, dead-pane/dashboard
 exclusion, and real isolated tmux publication. Speech tests isolate mute and
 backend state; real tmux verifies bells despite captured stdout.
 
+Run `python3 -B -m unittest tests.test_agent_records_locks` for writer
+progress under overlapping snapshots, bounded admission across both roots,
+and read-only compatibility and doctor provisioning on older stores.
+
 Run the records suites from the repository root:
 
 ```bash

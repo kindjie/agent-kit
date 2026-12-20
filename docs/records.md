@@ -91,7 +91,13 @@ agent-changelog doctor
 paths need a repeated `--allow PATH`; the marker records these exceptions.
 Writers need both roots writable in an agent sandbox, including Git metadata,
 lock and journal files. Readers open existing lock files read-only. `init`
-creates them; run `doctor` after cloning records to provision missing locks.
+creates them. Run `doctor` after cloning records to provision missing locks.
+Each store has a main `.records.lock` and a local `records.write-intent`
+in its Git directory. A writer closes admission while existing readers
+finish. Readers share the admission lock only while acquiring the main
+lock. Both steps share one wait budget per store, tasks before changelog.
+On older stores the first writer creates the admission file automatically.
+Readers running older code bypass admission until they restart.
 `doctor` probes writability and tests git signing in a
 temporary repository. It may open a signing prompt. The commands respect
 the repository's signing settings and hooks; an executable commit or push
