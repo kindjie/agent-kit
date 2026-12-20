@@ -683,6 +683,17 @@ including for `sync`. Set it per directory with, for example,
 `"push": {"changelog": true}` to publish changelog records and keep tasks
 local. The records lock covers publication, so readers can wait behind it.
 
+Ordinary task writes validate the edited documents, follow their dependency
+chains and validate those tasks too. They check related links and verify
+IDs and the allocation counter across live and archived filenames.
+A push of one fresh mutation checks its changed
+records, including task links on changelog entries. Unrelated malformed
+documents can therefore go unnoticed during a write. Use each store's
+`lint` or `doctor` for a full audit. Pending earlier commits trigger full
+validation of the publishing store. Sync, two-store publication and stale
+push reconciliation check the complete configured views. These paths can
+still hold the lock for a full scan and network delays.
+
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
 fetched tip and validates the result before retrying. If only one side
@@ -794,5 +805,6 @@ Mutations retain automatic recovery before applying their own transaction.
 A live writer may still hold a lock: readers wait up to `--wait` rather than
 inspect its in-flight transaction. Do not delete its lock or launch competing
 recovery operations. `doctor` and explicit recovery are mutating operations.
-If a wait reports `last writer`, that process has exited; a shared reader may
-still hold the lock.
+Timeout diagnostics ignore a recorded writer whose PID has exited. A shared
+reader or an inherited descriptor can still hold the lock. The presence of
+writer metadata alone does not establish ownership.

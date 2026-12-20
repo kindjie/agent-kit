@@ -687,7 +687,6 @@ def acquire_lock(fd, mode, deadline, path):
         continue
       os.lseek(fd, 0, os.SEEK_SET)
       holder = os.read(fd, 4096).decode(errors="replace").strip()
-      message = "lock held by "
       try:
         info = json.loads(holder)
         held_for = int((now() - parse_time(
@@ -695,17 +694,17 @@ def acquire_lock(fd, mode, deadline, path):
         pid = int(info["pid"])
         if pid <= 0:
           raise ValueError("invalid lock pid")
-        holder = (str(pid) + " " + info["agent"] + " " +
-                  info["operation"] + " for " + str(held_for) + "s")
-        try:
-          os.kill(pid, 0)
-        except ProcessLookupError:
-          message = "lock held; last writer "
-        except PermissionError:
-          pass
-      except (ValueError, KeyError, TypeError, RecordsError):
-        holder = holder or "another reader or writer"
-      raise RecordsError(str(path) + ": " + message + holder + "; retry", 1)
+        holder = ("recorded writer " + str(pid) + " " + info["agent"] + " " +
+                  info["operation"] + " started " + str(held_for) + "s ago")
+        os.kill(pid, 0)
+      except PermissionError:
+        pass
+      except (ProcessLookupError, OverflowError, ValueError, KeyError,
+              TypeError, RecordsError):
+        # Both files can still describe a previous exclusive holder
+        # while readers (or an inherited descriptor) block admission.
+        holder = "another reader or writer"
+      raise RecordsError(f"{path}: lock held; {holder}; retry", 1)
 
 
 @contextmanager
@@ -1043,7 +1042,7 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
   if push_enabled(push, root):
     from agent_records_publish import publish
     publish(root, other, push, operation, ident, git_timeout, push_timeout,
-            agent=agent)
+            agent=agent, touched=set(changes))
 
 
 def log_line_time(line):

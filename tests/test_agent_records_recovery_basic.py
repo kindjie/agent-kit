@@ -393,16 +393,18 @@ with open(sys.argv[1], 'r+b') as stream:
     process = subprocess.Popen(
       [sys.executable, "-c", script, str(self.tasks / ".records.lock")],
       cwd=self.base, env=self.env, stdout=subprocess.PIPE, text=True)
-    self.assertEqual(process.stdout.readline().strip(), "READY")
-    result = subprocess.run(
-      [sys.executable, str(BIN / "agent-task"), "--wait", "0.1", "list"],
-      env=self.env, cwd=self.base, capture_output=True, text=True)
-    self.assertEqual(result.returncode, 1, result.stderr)
-    self.assertRegex(result.stderr, "lock held by " + str(process.pid) +
-                     r" holder test for \d+s; retry")
-    process.kill()
-    process.wait(timeout=2)
-    process.stdout.close()
+    try:
+      self.assertEqual(process.stdout.readline().strip(), "READY")
+      result = subprocess.run(
+        [sys.executable, str(BIN / "agent-task"), "--wait", "0.1", "list"],
+        env=self.env, cwd=self.base, capture_output=True, text=True)
+      self.assertEqual(result.returncode, 1, result.stderr)
+      self.assertRegex(result.stderr, "recorded writer " + str(process.pid) +
+                       r" holder test started \d+s ago; retry")
+    finally:
+      process.kill()
+      process.wait(timeout=2)
+      process.stdout.close()
     lock = self.tasks / ".records.lock"
     lock.chmod(0)
     try:
@@ -412,7 +414,7 @@ with open(sys.argv[1], 'r+b') as stream:
     finally:
       lock.chmod(0o600)
 
-  def test_shared_reader_wait_reports_last_writer(self):
+  def test_shared_reader_wait_ignores_dead_writer(self):
     self.init()
     lock = self.tasks / ".records.lock"
     writer = """
@@ -444,8 +446,8 @@ with open(sys.argv[1], 'rb') as stream:
          "--agent", "agent-a", "new", "--title", "Blocked"],
         env=self.env, cwd=self.base, capture_output=True, text=True)
       self.assertEqual(result.returncode, 1, result.stderr)
-      self.assertIn("last writer", result.stderr)
-      self.assertIn("old-writer write", result.stderr)
+      self.assertIn("lock held", result.stderr)
+      self.assertNotIn("old-writer", result.stderr)
     finally:
       process.kill()
       process.wait(timeout=2)

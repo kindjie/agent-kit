@@ -748,6 +748,11 @@ Run `python3 -B -m unittest tests.test_agent_records_locks` for writer
 progress under overlapping snapshots, bounded admission across both roots,
 and read-only compatibility and doctor provisioning on older stores.
 
+Run `python3 -B -m unittest tests.test_agent_records_publish.ScopedWriteTest`
+for scoped task and changelog writes, dependency traversal, pending commits
+and full audits. The recovery suite checks both live and dead writer
+diagnostics in `tests.test_agent_records_recovery_basic`.
+
 Run the records suites from the repository root:
 
 ```bash

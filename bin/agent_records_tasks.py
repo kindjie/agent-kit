@@ -508,7 +508,7 @@ def new_task(root, args, agent, push, changes=None):
                     else "Created task")
   edits = {relative: put_task(fields, ORDER, body),
            ".next-id": (str(number + 1) + "\n").encode()}
-  validate_task_post(root, edits)
+  validate_task_post(root, edits, set(edits))
   mutate(root, edits,
          "Create " + ident, agent, push, other=changes)
   print(ident)
@@ -696,11 +696,11 @@ class TaskPlan:
         self.paths.pop(relative, None)
       else:
         self.paths[relative] = self.root / relative
-    # The batch commands preserve IDs and dependencies, and link always
-    # edits both ends. After a full lint, recheck each changed document.
-    touched = set(edits) if self.tasks else None
+    # No Git changes between lines. Check tracked layout once per plan.
+    first = not self.tasks
     self.tasks.update(edits)
-    validate_task_post(self.root, self.tasks, touched, self.paths)
+    validate_task_post(self.root, self.tasks, set(edits), self.paths,
+                       check_layout=first)
     return operation
 
   def commit(self, operation, agent, push):
@@ -1416,16 +1416,18 @@ def watch_task(root, changes, args):
     time.sleep(min(interval, deadline - time.monotonic()))
 
 
-def validate_task_post(root, edits, touched=None, paths=None):
-  errors = lint_tasks(root, overrides=edits, touched=touched, paths=paths)
+def validate_task_post(root, edits, touched, paths=None, *, check_layout=True):
+  errors = lint_tasks(root, overrides=edits, touched=touched, paths=paths,
+                      check_layout=check_layout)
   if errors:
     raise RecordsError("task post-state fails lint: " +
                        "; ".join(errors), 1)
 
 
-def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None):
+def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
+               *, check_layout=True):
   overrides = overrides or {}
-  errors = lint_layout(root, "tasks") if touched is None else []
+  errors = lint_layout(root, "tasks") if check_layout else []
   highest = 0
   graph = {}
   if paths is None:
@@ -1438,23 +1440,39 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None):
         paths.pop(relative, None)
       else:
         paths[relative] = root / relative
-  virtual = list(paths.values())
+  # Index filenames without opening unrelated documents. Check global
+  # allocation invariants even on a single append.
+  by_id = {}
+  for path in paths.values():
+    ident = "-".join(path.name.split("-", 2)[:2])
+    if ident in by_id:
+      errors.append(str(path) + ": duplicate task ID " + ident +
+                    ". See docs/records.md to renumber the local task.")
+    by_id[ident] = path
+    highest = max(highest, int(ident[2:]))
+
   def read_current(path):
     relative = path.relative_to(root).as_posix()
     return read_task(path, overrides.get(relative))
 
-  check = virtual if touched is None else [
-    paths[key] for key in touched if key in paths]
-  for path in sorted(check):
+  check = sorted(paths.values() if touched is None else
+                 (paths[key] for key in touched if key in paths))
+  queued = set(check)
+  # Follow dependencies iteratively, including through archived tasks.
+  # Any new cycle must be reachable from an edited task.
+  for path in check:
     try:
       fields, _, body = read_current(path)
       for key in ORDER:
         if key not in fields and key not in OPTIONAL:
           errors.append(str(path) + ": missing " + key)
-      if fields["id"] in graph:
-        errors.append(str(path) + ": duplicate task ID " + fields["id"] +
-                      ". See docs/records.md to renumber the local task.")
-      graph[fields["id"]] = dependency_ids(fields.get("depends-on", ""))
+      dependencies = dependency_ids(fields.get("depends-on", ""))
+      graph[fields["id"]] = dependencies
+      for dependency in dependencies:
+        target = by_id.get(dependency)
+        if target and target not in queued:
+          queued.add(target)
+          check.append(target)
       read_estimates(fields.get("estimates", ""))
       helper_models = read_helper_models(fields.get("helper-models", ""))
       if set(helper_models) - set(comma(fields.get("helpers", ""))):
@@ -1467,7 +1485,6 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None):
           errors.append(str(path) + ": execution model also marked unknown")
       if fields.get("storypoints", "") not in ("",) + STORYPOINTS:
         errors.append(str(path) + ": invalid storypoints")
-      highest = max(highest, int(fields["id"][2:]))
       if fields.get("status") not in LIVE + CLOSED:
         errors.append(str(path) + ": invalid status")
       if fields["status"] in CLOSED and path.parent.name != "archive":
@@ -1537,19 +1554,15 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None):
             errors.append(str(path) + ": invalid log timestamp")
       for related in comma(fields.get("related", "")):
         try:
-          matches = [p for p in virtual
-                     if p.name.startswith(related + "-")]
-          if len(matches) != 1:
+          if related not in by_id:
             raise RecordsError("missing related task", 1)
-          other, _, _ = read_current(matches[0])
+          other, _, _ = read_current(by_id[related])
           if fields["id"] not in comma(other.get("related", "")):
             errors.append(str(path) + ": asymmetric related")
         except RecordsError:
           errors.append(str(path) + ": missing related task")
     except (RecordsError, KeyError) as exc:
       errors.append(str(path) + ": " + str(exc))
-  if touched is not None:
-    return errors
   # Iterative traversal keeps long dependency chains independent of recursion.
   visited = set()
   active = set()
