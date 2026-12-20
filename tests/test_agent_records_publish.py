@@ -778,3 +778,60 @@ fi
                                             "HEAD:T-0001-example.md"))
         self.assertEqual(self.git(self.tasks, "show", "HEAD:T-0001-example.md")
                          .count("saved "), number + 1)
+
+
+class ScopedWriteTest(PublishFixture):
+  def damage(self, root, name, old, new):
+    path = root / name
+    text = path.read_text()
+    self.assertIn(old, text)
+    path.write_text(text.replace(old, new, 1))
+    self.git(root, "commit", "-qam", "Fixture damage")
+
+  def test_log_skips_unrelated_task_but_sync_and_lint_check_all(self):
+    task = self.task("new", "--title", "Example")
+    self.task("new", "--title", "Other")
+    self.damage(self.tasks, "T-0002-other.md", "priority: unset",
+                "priority: broken")
+    remote, _ = self.pair(self.tasks)
+    self.policy()
+    self.task("log", task, "small write")
+    self.assertIn("small write", self.git(
+      remote, "show", "HEAD:T-0001-example.md"))
+    self.assertIn("invalid priority", self.task("lint", code=1))
+    self.assertIn("invalid priority", self.failure("sync", code=5))
+
+  def test_changelog_publish_checks_only_changed_records_and_links(self):
+    task = self.task("new", "--title", "Example")
+    old = self.entry(task)
+    self.damage(self.changes, old, "kind: scratch", "kind: invalid")
+    remote, _ = self.pair(self.changes)
+    self.policy({"changelog": True})
+    new = self.entry(task, "another")
+    self.assertIn(task, self.git(remote, "show", "HEAD:" + new))
+    self.assertIn("invalid kind", self.run_cmd("agent-changelog", "lint",
+                                               code=1))
+
+  def test_pending_invalid_commit_cannot_ride_next_push(self):
+    task = self.task("new", "--title", "Example")
+    self.task("new", "--title", "Other")
+    remote, _ = self.pair(self.tasks)
+    before = self.git(remote, "rev-parse", "HEAD")
+    self.damage(self.tasks, "T-0002-other.md", "priority: unset",
+                "priority: broken")
+    self.policy()
+    self.assertIn("invalid priority", self.failure("log", task, "pending"))
+    self.assertEqual(before, self.git(remote, "rev-parse", "HEAD"))
+    self.assertIn("pending", self.git(self.tasks, "show",
+                                      "HEAD:T-0001-example.md"))
+
+  def test_scoped_log_follows_transitive_dependencies_before_commit(self):
+    first = self.task("new", "--title", "First")
+    second = self.task("new", "--title", "Second", "--depends-on", first)
+    third = self.task("new", "--title", "Third", "--depends-on", second)
+    self.damage(self.tasks, "T-0001-first.md", "depends-on: ",
+                "depends-on: " + third)
+    before = self.git(self.tasks, "rev-parse", "HEAD")
+    self.assertIn("dependency cycle",
+                  self.failure("log", third, "bad", code=1))
+    self.assertEqual(before, self.git(self.tasks, "rev-parse", "HEAD"))

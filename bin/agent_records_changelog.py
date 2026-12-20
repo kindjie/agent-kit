@@ -407,7 +407,7 @@ def migrate(root, args, agent, push, tasks_root=None):
            other=tasks_root)
 
 
-def lint_records(root, tasks_root=None):
+def lint_records(root, tasks_root=None, touched=None):
   errors = lint_layout(root, "changelog")
   if tasks_root:
     from agent_records_tasks import CLOSED, read_task, task_files
@@ -416,8 +416,12 @@ def lint_records(root, tasks_root=None):
       ident = "-".join(path.name.split("-", 2)[:2])
       # As in task_path(), only a unique filename can resolve a link.
       task_paths[ident] = None if ident in task_paths else path
-  for path in sorted((root / "entries").glob("*.md")) + sorted(
-      (root / "mistakes").glob("*.md")):
+  if touched is None:
+    paths = sorted((root / "entries").glob("*.md")) + sorted(
+      (root / "mistakes").glob("*.md"))
+  else:
+    paths = [root / name for name in sorted(touched)]
+  for path in paths:
     try:
       fields, _, _ = read_record(path)
       mistake = path.parent.name == "mistakes"

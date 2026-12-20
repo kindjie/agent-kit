@@ -316,7 +316,7 @@ def candidate(stack, root, kind, head, tip, timeout, requeue=None):
   return work
 
 
-def validate(views, only=None):
+def validate(views, only=None, touched=None):
   from agent_records_changelog import lint_records
   from agent_records_tasks import lint_tasks
 
@@ -325,9 +325,9 @@ def validate(views, only=None):
   for kind, root in views.items():
     read_marker(root, kind, code=5)
   if tasks and only != "changelog":
-    errors.extend(lint_tasks(tasks, changes))
+    errors.extend(lint_tasks(tasks, changes, touched=touched))
   if changes and only != "tasks":
-    errors.extend(lint_records(changes, tasks))
+    errors.extend(lint_records(changes, tasks, touched=touched))
   if errors:
     if any("open record names archived task" in msg or
            ": missing task " in msg for msg in errors):
@@ -425,7 +425,8 @@ class Publication:
 
 
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
-            push_timeout=PUSH_TIMEOUT, cross=False, requeue=None, agent=None):
+            push_timeout=PUSH_TIMEOUT, cross=False, requeue=None, agent=None,
+            touched=None):
   """Sync or publish once, reconciling at most one stale push per side."""
   syncing = operation is None
   sides = []
@@ -454,7 +455,16 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
       if (not cross and kind == "tasks" and sides[0].enabled and other and
           push_enabled(push, other)):
         check_changelog_first(sides[0], other)
-      validate(views, None if syncing or cross else kind)
+      if syncing or cross:
+        validate(views)
+      else:
+        # Only narrow a single fresh mutation. Pending local commits
+        # may include manual edits outside this transaction's paths.
+        side = sides[0]
+        if touched is not None and oid(root, side.head + "^") != oid(
+            root, side.target.tracking):
+          touched = None
+        validate(views, kind, touched)
       # A cross-directory operation must be ready on both sides before
       # publishing either. There is no atomic push across repositories.
       for side in active:
