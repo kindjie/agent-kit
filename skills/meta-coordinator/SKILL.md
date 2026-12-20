@@ -3,10 +3,11 @@ name: meta-coordinator
 description: >-
   Runs a long multi-lane effort from a main session that spends little
   itself and launches bounded coordinators with fresh contexts. Use when
-  asked to act as meta-coordinator, when a coordinating session's context
-  has grown large or a phase ends, before launching or briefing a bounded
-  coordinator, when answering its hand-ups, and when writing a state note
-  or handing over to a fresh main session.
+  asked to act as meta-coordinator, when a phase ends (launch the next
+  bounded coordinator), before launching or briefing a bounded
+  coordinator, when answering its hand-ups, when writing a state note,
+  and when the main session's own context has grown large enough to hand
+  over to a fresh main session.
 ---
 
 # Meta-coordinator
@@ -109,6 +110,14 @@ After each coordinator or lane run, record wall time, hand-ups and response
 times, refusals, mistakes and gaps in the brief. Do the same for your own
 work before handover. Use repeated findings to revise the template.
 
+## At a phase boundary
+
+A phase ends when a coordinator's outcome lands or the plan changes.
+Rewrite the state note, then launch the next bounded coordinator for
+the top item yourself, as in "Before launching a coordinator", and keep
+going. A phase boundary is not a reason to hand over the main session
+or to wait for the owner.
+
 ## The state note
 
 One file, rewritten at each phase boundary, with a pointer on the task
@@ -117,9 +126,10 @@ page or two. Write for a successor who has none of your context.
 
 ## Handing over to a fresh main session
 
-Hand over while no coordinator is running if you can. A coordinator
-you launched may stop when your session ends, and it addresses its
-hand-ups to your records ID.
+Hand over only after about ten compactions of your own context, or when
+the owner asks. Hand over while no coordinator is running if you can. A
+coordinator you launched may stop when your session ends, and it
+addresses its hand-ups to your records ID.
 
 1. Every task you hold has its state and next step in its log.
 2. The state note is current. It lists each running coordinator
@@ -127,7 +137,8 @@ hand-ups to your records ID.
    schedules the successor must recreate.
 3. Permissions the owner gave you are recorded with their words and
    date where the successor will read them.
-4. Tell the owner in one sentence where the note is.
+4. Ask the owner once to start the successor, say in one sentence
+   where the note is, and keep coordinating until the successor starts.
 
 If coordinators are still running, stay open until their launchers
 finish. Have the successor read the note, start watching each task and

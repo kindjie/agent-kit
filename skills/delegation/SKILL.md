@@ -114,9 +114,10 @@ monitoring request does not authorize creating an unattended service. Preserve
 any persistent goal and its pause/completion rules.
 
 Keep coordinators focused on decisions, ownership, blockers and evidence
-references. At a phase boundary, use a verified handoff if a fresh context would
-avoid repeatedly carrying implementation history. Preserve authorization,
-unresolved findings, exact source/evidence references and the next action.
+references. At a phase boundary, start the next coordinator or lane with a fresh
+context and a verified handoff, so no session keeps carrying implementation
+history. Preserve authorization, unresolved findings, exact source/evidence
+references and the next action.
 Assign one coordinator per shared resource; use an existing lease or queue
 rather than negotiating every transition among several coordinators. Distinguish
 quiet-machine performance measurements from ordinary functional validation.
