@@ -675,7 +675,7 @@ def open_lock(path, write, stack):
   return fd
 
 
-def acquire_lock(fd, mode, deadline):
+def acquire_lock(fd, mode, deadline, path):
   while True:
     try:
       fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -705,7 +705,7 @@ def acquire_lock(fd, mode, deadline):
           pass
       except (ValueError, KeyError, TypeError, RecordsError):
         holder = holder or "another reader or writer"
-      raise RecordsError(message + holder + "; retry", 1)
+      raise RecordsError(str(path) + ": " + message + holder + "; retry", 1)
 
 
 @contextmanager
@@ -725,7 +725,8 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
         try:
           fd = open_lock(root / ".records.lock", write, lifetime)
           try:
-            gate = open_lock(intent_path(root), write,
+            intent = intent_path(root)
+            gate = open_lock(intent, write,
                              lifetime if write else admission)
           except FileNotFoundError:
             if write:
@@ -733,7 +734,7 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
             # Legacy store: the first writer creates the gate. This
             # already-started reader still contends on the main lock.
             gate = None
-        except OSError as exc:
+        except (OSError, RecordsError) as exc:
           if unlocked and not write:
             yield False
             return
@@ -742,20 +743,24 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
                              str(exc), 1)
         deadline = time.monotonic() + wait
         if gate is not None:
-          acquire_lock(gate, mode, deadline)
-          if write:
-            held.append(gate)
-            info = (json.dumps({"pid": os.getpid(), "agent": agent,
-                                "operation": operation,
-                                "started": stamp()}) + "\n").encode()
-            os.ftruncate(gate, 0)
-            os.write(gate, info)
-        acquire_lock(fd, mode, deadline)
+          acquire_lock(gate, mode, deadline, intent)
+        if write:
+          held.append(gate)
+          info = (json.dumps({"pid": os.getpid(), "agent": agent,
+                              "operation": operation,
+                              "started": stamp()}) + "\n").encode()
+          os.ftruncate(gate, 0)
+          os.write(gate, info)
+        acquire_lock(fd, mode, deadline, root / ".records.lock")
       if write:
         os.ftruncate(fd, 0)
         os.write(fd, info)
         os.fsync(fd)
       held.append(fd)
+    # A Git descendant may keep a duplicate open. Explicitly unlock on
+    # normal unwinding, while preserving inheritance if this process dies.
+    for fd in held:
+      lifetime.callback(fcntl.flock, fd, fcntl.LOCK_UN)
     token = HELD_LOCKS.set(HELD_LOCKS.get() + tuple(held))
     try:
       yield True

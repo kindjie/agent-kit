@@ -83,3 +83,22 @@ class RecordsLocksTest(RecordsFixture):
     self.assertFalse(any(path.exists() for path in gates))
     self.run_cmd("agent-task", "doctor")
     self.assertTrue(all(path.is_file() for path in gates))
+
+  def test_normal_exit_unlocks_even_with_inherited_descriptors(self):
+    self.init()
+    with core.locks([self.tasks], [self.tasks]):
+      child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE, pass_fds=core.HELD_LOCKS.get())
+    with child:
+      with core.locks([self.tasks], [self.tasks], wait=0):
+        self.assertIsNone(child.poll())
+
+  def test_writer_timeout_reopens_admission(self):
+    self.init()
+    with core.locks([self.tasks]):
+      with self.assertRaisesRegex(core.RecordsError, "lock held.*retry"):
+        with core.locks([self.tasks], [self.tasks], wait=0):
+          self.fail("writer passed an active reader")
+      with core.locks([self.tasks], wait=0):
+        pass
