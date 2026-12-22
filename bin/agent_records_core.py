@@ -47,6 +47,7 @@ LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
 PUSH_RETRY = 60.0
+REPO_FILES = ("README.md", ".agent-records", ".gitignore")
 PENDING_WAIT = 60.0
 PENDING_POLL = 0.25
 LOCK_POLL = 0.05
@@ -523,25 +524,43 @@ def read_marker(root, kind=None, code=2, raw=None):
 
 
 def allowed_path(path, kind):
-  if path in ("README.md", ".agent-records", ".gitignore"):
+  if path in REPO_FILES:
     return True
   if kind == "tasks":
-    return path == ".next-id" or bool(re.fullmatch(
-      r"(?:archive/)?T-\d{4,}-[a-z0-9-]+\.md", path))
+    return path == ".next-id" or is_record(path, kind)
   return bool(re.fullmatch(
     r"entries/[0-9-]+-[a-z0-9-]+\.md|mistakes/[0-9-]+-[a-z0-9-]+\.md",
     path))
 
 
-def lint_layout(root, kind):
-  allowed = read_marker(root, kind).get("allow", [])
+def is_record(path, kind):
+  """Whether lint reads this file as a record. The marker can allow others."""
+  return bool(re.fullmatch(
+    r"(?:archive/)?T-\d{4,}-[a-z0-9-]+\.md" if kind == "tasks" else
+    r"(?:entries|mistakes)/[^/]*\.md", path))
+
+
+def layout_errors(modes, kind, allowed):
+  """Check tracked paths, given {path: Git file mode}."""
   errors = []
-  for path in git(root, "ls-files")[1].splitlines():
+  for path, mode in modes.items():
     if not allowed_path(path, kind) and not any(
         path == item or path.startswith(item.rstrip("/") + "/")
         for item in allowed):
       errors.append("unexpected tracked path: " + path)
+    elif not mode.startswith("100") and (
+        is_record(path, kind) or path in (".next-id", ".agent-records")):
+      errors.append("not a regular file: " + path)
   return errors
+
+
+def lint_layout(root, kind):
+  allowed = read_marker(root, kind).get("allow", [])
+  modes = {}
+  for item in git(root, "ls-files", "-s", "-z")[1].split("\0")[:-1]:
+    meta, path = item.split("\t", 1)
+    modes[path] = meta.split()[0]
+  return layout_errors(modes, kind, allowed)
 
 
 def init_repo(root, kind, adopt=False, allow=()):
@@ -561,7 +580,7 @@ def init_repo(root, kind, adopt=False, allow=()):
     gitdir = Path(git(root, "rev-parse", "--absolute-git-dir")[1].strip())
     if common != gitdir.resolve():
       raise RecordsError("--adopt requires a main checkout", 2)
-    tracked = git(root, "ls-files")[1].splitlines()
+    tracked = git(root, "ls-files", "-z")[1].split("\0")[:-1]
     bad = [p for p in tracked if not allowed_path(p, kind) and
            not any(p == a or p.startswith(a.rstrip("/") + "/")
                    for a in allow)]
@@ -1124,7 +1143,8 @@ def single_commit_exists(root, journal):
   if git(root, "merge-base", "--is-ancestor", old, current,
          check=False)[0]:
     raise RecordsError("HEAD diverged during mutation", 5)
-  output = git(root, "log", old + ".." + current, "--format=%B%x00",
+  output = git(root, "log", "--no-show-signature", old + ".." + current,
+               "--format=%B%x00",
                "--fixed-strings", "--grep=Records-Journal: " +
                journal["id"])[1]
   matches = [message for message in output.split("\x00")
@@ -1413,7 +1433,8 @@ def commit_exists(root, journal, side):
   if git(root, "merge-base", "--is-ancestor", old, "HEAD",
          check=False)[0]:
     raise RecordsError("HEAD diverged during cross recovery", 5)
-  _, output, _ = git(root, "log", old + "..HEAD", "--format=%H%x00%B%x00",
+  _, output, _ = git(root, "log", "--no-show-signature", old + "..HEAD",
+                     "--format=%H%x00%B%x00",
                      "--fixed-strings", "--grep=Records-Journal: " +
                      journal["id"])
   hits = []

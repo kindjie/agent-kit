@@ -9,9 +9,13 @@ import os
 import re
 import subprocess
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 
 from agent_records_core import RecordsError, git
+
+# Each tree holds an entry for every file, and a replay makes one per commit.
+KEEP_TREES = 8
 
 
 class Tree:
@@ -24,14 +28,22 @@ class Tree:
   def get(self, path, default=None):
     if path in self.loaded:
       return self.loaded[path]
-    entry = self.entries.get(path)
-    return self.store.read(entry[1]) if entry else default
+    if path not in self.entries:
+      return default
+    return next(self.read([path]))[1]
 
-  def load(self):
-    """Keep every file in memory, which is faster than reading each."""
-    paths = list(self.entries)
-    self.loaded = dict(zip(paths, self.store.read_all(
-      [self.entries[path][1] for path in paths])))
+  def read(self, paths):
+    """Yield each path with its bytes, in order."""
+    paths = list(paths)
+    for path, data in zip(paths, self.store.read_all(
+        [self.entries[path][1] for path in paths])):
+      if data is None:
+        raise RecordsError("missing Git object for " + path, 5)
+      yield path, data
+
+  def load(self, paths):
+    """Keep these files in memory, which is faster than reading each."""
+    self.loaded = dict(self.read(paths))
 
   def changed(self, other):
     """Paths whose content or mode differs between two trees."""
@@ -44,7 +56,7 @@ class Store:
   def __init__(self, root):
     self.root = root
     self.reader = None
-    self.trees = {}
+    self.trees = OrderedDict()
 
   def close(self):
     if self.reader:
@@ -92,8 +104,15 @@ class Store:
         meta, path = item.split("\t", 1)
         mode, _, blob = meta.split()
         entries[path] = mode, blob
-      self.trees[commit] = Tree(self, entries)
+      self.keep(commit, entries)
+    self.trees.move_to_end(commit)
     return self.trees[commit]
+
+  def keep(self, commit, entries):
+    """Remember the newest few trees. Others can be read again."""
+    self.trees[commit] = Tree(self, entries)
+    while len(self.trees) > KEEP_TREES:
+      self.trees.popitem(last=False)
 
   def delta(self, commit):
     """What one commit did: {path: (mode, blob ID), or None if removed}."""
@@ -132,11 +151,11 @@ class Store:
     sign = git(self.root, "config", "--type=bool", "--get", "commit.gpgsign",
                check=False)[1].strip() == "true"
     commit = git(
-      self.root, *(("-c", "i18n.commitEncoding=" + encoding[1].decode())
-                   if encoding else ()),
+      self.root, "-c", "i18n.commitEncoding=" + (
+        encoding[1].decode() if encoding else "UTF-8"),
       "commit-tree", *(["-S"] if sign else []), "-p", parent, tree,
       data=message, timeout=timeout,
       env={"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
            "GIT_AUTHOR_DATE": "@" + when})[1].strip()
-    self.trees[commit] = Tree(self, dict(entries))
+    self.keep(commit, dict(entries))
     return commit

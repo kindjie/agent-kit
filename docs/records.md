@@ -711,13 +711,14 @@ for a full audit.
 Sync, two-store publication and stale push reconciliation prepare and check
 the proposed commits as Git objects, without a checkout or a records lock.
 They lock briefly to add and check any commits made meanwhile and to
-install the result. `records.checked` in the Git directory names the last
-commits of the configured stores that passed together. Only records that
-differ from those are checked, plus every record in either store that names
-a task that was closed, reopened, removed or related differently. Everything
-is checked if that file is missing or stale, if the lint rules changed, or
-if a file that is not a record differs. It is a local cache and is safe to
-delete.
+install the result. A command that has to reconcile checks every record of
+the configured stores once. After that it checks only what differs from the
+commits that it checked itself, plus every record in either store that names
+a task that was closed, reopened, removed or related differently. If a file
+that is not a record differs, it checks everything again. No result is kept
+for the next command, because nothing could prove that a saved one is right.
+Task and changelog records, `.next-id` and `.agent-records` must be regular
+files, not links.
 
 When both stores are pushed, a task closure or a changelog change is also
 checked against the other store's remote just before its push. The local
@@ -731,9 +732,10 @@ disagree.
 
 When another writer advances the upstream branch, a rejected push is
 retried. The command reconciles the existing local commits with the fetched
-tip and validates the result before each retry. It starts no further retry
-60 seconds after its first push. `AGENT_RECORDS_PUSH_RETRY` sets another
-number of seconds; 0 allows one retry. Only other publishers of the same
+tip and validates the result before each retry. The first retry always runs.
+No later one starts more than 60 seconds after the command was ready to push.
+`AGENT_RECORDS_PUSH_RETRY` sets another number of seconds; 0 allows only the
+first retry. Only other publishers of the same
 store wait meanwhile, and their commits ride along. If only one side
 changed a task header, replay keeps that change. If both sides changed
 only `expires`, it keeps the later instant. This lets the owner's log

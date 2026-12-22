@@ -1,14 +1,17 @@
 """Publishing from Git objects: lost races, scoped checks, fidelity."""
 
 import json
+import os
 import re
 import sys
 import threading
 import time
 from contextlib import closing
+from unittest import mock
 
 from tests.agent_records_support import BIN, HANG
 from tests.test_agent_records_contention import ContentionFixture, NAME
+from tests.test_agent_records_replay import JointFixture
 
 sys.path.insert(0, str(BIN))
 import agent_records_core as core
@@ -123,6 +126,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n
     local = self.git(self.tasks, "log", "-1", form)
     old = self.git(self.tasks, "rev-parse", "HEAD")
     self.git(self.tasks, "config", "user.name", "Committer")
+    self.git(self.tasks, "config", "i18n.commitEncoding", "ISO-8859-1")
     self.git(self.tasks, "config", "gpg.program", str(signer))
     self.git(self.tasks, "config", "commit.gpgsign", "true")
     self.policy()
@@ -148,6 +152,17 @@ class CheckTest(ContentionFixture):
     self.replace("T-0003-third.md", "depends-on: ", "depends-on: T-0002")
     self.git(self.tasks, "commit", "-qam", "Depend")
     self.entry_path = self.entry("T-0002")
+    marker = self.changes / ".agent-records"
+    marker.write_text(json.dumps(dict(
+      json.loads(marker.read_text()),
+      allow=["entries/legacy.md", "entries/notes.txt", "entries/é.md"])))
+    for name in ("legacy.md", "é.md"):
+      (self.changes / "entries" / name).write_text(
+        (self.changes / self.entry_path).read_text().replace(
+          "tasks: T-0002", "tasks: T-0004"))
+    (self.changes / "entries/notes.txt").write_text("Not a record.\n")
+    self.git(self.changes, "add", "-A")
+    self.git(self.changes, "commit", "-qm", "Allow")
     self.old = self.commits()
 
   def commits(self):
@@ -173,13 +188,38 @@ class CheckTest(ContentionFixture):
     (self.tasks / "archive").mkdir(exist_ok=True)
     self.git(self.tasks, "mv", name, "archive/" + name)
 
+  def shut(self, name):
+    self.replace(name, "status: open", "status: cancelled")
+    self.replace(name, "closed: ", "closed: 2026-01-01 by x -- done")
+    self.move(name)
+
+  def link(self, path, target):
+    path.unlink(missing_ok=True)
+    path.symlink_to(target)
+
+  def test_allowed_names_pass_every_check(self):
+    self.assertEqual(self.errors(), "")
+    self.run_cmd("agent-changelog", "lint")
+    path = self.changes / "entries/notes.txt"
+    path.write_text("Still not a record.\n")
+    self.git(self.changes, "commit", "-qam", "Notes")
+    self.assertEqual(self.errors(self.old), "")
+
   def test_differences_find_every_new_fault(self):
     second = "T-0002-second.md"
     faults = {
-      "closed under an open entry": lambda: (
-        self.replace(second, "status: open", "status: cancelled"),
-        self.replace(second, "closed: ", "closed: 2026-01-01 by x -- done"),
-        self.move(second)),
+      "closed under an open entry": lambda: self.shut(second),
+      "closed under entries with unusual names": lambda: self.shut(
+        "T-0004-fourth.md"),
+      "fault in an entry with an unusual name": lambda: self.replace(
+        "entries/legacy.md", "kind: scratch", "kind: bad", self.changes),
+      "linked counter": lambda: self.link(self.tasks / ".next-id", "99"),
+      "linked marker": lambda: self.link(
+        self.tasks / ".agent-records", '{"kind": "tasks"}'),
+      "linked task": lambda: self.link(
+        self.tasks / "T-0004-fourth.md", second),
+      "linked entry": lambda: self.link(
+        self.changes / "entries/legacy.md", "é.md"),
       "deleted": lambda: self.git(self.tasks, "rm", "-q", second),
       "one-sided related": lambda: self.replace(
         second, "related: T-0001", "related: "),
@@ -204,6 +244,8 @@ class CheckTest(ContentionFixture):
             self.git(root, "commit", "-qm", "Fault")
         self.assertIn("records lint failed", self.errors())
         self.assertIn("records lint failed", self.errors(self.old))
+        if "linked" in name:
+          self.assertIn("not a regular file", self.errors(self.old))
         for root, kind in ((self.tasks, "tasks"),
                            (self.changes, "changelog")):
           self.git(root, "reset", "-q", "--hard", self.old[kind])
@@ -219,39 +261,119 @@ class CheckTest(ContentionFixture):
     self.assertEqual(self.errors(broken), "")
 
 
-class CheckedCacheTest(ContentionFixture):
-  def cache(self):
-    return self.tasks / ".git/records.checked"
-
-  def stale_push(self, note, code=0):
-    self.append_peer(self.peer,
-                     f"- 2001-01-01 00:00:00 +0000 agent-b -- {note}\n")
-    if code:
-      return self.failure("log", self.example, "near", code=code)
-    self.task("log", self.example, "near")
-    self.git(self.peer, "pull", "-q", "--rebase")
-
-  def test_cache_names_the_published_commits(self):
-    self.stale_push("far")
-    commits = json.loads(self.cache().read_text())["commits"]
-    self.assertEqual(commits["tasks"],
-                     self.git(self.remote, "rev-parse", "HEAD"))
-
-  def test_unusable_cache_means_a_full_check(self):
-    self.stale_push("first")
-    good = json.loads(self.cache().read_text())
-    # A fault that is in neither the local nor the fetched changes.
-    path = self.tasks / "T-0002-hidden.md"
+class CompleteCheckTest(ContentionFixture):
+  def test_only_a_check_in_this_run_vouches_for_a_commit(self):
+    """A fault outside the local and the fetched changes is still found."""
     self.policy(False)
     self.task("new", "--title", "Hidden")
+    path = self.tasks / "T-0002-hidden.md"
     path.write_text(path.read_text().replace("priority: ", "priority: bad"))
     self.git(self.tasks, "commit", "-qam", "Fault")
     self.git(self.tasks, "push", "-q")
     self.git(self.peer, "pull", "-q", "--rebase")
     self.policy({"tasks": True})
-    for data in ("{", json.dumps(dict(good, rules="old")), json.dumps(
-        dict(good, commits=dict(good["commits"], tasks="0" * 40)))):
-      with self.subTest(data[:20]):
-        self.cache().write_text(data)
-        self.assertIn("invalid priority", self.stale_push("again", 3))
-        self.git(self.tasks, "reset", "-q", "--hard", "@{upstream}")
+    # An earlier version kept its result in this file.
+    commits = {kind: self.git(root, "rev-parse", "HEAD") for kind, root in
+               (("tasks", self.tasks), ("changelog", self.changes))}
+    rules = publish.Checked({}).rules if hasattr(publish, "Checked") else ""
+    (self.tasks / ".git/records.checked").write_text(
+      json.dumps({"rules": rules, "commits": commits}))
+    self.append_peer(self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
+    self.assertIn("invalid priority",
+                  self.failure("log", self.example, "near"))
+    self.assertIn("invalid priority", self.failure("sync", code=5))
+    self.assertNotIn("near", self.text())
+
+
+class LinkTest(JointFixture):
+  """Main refuses all of these, whatever the user's Git configuration."""
+
+  def publish_entry(self, name=None):
+    """Another machine publishes an open entry for the example task."""
+    entry = self.entry(self.example, root=self.change_peer)
+    if name:
+      marker = self.change_peer / ".agent-records"
+      marker.write_text(json.dumps(
+        dict(json.loads(marker.read_text()), allow=[name])))
+      self.git(self.change_peer, "mv", entry, name)
+      self.git(self.change_peer, "commit", "-qam", "Rename")
+    self.git(self.change_peer, "push", "-q")
+
+  def refused(self):
+    self.task("claim", self.example)
+    error = self.failure("close", self.example, "cancelled", "--reason", "x")
+    self.assertIn("open record names archived task", error)
+    self.assertIn("open record names archived task",
+                  self.failure("sync", "--both", code=5))
+    self.assertIn("status: in-progress", self.text())
+
+  def test_names_that_only_the_marker_allows(self):
+    self.publish_entry("entries/legacy.md")
+    self.refused()
+
+  def test_git_settings_do_not_hide_a_link(self):
+    for root in (self.tasks, self.changes):
+      for key, value in (
+          ("color.ui", "always"), ("color.grep", "always"),
+          ("color.diff", "always"), ("log.showSignature", "true"),
+          ("log.showRoot", "false"), ("diff.renames", "copies"),
+          ("grep.fullName", "true"), ("core.quotePath", "true"),
+          ("i18n.logOutputEncoding", "UTF-16")):
+        self.git(root, "config", key, value)
+    self.publish_entry()
+    self.refused()
+
+
+class DeadlineTest(ContentionFixture):
+  def starts(self, limit, step):
+    """Push start times when every push loses, on a fake clock."""
+    now, starts = [0], []
+    side = mock.Mock(delivery="")
+
+    def send(timeout, retry):
+      starts.append(now[0])
+      if not retry:
+        raise publish.LostRace("lost", 3)
+      return False
+
+    def reconcile(sides):
+      now[0] += step
+
+    side.send = send
+    publisher = publish.Publisher(
+      {"tasks": self.tasks}, False, "agent-a", "log", 30, 60, None)
+    publisher.reconcile = reconcile
+    with (closing(publisher),
+          mock.patch.object(publish.time, "monotonic", lambda: now[0]),
+          mock.patch.dict(os.environ, AGENT_RECORDS_PUSH_RETRY=str(limit)),
+          self.assertRaises(publish.LostRace) as caught):
+      publisher.deliver(side, True)
+    self.assertEqual(caught.exception.code, 3)
+    return starts
+
+  def test_no_later_retry_starts_after_the_limit(self):
+    self.assertEqual(self.starts(60, 22), [0, 22, 44])
+    self.assertEqual(self.starts(60, 60), [0, 60])
+
+  def test_first_retry_always_runs(self):
+    self.assertEqual(self.starts(0, 22), [0, 22])
+    self.assertEqual(self.starts(60, 70), [0, 70])
+
+
+class StoreTest(ContentionFixture):
+  def test_a_long_backlog_keeps_few_trees_in_memory(self):
+    self.policy(False)
+    for number in range(12):
+      self.task("log", self.example, f"near-{number}")
+    self.append_peer(self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
+    self.git(self.tasks, "fetch", "-q")
+    head, tip = (self.git(self.tasks, "rev-parse", name)
+                 for name in ("HEAD", "@{upstream}"))
+    with closing(Store(self.tasks)) as store:
+      new = publish.candidate(store, "tasks", head, tip, 30)
+      self.assertLessEqual(len(store.trees), 8)
+      self.assertEqual(store.tree(tip).entries,
+                       store.tree(tip).entries)
+    text = self.text(self.tasks, new)
+    self.assertEqual(re.findall(r"-- (far|near-\d+)$", text, re.MULTILINE),
+                     ["far", *(f"near-{n}" for n in range(12))])

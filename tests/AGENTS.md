@@ -766,10 +766,12 @@ evidence and log lines for a task closed on another machine. `HANG` in the
 shared fixture only ends a hung child; tests order events with barriers.
 
 Run `python3 -B -m unittest tests.test_agent_records_objects` for lost push
-races against a busy remote, author and signature fidelity of replayed
-commits, and scoped checks. `CheckTest` requires a check of the differences
-to find every fault that a full check finds. Add new lint rules there if they
-relate one record to another.
+races against a busy remote, the retry limit, author and signature fidelity
+of replayed commits, and scoped checks. `CheckTest` requires a check of the
+differences to find every fault that a full check finds. Add new lint rules
+there if they relate one record to another. `LinkTest` repeats a refused
+closure with unusual file names and with Git settings that change the output
+of porcelain commands.
 
 Run `python3 -B -m unittest tests.test_agent_records_publish.ScopedWriteTest`
 for scoped task and changelog writes, dependency traversal, pending commits

@@ -14,7 +14,7 @@ from agent_records_core import (
   git, one_line,
   parse_document, parse_record_date, record_locks, render_document,
   repo_key, slug,
-  stamp, lint_layout, config, pending_seconds,
+  stamp, is_record, lint_layout, config, pending_seconds,
 )
 
 
@@ -421,11 +421,12 @@ def lint_records(root, tasks_root=None, touched=None, trees=None):
       # As in task_path(), only a unique filename can resolve a link.
       task_paths[ident] = None if ident in task_paths else path
   if touched is None and trees:
-    paths = sorted(root / name for name in own.entries if name.startswith(
-      ("entries/", "mistakes/")))
+    paths = sorted(root / name for name in own.entries
+                   if is_record(name, "changelog"))
   elif touched is None:
-    paths = sorted((root / "entries").glob("*.md")) + sorted(
-      (root / "mistakes").glob("*.md"))
+    paths = sorted(path for name in ("entries", "mistakes")
+                   for path in (root / name).glob("*")
+                   if is_record(name + "/" + path.name, "changelog"))
   else:
     paths = [root / name for name in sorted(touched)]
   for path in paths:

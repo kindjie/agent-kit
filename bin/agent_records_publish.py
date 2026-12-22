@@ -9,9 +9,8 @@ branch.
 
 from __future__ import annotations
 
-import hashlib
 import heapq
-import json
+import itertools
 import os
 import re
 import time
@@ -23,11 +22,11 @@ from typing import NamedTuple
 
 from agent_records_core import (
   GIT_TIMEOUT, LOCK_BUDGET, LOG_LINE_RE, PUSH_RETRY, PUSH_TIMEOUT,
-  RecordsError, active_hook, allowed_path, atomic, check_index_lock, comma,
-  file_bytes, git, git_path, journal_path, log_line_time, operation_state,
-  parse_document, parse_time, pending_seconds, publication_turn,
-  push_enabled, read_marker, record_locks, recover_install, release_locks,
-  state_encode, status, write_journal,
+  REPO_FILES, RecordsError, active_hook, allowed_path, check_index_lock,
+  comma, file_bytes, git, is_record, journal_path, layout_errors,
+  log_line_time, operation_state, parse_document, parse_time,
+  pending_seconds, publication_turn, push_enabled, read_marker, record_locks,
+  recover_install, release_locks, state_encode, status, write_journal,
 )
 from agent_records_objects import Store
 
@@ -131,10 +130,26 @@ def clean(root):
     raise RecordsError("sync requires a clean tree")
 
 
+def differences(root, commits, *args):
+  """What each of these commits did. Plumbing ignores the user's settings."""
+  listed = git(root, "rev-list", commits)[1]
+  return git(root, "diff-tree", "--stdin", "--root", "-r", "--no-renames",
+             *args, data=listed.encode())[1]
+
+
+def messages(root, *commits):
+  return git(root, "rev-list", "--encoding=UTF-8", "--format=%B",
+             *commits)[1]
+
+
+def message(root, commit):
+  """One commit's message, without the header line of rev-list."""
+  return messages(root, "-1", commit).partition("\n")[2]
+
+
 def changed(root, commits):
   """All touched paths, including files later moved, reverted or deleted."""
-  names = git(root, "log", "--format=", "--name-only", "--no-renames",
-              "-z", commits)[1]
+  names = differences(root, commits, "--name-only", "--no-commit-id", "-z")
   return set(names.split("\0")) - {""}
 
 
@@ -150,8 +165,8 @@ def linear(root, commits):
 
 def journals(root, commits):
   # Read the message itself: Git's trailer parser follows user settings.
-  return re.findall(r"^Records-Journal: (\S+)$", git(
-    root, "log", "--format=%B", commits)[1], re.MULTILINE)
+  return re.findall(r"^Records-Journal: (\S+)$", messages(root, commits),
+                    re.MULTILINE)
 
 
 def check_changelog_first(side, changes):
@@ -180,9 +195,10 @@ def archived(root, ident, paths, base, head, tip):
                                  rev)[1].split("\0")
             if task_id(path) == ident] for rev in (base, head, tip)]
   moved = "archive/" + next(iter(live))
-  local, remote = (git(
-    root, "log", "--format=%H", "--no-renames", "--diff-filter=AD",
-    base + ".." + end, "--", *live, moved)[1].split() for end in (head, tip))
+  # One line names each commit that adds or removes either path.
+  local, remote = (re.findall(r"^[0-9a-f]{40,64}$", differences(
+    root, base + ".." + end, "--name-only", "--diff-filter=AD", "--",
+    *live, moved), re.MULTILINE) for end in (head, tip))
   return moved if (found == [[*live], [*live], [moved]] and not local and
                    len(remote) == 1) else None
 
@@ -218,8 +234,7 @@ def overlap(root, kind, base, head, tip):
                             ". See docs/records.md to renumber a local "
                             "allocation.")
   for path in local:
-    if not allowed_path(path, kind) or path in (
-        "README.md", ".agent-records", ".gitignore"):
+    if not allowed_path(path, kind) or path in REPO_FILES:
       raise ReplayRefusal("cannot replay non-record path: " + path)
   for path in shared:
     if not task_id(path):
@@ -299,8 +314,8 @@ def merged_log(store, path, base, tip, commit, moved=None):
     raise ReplayRefusal("conflicting task edits: " + path)
   if moved:
     insertions(path, original, remote)
-    renewal = re.match(rf"Log {task_id(path)} by \S+\n", git(
-      store.root, "log", "-1", "--format=%B", commit)[1])
+    renewal = re.match(rf"Log {task_id(path)} by \S+\n",
+                       message(store.root, commit))
     if (set(insertions(path, before, local)) == {len(before)} and
         (local_prefix == old_prefix or
          renewal and only_renewed(old_prefix, local_prefix))):
@@ -335,12 +350,12 @@ def requeued_log(store, path, base, tip, request):
   root = store.root
   task = task_id(path)
   commit = request.commit
-  message = git(root, "log", "-1", "--format=%B", commit)[1].rstrip()
+  text = message(root, commit).rstrip()
   subject = f"Log {task} by {request.agent}"
   journal = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
   if (not task or path.startswith("archive/") or not re.fullmatch(
-      re.escape(subject) + r"\n\nRecords-Journal: " + journal, message) or
-      git(root, "diff", "--summary", base, commit)[1]):
+      re.escape(subject) + r"\n\nRecords-Journal: " + journal, text) or
+      git(root, "diff-tree", "-r", "--summary", base, commit)[1]):
     raise RecordsError("requeue requires your own journalled task log", 5)
   prefix, before = task_log(store, base, path)
   local_prefix, local = task_log(store, commit, path)
@@ -421,13 +436,6 @@ def catch_up(store, kind, since, onto, head, tip, timeout):
   return replay(store, kind, base, head, tip, timeout, since=since, onto=onto)
 
 
-def record_path(path, kind):
-  """Whether lint can check this file apart from the rest of its store."""
-  return (path == ".next-id" or bool(task_id(path)) if kind == "tasks" else
-          path.startswith(("entries/", "mistakes/")) and
-          allowed_path(path, kind))
-
-
 def links(raw):
   """What other records rely on in a task: its state and related tasks."""
   from agent_records_tasks import CLOSED
@@ -438,16 +446,14 @@ def links(raw):
     return None
 
 
-def naming(store, commit, tasks):
+def naming(tree, kind, tasks):
   """Records that contain any of these task IDs."""
   if not tasks:
     return set()
-  words = [word for ident in sorted(tasks) for word in ("-e", ident)]
-  code, out, err = git(store.root, "grep", "-l", "-z", "-F", *words, commit,
-                       "--", "*.md", check=False)
-  if code not in (0, 1):
-    raise RecordsError("git grep failed: " + err.strip(), 5)
-  return {name.partition(":")[2] for name in out.split("\0")[:-1]}
+  named = re.compile("|".join(sorted(tasks)).encode())
+  return {path for path, raw in tree.read(
+    path for path in tree.entries if is_record(path, kind))
+    if named.search(raw)}
 
 
 def check(stores, new, old=None):
@@ -465,7 +471,7 @@ def check(stores, new, old=None):
             for kind, commit in (old or {}).items()}
   touched = {kind: trees[kind].changed(tree) for kind, tree in before.items()}
   full = not old or any(
-    not record_path(path, kind) or
+    not allowed_path(path, kind) or path in REPO_FILES or
     kind == "changelog" and path not in trees[kind].entries
     for kind, paths in touched.items() for path in paths)
   errors = []
@@ -473,22 +479,21 @@ def check(stores, new, old=None):
     root = stores[kind].root
     allowed = read_marker(root, kind, 5, tree.get(
       ".agent-records", b"")).get("allow", [])
-    errors.extend("unexpected tracked path: " + path for path in tree.entries
-                  if full and not allowed_path(path, kind) and not any(
-                    path == item or path.startswith(item.rstrip("/") + "/")
-                    for item in allowed))
+    errors.extend(layout_errors({
+      path: mode for path, (mode, _) in tree.entries.items()
+      if full or path in touched.get(kind, ())}, kind, allowed))
+  if errors:
+    raise RecordsError("records lint failed: " + "; ".join(errors), 5)
   if full:
-    for tree in trees.values():
-      tree.load()
+    for kind, tree in trees.items():
+      tree.load(path for path in tree.entries if is_record(path, kind))
   else:
     moved = {task_id(path) for path in touched.get("tasks", ())
              if path in before["tasks"].entries and
              links(before["tasks"].get(path)) != links(
                trees["tasks"].get(path))} - {None}
-    for kind, commit in new.items():
-      touched.setdefault(kind, set()).update(
-        path for path in naming(stores[kind], commit, moved)
-        if record_path(path, kind))
+    for kind, tree in trees.items():
+      touched.setdefault(kind, set()).update(naming(tree, kind, moved))
   tasks = stores["tasks"].root if "tasks" in new else None
   if tasks and (full or touched["tasks"]):
     if ".next-id" not in trees["tasks"].entries:
@@ -508,43 +513,6 @@ def check(stores, new, old=None):
            ": missing task " in msg for msg in errors):
       errors.append("For linked changes, run sync --both.")
     raise RecordsError("records lint failed: " + "; ".join(errors), 5)
-
-
-class Checked:
-  """The last commits of these stores that passed a check together.
-
-  A local cache in the first store's Git directory. Losing it costs one full
-  check. Changed lint rules make it stale.
-  """
-
-  def __init__(self, stores):
-    self.stores = stores
-    here = Path(__file__).resolve().parent
-    self.rules = hashlib.sha256(b"".join(
-      (here / f"agent_records_{name}.py").read_bytes() for name in
-      ("core", "tasks", "changelog", "objects", "publish"))).hexdigest()
-
-  def path(self):
-    return git_path(next(iter(self.stores.values())).root, "records.checked")
-
-  def load(self):
-    try:
-      data = json.loads(self.path().read_bytes())
-      commits = data["commits"]
-      if data["rules"] != self.rules or set(commits) != set(self.stores):
-        return None
-      for kind, commit in commits.items():
-        self.stores[kind].tree(commit)
-      return commits
-    except (OSError, ValueError, KeyError, TypeError, RecordsError):
-      return None
-
-  def save(self, commits):
-    try:
-      atomic(self.path(), json.dumps({
-        "rules": self.rules, "commits": commits}).encode())
-    except OSError:
-      pass  # The next publisher checks everything.
 
 
 @dataclass
@@ -682,7 +650,7 @@ class Publisher:
     self.views, self.linked = views, linked
     self.stores = {kind: Store(views[kind]) for kind in
                    ("tasks", "changelog") if kind in views}
-    self.checked = Checked(self.stores)
+    self.passed = None  # The last commits that this run checked.
     self.agent, self.operation = agent or "publisher", operation or "sync"
     self.git_timeout, self.push_timeout = git_timeout, push_timeout
     self.requeue = requeue
@@ -697,19 +665,36 @@ class Publisher:
       self.views.get("tasks"), self.views.get("changelog"), writes,
       LOCK_BUDGET.get(), self.agent, self.operation, repair=True)
 
+  def verify(self, commits):
+    """Check everything once, then only what differs from the last pass."""
+    check(self.stores, commits, self.passed)
+    self.passed = commits
+
+  def heads(self):
+    return {kind: oid(root) for kind, root in self.views.items()}
+
   def reconcile(self, sides):
     """Fetch, then install and validate local commits on the live tips.
 
     Preparation reads only commits, so it needs no records lock. Commits
     made meanwhile are added under the write lock before installing.
     """
+    if not self.passed:
+      # This is slow. Doing it before the fetch leaves other machines less
+      # time to win the race against the push that follows.
+      with self.locked():
+        heads = self.heads()
+      try:
+        self.verify(heads)
+      except RecordsError:
+        pass  # The fetched commits may mend it. Check everything then.
     for side in sides:
       side.same_upstream()
       side.tip = fetch_tip(side.root, side.target, self.git_timeout)
     with self.locked():
       # One instant for both stores: a record may name a task created just
       # before it.
-      heads = {kind: oid(root) for kind, root in self.views.items()}
+      heads = self.heads()
       for side in sides:
         clean(side.root)
         side.same_upstream()
@@ -719,11 +704,10 @@ class Publisher:
         self.stores[side.kind], side.kind, side.head, side.tip,
         self.git_timeout, self.requeue)
     new = heads | {side.kind: side.proposed for side in sides}
-    check(self.stores, new, self.checked.load())
-    self.checked.save(new)
+    self.verify(new)
     # Check every side before moving any.
     with self.locked([side.root for side in sides]):
-      latest = {kind: oid(root) for kind, root in self.views.items()}
+      latest = self.heads()
       for side in sides:
         clean(side.root)
         side.same_upstream()
@@ -738,8 +722,7 @@ class Publisher:
             side.tip, self.git_timeout)
       latest |= {side.kind: side.proposed for side in sides}
       if latest != new:
-        check(self.stores, latest, new)
-        self.checked.save(latest)
+        self.verify(latest)
       install(sides, self.stores, self.agent)
 
   def check_remotes(self, side):
@@ -773,20 +756,23 @@ class Publisher:
   def deliver(self, side, last):
     """Push, and while other machines win the race, reconcile and retry.
 
-    Only publishers wait for this turn, and their commits ride along.
+    Only publishers wait for this turn, and their commits ride along. The
+    first retry always runs. No later one starts after the limit.
     """
     limit = time.monotonic() + pending_seconds(
       os.environ.get("AGENT_RECORDS_PUSH_RETRY", PUSH_RETRY))
-    retry = not self.requeue
-    while True:
+    for attempt in itertools.count():
       side.same_upstream()
       # Until the last push of a linked change, the remotes may disagree.
       if last:
         self.check_remotes(side)
-      if side.send(self.push_timeout, retry):
+      early = time.monotonic() < limit
+      if attempt > 1 and not early:
+        raise LostRace("other writers won every race until the time limit", 3)
+      if side.send(self.push_timeout,
+                   not self.requeue and (early or not attempt)):
         return
       self.reconcile([side])
-      retry = time.monotonic() < limit
 
 
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
