@@ -706,12 +706,18 @@ IDs and the allocation counter across live and archived filenames.
 A push checks every record changed by the commits it carries, including
 task links on changelog entries. Unrelated malformed documents can
 therefore go unnoticed during a write. Use each store's `lint` or `doctor`
-for a full audit. Pending changes to other tracked files trigger full
-validation of the publishing store. Sync, two-store publication and stale
-push reconciliation check the complete configured views in temporary
-checkouts without holding a records lock. They lock briefly to add any
-commits made meanwhile, check those records and every record that names a
-changed task in either store, then install the result.
+for a full audit.
+
+Sync, two-store publication and stale push reconciliation prepare and check
+the proposed commits as Git objects, without a checkout or a records lock.
+They lock briefly to add and check any commits made meanwhile and to
+install the result. `records.checked` in the Git directory names the last
+commits of the configured stores that passed together. Only records that
+differ from those are checked, plus every record in either store that names
+a task that was closed, reopened, removed or related differently. Everything
+is checked if that file is missing or stale, if the lint rules changed, or
+if a file that is not a record differs. It is a local cache and is safe to
+delete.
 
 When both stores are pushed, a task closure or a changelog change is also
 checked against the other store's remote just before its push. The local
@@ -723,9 +729,12 @@ Other task changes skip this check. Git cannot push to two repositories at
 once, so a commit that reaches the other remote after the check can still
 disagree.
 
-When another writer advances the upstream branch, a rejected push can be
-retried once. The command reconciles the existing local commits with the
-fetched tip and validates the result before retrying. If only one side
+When another writer advances the upstream branch, a rejected push is
+retried. The command reconciles the existing local commits with the fetched
+tip and validates the result before each retry. It starts no further retry
+60 seconds after its first push. `AGENT_RECORDS_PUSH_RETRY` sets another
+number of seconds; 0 allows one retry. Only other publishers of the same
+store wait meanwhile, and their commits ride along. If only one side
 changed a task header, replay keeps that change. If both sides changed
 only `expires`, it keeps the later instant. This lets the owner's log
 renew a claim while another writer appends a message.
@@ -755,7 +764,7 @@ acknowledged one, `unread` prints them all at once, so the acknowledged line
 never repeats. They find the earlier log through the checkout's Git reflog. An
 edited or removed line, or an expired reflog, still reports a rewritten log.
 
-If another writer wins the race again, run `sync`. It recognises lines
+If another writer keeps winning the race, run `sync`. It recognises lines
 inserted by the first replay. Authentication errors, timeouts and server
 hook rejections do not trigger automatic retries.
 

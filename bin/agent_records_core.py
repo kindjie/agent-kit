@@ -22,6 +22,7 @@ import unicodedata
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -45,6 +46,7 @@ LOG_LINE_RE = re.compile(
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
+PUSH_RETRY = 60.0
 PENDING_WAIT = 60.0
 PENDING_POLL = 0.25
 LOCK_POLL = 0.05
@@ -440,7 +442,7 @@ def end_git(proc):
       pass
 
 
-def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
+def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None, data=None):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
   if timeout == GIT_TIMEOUT and os.environ.get("AGENT_RECORDS_GIT_TIMEOUT"):
@@ -454,12 +456,13 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
   proc = subprocess.Popen(
     ["git", "-C", str(root), "-c", "core.fsmonitor=false", "-c",
      "gc.auto=0", *args], stdout=subprocess.PIPE,
+    stdin=None if data is None else subprocess.PIPE,
     stderr=subprocess.PIPE, start_new_session=True,
     pass_fds=inherited_locks() if writes_git_state else (),
     env={**os.environ, **env} if env else None,
   )
   try:
-    out, err = proc.communicate(timeout=timeout)
+    out, err = proc.communicate(data, timeout=timeout)
   except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
@@ -501,9 +504,10 @@ def validate_root(root, kind):
   return read_marker(root, kind)
 
 
-def read_marker(root, kind=None, code=2):
+def read_marker(root, kind=None, code=2, raw=None):
   try:
-    data = json.loads((root / ".agent-records").read_text())
+    data = json.loads((root / ".agent-records").read_bytes()
+                      if raw is None else raw)
   except (OSError, ValueError):
     raise RecordsError("missing or invalid .agent-records marker", code)
   if not isinstance(data, dict):
@@ -642,6 +646,7 @@ def init_repo(root, kind, adopt=False, allow=()):
   return root
 
 
+@lru_cache(maxsize=None)
 def git_path(root, name):
   return Path(git(root, "rev-parse", "--path-format=absolute",
                   "--git-path", name)[1].strip())

@@ -9,13 +9,11 @@ import sys
 from tests.agent_records_support import BIN, HANG
 from tests.test_agent_records_contention import ContentionFixture, NAME
 
-# Hold a publisher in its first private checkout, after its fetch.
+# Hold a publisher at its first use of a commit's files, after its fetch.
 HOLD_PREPARATION = """
-case "$*" in *" --template="*)
-  if mkdir "$HELD" 2>/dev/null; then
-    while [ ! -e "$RELEASE" ]; do sleep .02; done
-  fi;;
-esac
+if [ "$7" = ls-tree ] && mkdir "$HELD" 2>/dev/null; then
+  while [ ! -e "$RELEASE" ]; do sleep .02; done
+fi
 """
 
 

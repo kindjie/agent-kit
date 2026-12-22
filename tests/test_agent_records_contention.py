@@ -378,13 +378,11 @@ class ReplayCursorTest(ContentionFixture):
 class CatchUpTest(ContentionFixture):
   def test_commits_made_while_preparing_a_replay_join_its_push(self):
     self.append_peer(self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
-    # Hold the publisher after its fetch, in the private checkout.
+    # Hold the publisher after its fetch, while it writes the replay.
     self.hold("""
-case "$*" in *" --template="*)
-  if mkdir "$HELD" 2>/dev/null; then
-    while [ ! -e "$RELEASE" ]; do sleep .02; done
-  fi;;
-esac
+if [ "$7" = write-tree ] && mkdir "$HELD" 2>/dev/null; then
+  while [ ! -e "$RELEASE" ]; do sleep .02; done
+fi
 """)
     first = self.held_log()
     self.run_cmd("agent-task", "--wait", ".001", "show", self.example)

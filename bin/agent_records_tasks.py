@@ -320,6 +320,12 @@ def task_files(root, archived=False):
   return sorted(paths)
 
 
+def task_paths_in(root, tree):
+  """Task files of a commit's tree, by path relative to root."""
+  return {name: root / name for name in tree.entries
+          if re.fullmatch(r"(?:archive/)?T-\d{4,}-[a-z0-9-]+\.md", name)}
+
+
 def task_path(root, ident, archived=True):
   return find_task(task_files(root, archived), ident)
 

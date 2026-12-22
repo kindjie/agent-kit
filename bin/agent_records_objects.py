@@ -1,0 +1,142 @@
+"""Read and write records commits as Git objects, without a checkout.
+
+Commits never change, so nothing here needs a records lock.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from agent_records_core import RecordsError, git
+
+
+class Tree:
+  """The files of one commit: {path: (mode, blob ID)}."""
+
+  def __init__(self, store, entries):
+    self.store, self.entries = store, entries
+    self.loaded = {}
+
+  def get(self, path, default=None):
+    if path in self.loaded:
+      return self.loaded[path]
+    entry = self.entries.get(path)
+    return self.store.read(entry[1]) if entry else default
+
+  def load(self):
+    """Keep every file in memory, which is faster than reading each."""
+    paths = list(self.entries)
+    self.loaded = dict(zip(paths, self.store.read_all(
+      [self.entries[path][1] for path in paths])))
+
+  def changed(self, other):
+    """Paths whose content or mode differs between two trees."""
+    return {path for path, _ in self.entries.items() ^ other.entries.items()}
+
+
+class Store:
+  """One records repository, read through a single `git cat-file`."""
+
+  def __init__(self, root):
+    self.root = root
+    self.reader = None
+    self.trees = {}
+
+  def close(self):
+    if self.reader:
+      self.reader.stdin.close()
+      self.reader.stdout.close()
+      self.reader.wait()
+      self.reader = None
+
+  def read(self, name):
+    """The bytes of an object ID or COMMIT:PATH, or None if missing."""
+    return next(self.read_all([name]))
+
+  def read_all(self, names):
+    if not self.reader:
+      self.reader = subprocess.Popen(
+        ["git", "-C", str(self.root), "-c", "core.fsmonitor=false", "-c",
+         "gc.auto=0", "cat-file", "--batch"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+    # A request must fit in the pipe while Git is still busy replying.
+    for start in range(0, len(names), 64):
+      part = names[start:start + 64]
+      try:
+        self.reader.stdin.write("".join(n + "\n" for n in part).encode())
+        self.reader.stdin.flush()
+        for name in part:
+          header = self.reader.stdout.readline()
+          if header.endswith(b" missing\n"):
+            yield None
+            continue
+          size = int(header.split()[2])
+          data = self.reader.stdout.read(size + 1)
+          if len(data) != size + 1:
+            raise ValueError("short read")
+          yield data[:-1]
+      except (OSError, ValueError, IndexError) as exc:
+        raise RecordsError("cannot read Git objects: " + str(exc), 5) from exc
+
+  def tree(self, commit):
+    """The files of a commit, given its full ID."""
+    if commit not in self.trees:
+      entries = {}
+      for item in git(self.root, "ls-tree", "-r", "-z",
+                      commit)[1].split("\0")[:-1]:
+        meta, path = item.split("\t", 1)
+        mode, _, blob = meta.split()
+        entries[path] = mode, blob
+      self.trees[commit] = Tree(self, entries)
+    return self.trees[commit]
+
+  def delta(self, commit):
+    """What one commit did: {path: (mode, blob ID), or None if removed}."""
+    fields = git(self.root, "diff-tree", "-r", "-z", "--no-commit-id",
+                 "--no-renames", commit)[1].split("\0")[:-1]
+    result = {}
+    for meta, path in zip(fields[::2], fields[1::2]):
+      _, mode, _, blob, action = meta.split()
+      result[path] = None if action == "D" else (mode, blob)
+    return result
+
+  def add(self, data):
+    return git(self.root, "hash-object", "-w", "--stdin",
+               data=data)[1].strip()
+
+  def rewrite(self, original, parent, entries, timeout):
+    """Commit entries on parent with the original's author and message.
+
+    Like `git commit -C`, this signs if configured and refuses to make an
+    empty commit, so a duplicate patch cannot disappear.
+    """
+    if not self.tree(parent).changed(Tree(self, entries)):
+      raise RecordsError("nothing left to commit when replaying " + original)
+    with tempfile.TemporaryDirectory() as temp:
+      env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
+      git(self.root, "update-index", "-z", "--index-info", env=env,
+          data="".join(f"{mode} {blob}\t{path}\0" for path, (mode, blob)
+                       in entries.items()).encode())
+      tree = git(self.root, "write-tree", env=env)[1].strip()
+    header, _, message = self.read(original).partition(b"\n\n")
+    author = re.search(rb"^author (.*) <(.*)> (\d+ [+-]\d+)$", header, re.M)
+    if not author:
+      raise RecordsError("cannot read the author of " + original, 5)
+    name, email, when = map(os.fsdecode, author.groups())
+    encoding = re.search(rb"^encoding (\S+)$", header, re.M)
+    sign = git(self.root, "config", "--type=bool", "--get", "commit.gpgsign",
+               check=False)[1].strip() == "true"
+    commit = git(
+      self.root, *(("-c", "i18n.commitEncoding=" + encoding[1].decode())
+                   if encoding else ()),
+      "commit-tree", *(["-S"] if sign else []), "-p", parent, tree,
+      data=message, timeout=timeout,
+      env={"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+           "GIT_AUTHOR_DATE": "@" + when})[1].strip()
+    self.trees[commit] = Tree(self, dict(entries))
+    return commit
