@@ -760,6 +760,11 @@ queued, killed publishers, interrupted replay installs, cursors across a
 replay and whole records under concurrent writes. It holds a real push open
 with a Git wrapper instead of relying on timing.
 
+Run `python3 -B -m unittest tests.test_agent_records_replay` for joint
+validation and recovery of both stores, interrupted commands, delivery
+evidence and log lines for a task closed on another machine. `HANG` in the
+shared fixture only ends a hung child; tests order events with barriers.
+
 Run `python3 -B -m unittest tests.test_agent_records_publish.ScopedWriteTest`
 for scoped task and changelog writes, dependency traversal, pending commits
 and full audits. The recovery suite checks both live and dead writer

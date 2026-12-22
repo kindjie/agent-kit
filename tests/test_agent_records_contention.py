@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from tests.agent_records_support import BIN
+from tests.agent_records_support import BIN, HANG
 from tests.test_agent_records_publish import PublishFixture
 
 sys.path.insert(0, str(BIN))
@@ -49,7 +49,7 @@ class ContentionFixture(PublishFixture):
     self.intercept(body)
 
   def until(self, condition, message):
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + HANG
     while not condition():
       self.assertLess(time.monotonic(), deadline, message)
       time.sleep(.02)
@@ -71,7 +71,7 @@ class ContentionFixture(PublishFixture):
     return child
 
   def finish(self, child, code=0):
-    out, err = child.communicate(timeout=20)
+    out, err = child.communicate(timeout=HANG)
     self.assertEqual(child.returncode, code, (out, err))
     return err
 
@@ -244,7 +244,7 @@ fi
     self.env.update(TASKS=str(self.tasks))
     self.hold(body)
     child = self.log("near")
-    child.communicate(timeout=20)
+    child.communicate(timeout=HANG)
     self.assertEqual(child.returncode, -signal.SIGKILL)
     self.env["PATH"] = path
 
@@ -318,7 +318,7 @@ class ReplayCursorTest(ContentionFixture):
                      ["earlier"])
     self.assertEqual(int(after["cursor"].split(":")[0]),
                      int(seen["cursor"].split(":")[0]) + 1)
-    out, _ = watch.communicate(timeout=20)
+    out, _ = watch.communicate(timeout=HANG)
     self.assertEqual(watch.returncode, 0, out)
     self.assertIn(" -- earlier", out)
     self.assertNotIn(" -- local", out)

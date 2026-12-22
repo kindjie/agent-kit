@@ -7,7 +7,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 
-from tests.agent_records_support import BIN, RecordsFixture
+from tests.agent_records_support import BIN, HANG, RecordsFixture
 
 
 class PublishFixture(RecordsFixture):
@@ -63,7 +63,7 @@ class PublishFixture(RecordsFixture):
   def failure(self, *args, code=3, command="agent-task"):
     result = subprocess.run(
       [sys.executable, str(BIN / command), "--agent", "agent-a", *args],
-      cwd=self.base, env=self.env, text=True, capture_output=True, timeout=15)
+      cwd=self.base, env=self.env, text=True, capture_output=True, timeout=HANG)
     self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
     return result.stderr
 

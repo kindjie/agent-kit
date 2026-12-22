@@ -709,8 +709,9 @@ therefore go unnoticed during a write. Use each store's `lint` or `doctor`
 for a full audit. Pending changes to other tracked files trigger full
 validation of the publishing store. Sync, two-store publication and stale
 push reconciliation check the complete configured views in temporary
-checkouts without holding a records lock. They lock briefly to add and
-check any commits made meanwhile, then install the result.
+checkouts without holding a records lock. They lock briefly to add any
+commits made meanwhile, check those records and every record that names a
+changed task in either store, then install the result.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
@@ -723,6 +724,16 @@ Replay merges new local lines by time between upstream lines. Upstream
 order is never changed, even when timestamps go backwards. Within each
 gap the next upstream line wins a tie. Two distinct journals can carry
 identical messages.
+
+If another machine closed a task after a local log line was written, replay
+adds the line to the closed task's archived document and keeps the closure.
+This needs one move to `archive/` under the same filename and local commits
+that only add log lines. An owner's own log line also renews its claim, so
+it counts as a header change and is refused, as are other edits, renames and
+a local closure that meets a remote change. Renumbering does not help there.
+Coordinate a repair that keeps both changes. A refused commit blocks the
+local commits after it, because a push sends a commit with all its parents
+and sending later ones first would reorder history.
 
 A replay can place another machine's line before a local line that was
 already read. Task cursors and read acknowledgements from before the replay
@@ -827,8 +838,11 @@ watch past `--timeout`; `--pending-wait 0` exits at once.
 Mutations retain automatic recovery before applying their own transaction.
 Installing a replay is journalled too. If it is interrupted, the next
 writer restores the earlier files or completes the installation, depending
-on whether the branch had moved. A pending journal of this kind needs the
-same version of the tools to recover it.
+on whether a branch had moved. `sync --both` journals both stores before
+changing either, and recovery settles them together, so it needs both
+directories. A pending journal of this kind needs the same version of the
+tools to recover it. An interrupted command stops its Git child before it
+releases a lock.
 `--unlocked` permits a diagnostic read of pending state marked `UNVERIFIED`
 (`authoritative: false` in JSON); it cannot establish completion or ownership.
 A live writer may still hold a lock: readers wait up to `--wait` rather than

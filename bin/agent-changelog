@@ -326,7 +326,8 @@ def main():
       pending = read_journal(root) or (read_journal(tasks) if tasks else None)
       if pending:
         print("journal:", pending.get("operation", pending["id"]))
-        if pending.get("cross") or pending.get("cross_stub"):
+        if any(pending.get(key) for key in
+               ("cross", "cross_stub", "paired")):
           from agent_records_tasks import lint_tasks
           resolve_cross(
             tasks, root, args.keep, args.discard,

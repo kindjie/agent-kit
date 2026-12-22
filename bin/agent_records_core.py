@@ -425,6 +425,21 @@ def inherited_locks():
   return HELD_LOCKS.get() + tuple(HELD_TURNS.get().values())
 
 
+def end_git(proc):
+  """Reap an interrupted Git child, so it cannot write after we unlock."""
+  # Git removes its own lock files on SIGTERM.
+  for sig, limit in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
+    try:
+      os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+      pass  # Already exited. macOS reports EPERM for an unreaped group.
+    try:
+      proc.communicate(timeout=limit)
+      return
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+      pass
+
+
 def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
@@ -449,6 +464,9 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
     raise RecordsError("git timed out: " + " ".join(args), 5)
+  except BaseException:
+    end_git(proc)
+    raise
   if check and proc.returncode:
     raise RecordsError("git " + " ".join(args) +
                        " [exit " + str(proc.returncode) + "]: " +
@@ -866,6 +884,9 @@ def head_bytes(root, relative):
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
     raise RecordsError("git show timed out", 5)
+  except BaseException:
+    end_git(proc)
+    raise
   return out if proc.returncode == 0 else None
 
 
@@ -963,9 +984,56 @@ def recover_single(root, journal=None, keep=(), discard=(), validator=None):
     raise
 
 
+def recover_install(installs):
+  """Settle interrupted installations of [(root, journal)] as one unit.
+
+  If any branch moved, complete every store, else undo every store. All
+  journals stay until every store is settled. One journal left alone
+  therefore belongs to a store that already agrees with the other.
+  """
+  heads = []
+  for root, journal in installs:
+    check_index_lock(root)
+    heads.append(git(root, "rev-parse", "HEAD")[1].strip())
+    if heads[-1] not in (journal["head"], journal["installed"]):
+      raise RecordsError("HEAD diverged during installation", 5)
+  forward = any(head == journal["installed"]
+                for head, (_, journal) in zip(heads, installs))
+  for root, journal in installs:
+    for relative, values in journal["paths"].items():
+      before = state_decode(values["pre"])
+      after = state_decode(values["post"])
+      current = file_bytes(root / relative)
+      # Git removes a file and writes it in place, so an interruption can
+      # also leave it absent or cut short. Anything else is an edit.
+      if current not in (before, after) and not (after or b"").startswith(
+          current or b""):
+        raise RecordsError("conflicting edit during recovery: " +
+                           relative, 5)
+  for head, (root, journal) in zip(heads, installs):
+    for relative, values in journal["paths"].items():
+      restore(root / relative,
+              state_decode(values["post" if forward else "pre"]))
+    if forward and head != journal["installed"]:
+      git(root, "update-ref", "-m", journal["operation"], "HEAD",
+          journal["installed"], head)
+    # The checkout was clean, so the index holds nothing of its own.
+    git(root, "reset", "-q")
+    if snapshot(root) != journal["status"]:
+      raise RecordsError("unjournaled changes appeared during recovery", 5)
+  for root, _ in installs:
+    journal_path(root).unlink()
+
+
 def _recover_single(root, journal, keep, discard, validator):
   journal = journal or read_journal(root)
   if not journal:
+    return
+  if "installed" in journal:
+    if journal["paired"] or keep or discard:
+      raise RecordsError("recovery of an interrupted sync needs both "
+                         "directories and takes no --keep or --discard", 5)
+    recover_install([(root, journal)])
     return
   if journal.get("cross"):
     raise RecordsError("cross-directory recovery needs both directories", 5)
@@ -979,7 +1047,7 @@ def _recover_single(root, journal, keep, discard, validator):
       before = state_decode(values["pre"])
       after = state_decode(values["post"])
       current = file_bytes(root / relative)
-      if not recognised(journal, current, before, after):
+      if current not in (before, after):
         raise RecordsError("conflicting edit during recovery: " +
                            relative, 5)
       restore(root / relative, after)
@@ -995,8 +1063,7 @@ def _recover_single(root, journal, keep, discard, validator):
       if not path.exists():
         raise RecordsError("cannot keep absent path " + relative, 5)
       continue
-    if (not recognised(journal, current, before, after) and
-        relative not in discard):
+    if current not in (before, after) and relative not in discard:
       raise RecordsError("conflicting edit during recovery: " + relative, 5)
     restore(path, before)
     git(root, "reset", "-q", "--", relative)
@@ -1015,23 +1082,11 @@ def _recover_single(root, journal, keep, discard, validator):
   journal_path(root).unlink()
 
 
-def recognised(journal, current, before, after):
-  """Whether recovery may replace these bytes without losing an edit.
-
-  Git installs a replayed file by removing it and writing it in place, so
-  an interrupted install can also leave it absent or cut short.
-  """
-  return current in (before, after) or (
-    "installed" in journal and (after or b"").startswith(current or b""))
-
-
 def single_commit_exists(root, journal):
   old = journal["head"]
   current = git(root, "rev-parse", "HEAD")[1].strip()
   if current == old:
     return False
-  if current == journal.get("installed"):
-    return True
   if git(root, "merge-base", "--is-ancestor", old, current,
          check=False)[0]:
     raise RecordsError("HEAD diverged during mutation", 5)
@@ -1388,6 +1443,16 @@ def _cross_recover(tasks, changes):
   for root in (tasks, changes):
     if root and read_journal(root):
       check_index_lock(root)
+  installs = [(root, journal) for root, journal in
+              ((changes, change_journal), (tasks, task_journal))
+              if journal and "installed" in journal]
+  if installs:
+    if any(journal["paired"] for _, journal in installs) and not (
+        tasks and changes):
+      raise RecordsError("recovery of an interrupted sync needs both "
+                         "directories", 5)
+    recover_install(installs)
+    return _cross_recover(tasks, changes)
   if change_journal and change_journal.get("cross_stub") and not tasks:
     raise RecordsError("cross recovery needs tasks directory", 5)
   if task_journal and not task_journal.get("cross"):
