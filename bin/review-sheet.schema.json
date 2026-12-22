@@ -113,6 +113,10 @@
       ]
     },
     "settings": {
+      "properties": {
+        "layout": {"description": "Use single for one top-level item at a time."},
+        "brand": {"type": "string"}
+      },
       "anyOf": [
         {
           "type": "object"
@@ -250,6 +254,26 @@
         "alt": {
           "type": "string"
         },
+        "clips": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "seconds"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "seconds": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
         "fps": {
           "type": "number",
           "exclusiveMinimum": 0
@@ -294,6 +318,29 @@
               "boolean",
               "null"
             ]
+          }
+        },
+        "views": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "caption"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "caption": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "presentation": {

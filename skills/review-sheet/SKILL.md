@@ -31,6 +31,16 @@ project's canonical importer on the editor's exported decisions before
 recording them. Editor recovery files cannot be merged or checked with
 `--require-complete`.
 
+For one item at a time, choose `"settings": {"layout": "single"}` with
+top-level `items` and item decisions. Use `settings.brand` for an optional
+heading, `keys` for choices and flags, and a text decision for notes.
+Give each item pictures or audio. Use image `alt` labels and optional
+item `views` to switch multiple pictures together. Give each view a plain
+label such as "Shape only (no textures)" and explain the visible change
+in its caption. Audio `clips` take a label and start time in seconds.
+See the command reference for examples and reserved keys. Keep groups,
+side-by-side comparisons and review-wide decisions on the ordinary page.
+
 For question-first cards, use item `presentation.prompt` to name the question
 field, and `before_media` / `after_media` arrays to order the visible fields.
 Unlisted fields collapse into Details after the answers; the original item
