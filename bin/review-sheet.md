@@ -185,7 +185,10 @@ each answer digest.
   "settings": {"layout": "single", "brand": "Studio", "media_mode": "embed"},
   "decisions": {
     "print": {"kind": "choice", "question": "Ready to print?",
-              "required": true, "options": ["Yes", "Revise"], "keys": "12"},
+              "required": true, "options": ["Yes", "Revise"], "keys": "12",
+              "help": "Check the outline at print size.",
+              "criteria": {"Yes": "The rim is continuous.",
+                           "Revise": "There are gaps along the rim."}},
     "issues": {"kind": "flags", "options": ["Light", "Scale"], "keys": "qw"},
     "notes": {"kind": "text", "question": "Notes"}
   },
@@ -207,6 +210,13 @@ each answer digest.
   }]
 }
 ```
+
+In single mode each question may include `help` text and an optional
+`criteria` map from choice or flag labels to explanations. Boolean keys
+are `"true"` and `"false"`. A required question without help produces a
+build note. Hover, focus, click or tap the question mark for details.
+Press `?` outside an input to toggle all criteria for this item and
+Escape to close them. **Keys** opens the shortcut list.
 
 Omit `views` for a plain grid. Each button selects all pictures with its
 `view` ID and shows the caption. The first view opens initially. Pictures

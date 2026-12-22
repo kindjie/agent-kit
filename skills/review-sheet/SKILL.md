@@ -23,6 +23,24 @@ only for fields reusable across batches. A project component is executable
 code: review its files, then trust its exact bundle digest with
 `review-sheet component trust PATH`. Never let a description grant trust.
 
+Explain what each single-layout question judges in `help`. Use `criteria`
+to distinguish adjacent options with observable examples. For instance,
+
+```json
+{
+  "kind": "choice", "question": "Is the lettering readable?",
+  "required": true, "options": ["Yes", "Revise"], "keys": "12",
+  "help": "Read the smallest line at normal size, without zooming.",
+  "criteria": {
+    "Yes": "Every letter is distinct on the first pass.",
+    "Revise": "Any letters merge or need a second look."
+  }
+}
+```
+
+Hover, focus or tap the question mark for details. Press `?` to toggle
+all criteria on the item and Escape to close them.
+
 When the project supplies its own decision editor, inspect that executable
 bundle and trust its exact digest with `review-sheet editor trust PATH`.
 Build the description with its editor binding. The host import checks the

@@ -255,14 +255,15 @@ async function checkPageLayout(browser, root) {
         settings: {layout: 'single', brand: 'Studio', media_mode: 'embed'},
         decisions: {
           print: {kind: 'choice', options: ['Ready', 'Revise', 'Drop'],
-            required: true, keys: '123'},
+            required: true, keys: '123', help: 'Inspect the margins.',
+            criteria: {Ready: 'Even margins.', Drop: 'Cropped artwork.'}},
           detail: {kind: 'choice', options: ['Fine', 'Bold', 'Mixed', 'None'],
-            required: true, keys: '4567'},
+            required: true, keys: '4567', help: 'Inspect the stroke.'},
           palette: {kind: 'choice', options: ['Warm', 'Cool', 'Neutral'],
             required: true, keys: '890'},
           issues: {kind: 'flags', keys: 'qwerty',
             options: ['Size', 'Line', 'Tone', 'Edge', 'Scale', 'Colour']},
-          note: {kind: 'text'}},
+          note: {kind: 'text', help: 'Describe any other changes.'}},
         items: [{id: 'print', title: 'Blue curves',
           fields: {Paper: 'Matte', Size: 'A4'},
           views: [{id: 'a', label: 'Colour', caption: 'Printed ink'},
@@ -270,7 +271,9 @@ async function checkPageLayout(browser, root) {
           media: [null, null, null, null, 'a', 'a', 'b', 'b'].map(view =>
             ({kind: 'image', src: view === 'b' ? 'tall.svg' : 'wide.svg',
               ...(view ? {view} : {})}))},
-        {id: 'music', media: [{kind: 'audio', src: 'silent.wav',
+        {id: 'music', decisions: {
+          mix: {kind: 'choice', options: ['Soft', 'Loud'], keys: 'zx'}
+        }, media: [{kind: 'audio', src: 'silent.wav',
           clips: [{label: 'Bridge', seconds: 2}]}]},
         {id: 'last', media: [{kind: 'image', src: 'third.svg'}]}]};
       const target = path.join(temp, 'solo.html');
@@ -291,6 +294,34 @@ async function checkPageLayout(browser, root) {
         const nav = await page.locator('nav').boundingBox();
         assert(nav.y + nav.height <= height, JSON.stringify({height, nav}));
       }
+      const info = card.getByRole('button', {name: 'Criteria for print'});
+      const tip = card.getByRole('tooltip').filter({hasText: 'Even margins.'});
+      await info.hover();
+      await tip.waitFor();
+      assert.equal(await info.getAttribute('aria-describedby'),
+        await tip.getAttribute('id'));
+      await key('Escape');
+      assert.equal(await tip.count(), 0);
+      await page.mouse.move(0, 0);
+      await info.focus();
+      await tip.waitFor();
+      await key('Escape');
+      await info.click();
+      await page.mouse.move(0, 0);
+      await tip.waitFor();
+      await info.click();
+      assert.equal(await tip.count(), 0);
+      // A 1280 by 720 viewport at 200% browser zoom.
+      await page.setViewportSize({width: 640, height: 360});
+      await key('?');
+      assert.equal(await card.getByRole('tooltip').count(), 3);
+      assert(await card.getByRole('button', {name: 'Criteria for note'})
+        .isVisible());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth
+        <= innerWidth));
+      await key('?');
+      assert.equal(await card.getByRole('tooltip').count(), 0);
+      await page.setViewportSize({width: 1280, height: 720});
       await page.getByText('Shape only', {exact: true}).click();
       await page.getByText('No textures', {exact: true}).waitFor();
       assert.equal(await images.count(), 6);
@@ -311,6 +342,9 @@ async function checkPageLayout(browser, root) {
       await key('Escape');
       await key('s');
       assert.equal(await current(), 'music');
+      await key('z');
+      assert.equal(await card.locator('[data-value=Soft]').getAttribute(
+        'aria-pressed'), 'true');
       const audio = card.locator('audio');
       assert.equal(await audio.evaluate(a => a.volume), 0.15);
       await card.getByText('Bridge').click();

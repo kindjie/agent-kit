@@ -115,3 +115,8 @@ nav button:last-child { margin-left: auto; width: 8rem; background: var(--gold);
   .toolbar, nav { gap: .45rem; }
   .form { padding: 0 1rem; margin: 0; }
 }
+.form button.help { padding: 0; margin-left: .5rem; border-radius: 50%;
+  width: 1.6rem; height: 1.6rem; text-align: center; color: var(--accent); }
+.criteria { border-left: 3px solid var(--accent); margin: .5rem 0;
+  padding: .3rem .65rem; font-size: .94rem; background: var(--bg); }
+.criteria p { margin: .35rem 0; }

@@ -627,12 +627,13 @@ def selected_components(description, description_path, limits):
   return selected, scripts, files
 
 
-def check_definition(name, definition):
+def check_definition(name, definition, single=False):
   identifier(name, 'decision name')
   if not isinstance(definition, dict):
     raise ReviewError(f'{name}: decision must be an object')
   keys_only(definition, ('kind', 'question', 'required', 'authority',
-                         'options', 'keys', 'unit', 'min', 'max'), name)
+                         'options', 'keys', 'unit', 'min', 'max') +
+            (('help', 'criteria') if single else ()), name)
   kind = definition.get('kind')
   if kind not in DECISIONS:
     raise ReviewError(f'{name}: unsupported decision kind: {kind}')
@@ -656,6 +657,20 @@ def check_definition(name, definition):
       raise ReviewError(f'{name}: keys must map one-to-one to options')
     if definition.get('authority') and keys:
       raise ReviewError(f'{name}: authority decisions cannot use hotkeys')
+  help_text = definition.get('help', '')
+  if not isinstance(help_text, str):
+    raise ReviewError(f'{name}: help must be text')
+  if 'criteria' in definition:
+    options = (['true', 'false'] if kind == 'boolean' else
+               definition['options'] if kind in ('choice', 'flags') else [])
+    criteria = definition['criteria']
+    if (not options or not isinstance(criteria, dict) or
+        any(key not in options or not isinstance(value, str) or
+            not value.strip() for key, value in criteria.items())):
+      raise ReviewError(f'{name}: criteria must map option labels to text')
+  if single and definition.get('required') and not help_text.strip():
+    print(f'review-sheet: note: required question {name} has no help',
+          file=sys.stderr)
   if kind == 'number':
     for bound in ('min', 'max'):
       if bound in definition and (isinstance(definition[bound], bool) or
@@ -1164,7 +1179,7 @@ def resolve(path, limits):
     if not isinstance(definitions, dict):
       raise ReviewError(f'{name} must be an object')
     for key, value in definitions.items():
-      check_definition(key, value)
+      check_definition(key, value, single)
   groups = description.get('groups', [])
   top_items = description.get('items', [])
   if not isinstance(groups, list) or not isinstance(top_items, list):
@@ -1211,7 +1226,7 @@ def resolve(path, limits):
     for key, value in group.get('decisions', {}).items():
       if key == 'pick' and 'pick' in group:
         raise ReviewError('duplicate group pick decision')
-      check_definition(key, value)
+      check_definition(key, value, single)
   items = top_items + [i for g in groups for i in g['items']]
   if len(items) > limits['items']:
     raise ReviewError('item count exceeds limit')
@@ -1269,7 +1284,7 @@ def resolve(path, limits):
           not isinstance(item['prefill'].get('values'), dict)):
         raise ReviewError('prefill needs source text and values object')
     for key, value in item.get('decisions', {}).items():
-      check_definition(key, value)
+      check_definition(key, value, single)
     for group in groups:
       if item in group['items']:
         overlap = (set(group.get('decisions', {})) |

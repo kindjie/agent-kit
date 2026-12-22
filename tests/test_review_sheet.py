@@ -88,6 +88,27 @@ class ReviewSheetTest(unittest.TestCase):
       self.write_desc()
       self.run_tool('build', self.desc, '--output', self.page, code=2)
 
+  def test_single_criteria_and_missing_help_advisory(self):
+    self.description.pop('groups')
+    self.description.update(items=[{'id': 'one'}], settings={'layout': 'single'})
+    self.write_desc()
+    def build():
+      return self.run_tool('build', self.desc, '--output', self.page)
+    self.assertIn('verdict has no help', build().stderr)
+    question = self.description['decisions']['verdict']
+    question.update(help='Check alignment.', criteria={'keep': 'Edges line up.'})
+    self.write_desc()
+    self.assertNotIn('has no help', build().stderr)
+    key = 'item:one:verdict'
+    before = json.loads(self.frozen.read_text())['scopes'][key]['digest']
+    question['criteria']['keep'] = 'All four edges line up.'
+    self.write_desc()
+    self.assertNotEqual(before, self.build()['scopes'][key]['digest'])
+    for bad in ({'absent': 'Unlisted'}, [], {'keep': 2}):
+      question['criteria'] = bad
+      self.write_desc()
+      self.run_tool('build', self.desc, '--output', self.page, code=2)
+
   def test_presentation_is_optional_validated_and_bound(self):
     item = self.description['groups'][0]['items'][0]
     baseline = self.build()

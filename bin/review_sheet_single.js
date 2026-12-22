@@ -17,6 +17,7 @@
     toolbar.insertBefore(heading, get('#progress'));
     if (!header.children.length) header.remove();
     const [, importButton, help] = toolbar.querySelectorAll('button');
+    help.textContent = 'Keys';
     download.textContent = 'Export JSON ↓';
     importButton.textContent = 'Import';
     toolbar.append(strip, rated, saved, importButton, download);
@@ -77,27 +78,31 @@
         switches.append(caption, ...controls);
         left.append(switches);
       } else tiles.forEach((tile, at) => audioControls(tile, item.media[at]));
-      const inputs = [];
+      const inputs = [], hints = [];
       card.querySelectorAll('.decision').forEach((node, at) => {
         form.append(node);
+        const key = keys[at], definition = data.scopes[key].definition;
+        if (definition.help || Object.keys(definition.criteria || {}).length)
+          hints.push(questionHelp(node, definition, key.split(':').at(-1),
+            'criteria-' + i + '-' + at));
         const options = node.querySelector('.options');
-        if (options.children.length === 3 && options.querySelector('[data-choice],[data-flag]'))
+        if (options.children.length === 3 &&
+            options.querySelector('[data-choice],[data-flag]'))
           options.classList.add([...options.children].every(option =>
             option.textContent.length <= 12) ? 'short' : 'stack');
         const input = node.querySelector('textarea,input');
         if (!input) return;
-        const key = keys[at];
         inputs.push({input, key, previous: answers[key]});
         if (input.matches('textarea') && !data.scopes[key].authority) {
           input.placeholder = 'Add a note · Esc to return';
-          node.querySelector('button').remove();
+          options.querySelector('button').remove();
           input.addEventListener('input', () => setAnswer(key, input.value));
         }
       });
       const extra = card.querySelector('details');
       if (extra) form.append(extra);
       card.append(left, form);
-      return {dot, inputs, cycle: () => views.length &&
+      return {dot, inputs, hints, cycle: () => views.length &&
         select((selected + 1) % views.length), complete: () =>
         required.length ? required.every(key => state(key) === 'answered') :
           keys.some(key => state(key) === 'answered')};
@@ -111,6 +116,7 @@
       note('All items rated. Export JSON to finish.');
     }
     function move(index) {
+      rows[focused].hints.forEach(hint => hint.show(false));
       rows[focused].dot.removeAttribute('aria-current');
       rows[focused].dot.tabIndex = -1;
       focusItem(index);
@@ -167,6 +173,10 @@
       event.stopPropagation();
       zoom(event.target);
     }, true);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !dialog.open)
+        rows[focused].hints.forEach(hint => hint.show(false));
+    }, true);
     keydown = event => {
       const active = document.activeElement;
       if (event.ctrlKey || event.metaKey || event.altKey || dialog.open ||
@@ -176,7 +186,12 @@
       const card = cards[focused];
       if (active.matches('audio') && ['ArrowLeft', 'ArrowRight', 'Enter', ' ']
           .includes(key)) return;
-      if (key === 'z' || (active.matches('img') && ['Enter', ' '].includes(key)))
+      const hints = rows[focused].hints;
+      if (key === '?' && hints.length) {
+        const open = !hints.every(hint => hint.pinned);
+        hints.forEach(hint => hint.show(open));
+      } else if ((key === 'z' && allItems[focused].media?.[0]?.kind === 'image')
+          || (active.matches('img') && ['Enter', ' '].includes(key)))
         zoom(active.matches('img') ? active :
           card.querySelector('.media:not([hidden]) img'));
       else if (key === 'ArrowLeft' || key === 'k') back();
@@ -194,12 +209,54 @@
     const dialog = document.querySelector('#dialog');
     dialog.replaceChildren(el('h2', '', 'Keyboard controls'), el('p', '',
       '← / → or k / j to move · s skip · n next unrated · u undo · ' +
-      'a first note · c cycle views · z zoom · Esc return. ' +
+      '? toggle all criteria · a first note · c cycle views · z zoom · Esc return. ' +
       'Use the keys beside each choice. Tab to controls and press Enter. ' +
       'Ordinary notes save as you type. Confirm authority answers explicitly.'),
       button('Close', () => dialog.close()));
     dialog.showModal();
   };
+
+  function questionHelp(node, definition, name, id) {
+    const tip = el('div', 'criteria');
+    tip.id = id;
+    tip.setAttribute('role', 'tooltip');
+    if (definition.help) tip.append(text('p', '', definition.help));
+    const options = node.querySelectorAll('[data-choice],[data-flag]');
+    for (const [index, control] of options.entries()) {
+      const label = control.dataset.value;
+      if (!Object.hasOwn(definition.criteria || {}, label)) continue;
+      const line = el('p');
+      line.id = id + '-' + index;
+      line.append(el('b', '', label + ' — '),
+        text('span', '', definition.criteria[label]));
+      control.setAttribute('aria-describedby', line.id);
+      tip.append(line);
+    }
+    const hint = {pinned: false, show(open, pin = open) {
+      hint.pinned = pin;
+      tip.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+    }};
+    const toggle = button('?', () => hint.show(!hint.pinned));
+    toggle.className = 'help';
+    toggle.setAttribute('aria-label', 'Criteria for ' +
+      (definition.question || name));
+    toggle.setAttribute('aria-describedby', id);
+    toggle.setAttribute('aria-controls', id);
+    node.firstElementChild.after(toggle);
+    node.querySelector('.options').before(tip);
+    hint.show(false);
+    const preview = () => { if (!hint.pinned) hint.show(true, false); };
+    toggle.addEventListener('mouseenter', preview);
+    toggle.addEventListener('focus', preview);
+    toggle.addEventListener('blur', () => {
+      if (!hint.pinned) hint.show(false);
+    });
+    node.addEventListener('mouseleave', () => {
+      if (!hint.pinned && document.activeElement !== toggle) hint.show(false);
+    });
+    return hint;
+  }
 
   function audioControls(tile, media) {
     tile.classList.add('track');

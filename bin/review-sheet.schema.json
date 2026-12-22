@@ -206,6 +206,11 @@
             "number"
           ]
         },
+        "help": {"type": "string"},
+        "criteria": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
         "question": {
           "type": "string"
         },
