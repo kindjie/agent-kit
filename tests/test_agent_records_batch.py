@@ -43,8 +43,9 @@ class BatchTest(PublishFixture):
       f"{n} {op} {task} ok" for n, (op, task, *_) in
       enumerate((line.split() for line in script), 1)])
     trace = self.trace.read_text().splitlines()
-    # One layout check before commit, one before push and one clean guard.
-    self.assertEqual(trace.count("ls-files"), 3)
+    # One layout check before commit and one clean guard. The check before the
+    # push reads the commit's own file list.
+    self.assertEqual(trace.count("ls-files"), 2)
     self.assertEqual(trace.count("commit"), 1)
     self.assertEqual(trace.count("push"), 1)
     self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
