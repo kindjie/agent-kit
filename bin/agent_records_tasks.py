@@ -20,7 +20,7 @@ from agent_records_core import (
   mutate_cross, now, one_line, parse_document, parse_time, pending_seconds,
   record_locks,
   render_document, repo_key, require_agent, slug, stamp, sync,
-  lint_layout,
+  is_record, lint_layout,
 )
 
 
@@ -312,12 +312,17 @@ def task_available(records, fields):
 
 
 def task_files(root, archived=False):
-  valid = re.compile(r"T-\d{4,}-[a-z0-9-]+\.md\Z")
-  paths = [p for p in root.glob("T-*-*.md") if valid.fullmatch(p.name)]
+  paths = [p for p in root.glob("T-*-*.md") if is_record(p.name, "tasks")]
   if archived:
     paths += [p for p in (root / "archive").glob("T-*-*.md")
-              if valid.fullmatch(p.name)]
+              if is_record(p.name, "tasks")]
   return sorted(paths)
+
+
+def task_paths_in(root, tree):
+  """Task files of a commit's tree, by path relative to root."""
+  return {name: root / name for name in tree.entries
+          if is_record(name, "tasks")}
 
 
 def task_path(root, ident, archived=True):
@@ -408,7 +413,8 @@ def unread_positions(root, task, lines, after):
 def replayed_logs(root, task):
   """Yield the task's log as it was just before each recent replay."""
   from agent_records_publish import INSTALL
-  output = git(root, "log", "--walk-reflogs", "--format=%H%x09%gs",
+  output = git(root, "log", "--no-show-signature", "--walk-reflogs",
+               "--format=%H%x09%gs",
                "--max-count=" + str(REPLAY_SCAN), "HEAD", check=False)[1]
   entries = [line.split("\t", 1) for line in output.splitlines()]
   names = {path.name for path in task_files(root, True)
@@ -1609,7 +1615,7 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
             errors.append(str(path) + ": asymmetric related")
         except RecordsError:
           errors.append(str(path) + ": missing related task")
-    except (RecordsError, KeyError) as exc:
+    except (RecordsError, KeyError, UnicodeDecodeError) as exc:
       errors.append(str(path) + ": " + str(exc))
   # Iterative traversal keeps long dependency chains independent of recursion.
   visited = set()

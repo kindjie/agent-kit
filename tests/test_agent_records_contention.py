@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from unittest import mock
 
 from tests.agent_records_support import BIN, HANG
 from tests.test_agent_records_publish import PublishFixture
@@ -195,6 +196,17 @@ class PushContentionTest(ContentionFixture):
     self.finish(second)
     self.finish(doctor)
 
+  def test_doctor_looks_again_when_the_queued_push_just_finished(self):
+    self.policy(False)
+    self.task("log", self.example, "queued")
+    # The queued writer delivers between the two looks at the store.
+    with mock.patch.object(core.time, "sleep",
+                           side_effect=lambda _: self.git(
+                             self.tasks, "push", "-q")):
+      report, error, code = core.upstream_drift(self.tasks, False, 5)
+    self.assertEqual((error, code), (None, 0))
+    self.assertIn("ahead 0, behind 0", report)
+
 
 class CrashTest(ContentionFixture):
   def kill(self, child):
@@ -378,13 +390,11 @@ class ReplayCursorTest(ContentionFixture):
 class CatchUpTest(ContentionFixture):
   def test_commits_made_while_preparing_a_replay_join_its_push(self):
     self.append_peer(self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
-    # Hold the publisher after its fetch, in the private checkout.
+    # Hold the publisher after its fetch, while it writes the replay.
     self.hold("""
-case "$*" in *" --template="*)
-  if mkdir "$HELD" 2>/dev/null; then
-    while [ ! -e "$RELEASE" ]; do sleep .02; done
-  fi;;
-esac
+if [ "$7" = write-tree ] && mkdir "$HELD" 2>/dev/null; then
+  while [ ! -e "$RELEASE" ]; do sleep .02; done
+fi
 """)
     first = self.held_log()
     self.run_cmd("agent-task", "--wait", ".001", "show", self.example)

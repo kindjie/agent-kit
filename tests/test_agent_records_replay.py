@@ -2,20 +2,20 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 
 from tests.agent_records_support import BIN, HANG
-from tests.test_agent_records_contention import ContentionFixture, NAME
+from tests.test_agent_records_contention import ContentionFixture, NAME, core
 
-# Hold a publisher in its first private checkout, after its fetch.
+# Hold a publisher at its first use of a commit's files, after its fetch.
 HOLD_PREPARATION = """
-case "$*" in *" --template="*)
-  if mkdir "$HELD" 2>/dev/null; then
-    while [ ! -e "$RELEASE" ]; do sleep .02; done
-  fi;;
-esac
+if [ "$7" = ls-tree ] && grep -q '^fetch$' "$TRACE" &&
+   mkdir "$HELD" 2>/dev/null; then
+  while [ ! -e "$RELEASE" ]; do sleep .02; done
+fi
 """
 
 
@@ -328,15 +328,24 @@ class ArchivedTaskTest(ContentionFixture):
                      self.git(self.tasks, "rev-parse", "HEAD"))
 
   def test_owner_log_follows_without_renewing_the_claim(self):
-    self.task("claim", self.example, "--hours", "1")
+    self.task("claim", self.example)
+    # A log in the same second as the claim would have nothing to renew.
+    path = self.tasks / NAME
+    path.write_text(re.sub(
+      r"(?m)^expires: .*$", "expires: " + core.stamp(
+        core.now() + core.timedelta(hours=1)), path.read_text()))
+    self.git(self.tasks, "commit", "-qam", "Shorten the claim")
+    self.git(self.tasks, "push", "-q")
     self.git(self.peer, "pull", "-q")
     self.task("close", self.example, "cancelled", "--reason", "obsolete",
               root=self.peer)
     self.git(self.peer, "push", "-q")
     self.policy(False)
     self.task("log", self.example, "owner")
-    self.assertNotEqual(self.git(self.tasks, "diff", "HEAD^", "-G^expires:"),
-                        "")
+    old, new = (re.search(r"^expires: (.*)$", self.text(self.tasks, rev),
+                          re.MULTILINE)[1] for rev in ("HEAD^", "HEAD"))
+    self.assertLess(core.parse_time(old), core.parse_time(new),
+                    self.git(self.tasks, "log", "-3", "-p"))
     self.task("log", self.example, "helper", actor="agent-b")
     self.policy()
     self.task("sync")

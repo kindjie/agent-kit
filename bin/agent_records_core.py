@@ -22,6 +22,7 @@ import unicodedata
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -45,6 +46,8 @@ LOG_LINE_RE = re.compile(
 LOCK_WAIT = 400.0
 GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
+PUSH_RETRY = 60.0
+REPO_FILES = ("README.md", ".agent-records", ".gitignore")
 PENDING_WAIT = 60.0
 PENDING_POLL = 0.25
 LOCK_POLL = 0.05
@@ -440,7 +443,8 @@ def end_git(proc):
       pass
 
 
-def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
+def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None, data=None,
+        errors="replace"):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
   if timeout == GIT_TIMEOUT and os.environ.get("AGENT_RECORDS_GIT_TIMEOUT"):
@@ -454,12 +458,13 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
   proc = subprocess.Popen(
     ["git", "-C", str(root), "-c", "core.fsmonitor=false", "-c",
      "gc.auto=0", *args], stdout=subprocess.PIPE,
+    stdin=None if data is None else subprocess.PIPE,
     stderr=subprocess.PIPE, start_new_session=True,
     pass_fds=inherited_locks() if writes_git_state else (),
     env={**os.environ, **env} if env else None,
   )
   try:
-    out, err = proc.communicate(timeout=timeout)
+    out, err = proc.communicate(data, timeout=timeout)
   except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
@@ -471,8 +476,19 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
     raise RecordsError("git " + " ".join(args) +
                        " [exit " + str(proc.returncode) + "]: " +
                        err.decode(errors="replace").strip(), 1)
-  return (proc.returncode, out.decode(errors="replace"),
+  return (proc.returncode, out.decode(errors=errors),
           err.decode(errors="replace"))
+
+
+def git_paths(root, *args, data=None):
+  """The fields of `git ... -z`, keeping bytes that are not UTF-8 distinct."""
+  return git(root, *args, data=data,
+             errors="surrogateescape")[1].split("\0")[:-1]
+
+
+def undecodable(path):
+  """Whether git_paths() found bytes in this path that are not UTF-8."""
+  return bool(re.search("[\udc80-\udcff]", path))
 
 
 def git_root(path):
@@ -501,9 +517,10 @@ def validate_root(root, kind):
   return read_marker(root, kind)
 
 
-def read_marker(root, kind=None, code=2):
+def read_marker(root, kind=None, code=2, raw=None):
   try:
-    data = json.loads((root / ".agent-records").read_text())
+    data = json.loads((root / ".agent-records").read_bytes()
+                      if raw is None else raw)
   except (OSError, ValueError):
     raise RecordsError("missing or invalid .agent-records marker", code)
   if not isinstance(data, dict):
@@ -519,25 +536,45 @@ def read_marker(root, kind=None, code=2):
 
 
 def allowed_path(path, kind):
-  if path in ("README.md", ".agent-records", ".gitignore"):
+  if path in REPO_FILES:
     return True
   if kind == "tasks":
-    return path == ".next-id" or bool(re.fullmatch(
-      r"(?:archive/)?T-\d{4,}-[a-z0-9-]+\.md", path))
+    return path == ".next-id" or is_record(path, kind)
   return bool(re.fullmatch(
     r"entries/[0-9-]+-[a-z0-9-]+\.md|mistakes/[0-9-]+-[a-z0-9-]+\.md",
     path))
 
 
-def lint_layout(root, kind):
-  allowed = read_marker(root, kind).get("allow", [])
+def is_record(path, kind):
+  """Whether lint reads this file as a record. The marker can allow others."""
+  return bool(re.fullmatch(
+    r"(?:archive/)?T-\d{4,}-[a-z0-9-]+\.md" if kind == "tasks" else
+    r"(?:entries|mistakes)/[^/]*\.md", path))
+
+
+def layout_errors(modes, kind, allowed):
+  """Check tracked paths, given {path: Git file mode}."""
   errors = []
-  for path in git(root, "ls-files")[1].splitlines():
-    if not allowed_path(path, kind) and not any(
+  for path, mode in modes.items():
+    if undecodable(path):
+      errors.append("path is not UTF-8: " + ascii(path))
+    elif not allowed_path(path, kind) and not any(
         path == item or path.startswith(item.rstrip("/") + "/")
         for item in allowed):
       errors.append("unexpected tracked path: " + path)
+    elif not mode.startswith("100") and (
+        is_record(path, kind) or path in (".next-id", ".agent-records")):
+      errors.append("not a regular file: " + path)
   return errors
+
+
+def lint_layout(root, kind):
+  allowed = read_marker(root, kind).get("allow", [])
+  modes = {}
+  for item in git_paths(root, "ls-files", "-s", "-z"):
+    meta, path = item.split("\t", 1)
+    modes[path] = meta.split()[0]
+  return layout_errors(modes, kind, allowed)
 
 
 def init_repo(root, kind, adopt=False, allow=()):
@@ -557,8 +594,9 @@ def init_repo(root, kind, adopt=False, allow=()):
     gitdir = Path(git(root, "rev-parse", "--absolute-git-dir")[1].strip())
     if common != gitdir.resolve():
       raise RecordsError("--adopt requires a main checkout", 2)
-    tracked = git(root, "ls-files")[1].splitlines()
-    bad = [p for p in tracked if not allowed_path(p, kind) and
+    tracked = git_paths(root, "ls-files", "-z")
+    bad = [p for p in tracked if undecodable(p) or
+           not allowed_path(p, kind) and
            not any(p == a or p.startswith(a.rstrip("/") + "/")
                    for a in allow)]
     if bad:
@@ -642,6 +680,7 @@ def init_repo(root, kind, adopt=False, allow=()):
   return root
 
 
+@lru_cache(maxsize=None)
 def git_path(root, name):
   return Path(git(root, "rev-parse", "--path-format=absolute",
                   "--git-path", name)[1].strip())
@@ -1119,7 +1158,8 @@ def single_commit_exists(root, journal):
   if git(root, "merge-base", "--is-ancestor", old, current,
          check=False)[0]:
     raise RecordsError("HEAD diverged during mutation", 5)
-  output = git(root, "log", old + ".." + current, "--format=%B%x00",
+  output = git(root, "log", "--no-show-signature", old + ".." + current,
+               "--format=%B%x00",
                "--fixed-strings", "--grep=Records-Journal: " +
                journal["id"])[1]
   matches = [message for message in output.split("\x00")
@@ -1408,7 +1448,8 @@ def commit_exists(root, journal, side):
   if git(root, "merge-base", "--is-ancestor", old, "HEAD",
          check=False)[0]:
     raise RecordsError("HEAD diverged during cross recovery", 5)
-  _, output, _ = git(root, "log", old + "..HEAD", "--format=%H%x00%B%x00",
+  _, output, _ = git(root, "log", "--no-show-signature", old + "..HEAD",
+                     "--format=%H%x00%B%x00",
                      "--fixed-strings", "--grep=Records-Journal: " +
                      journal["id"])
   hits = []
@@ -1859,7 +1900,9 @@ def upstream_drift(root, allow_drift, wait):
     time.sleep(4 * LOCK_POLL)
     try:
       with publication_turn([root], 0):
-        break
+        # The queued push may have finished since, so do not report it.
+        if git(root, "rev-list", "-1", target.tracking + "..HEAD")[1]:
+          break
     except RecordsError:
       pass
   return None, report, 1

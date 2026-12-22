@@ -11,7 +11,7 @@ import sys
 import time
 from unittest import mock
 
-from tests.agent_records_support import BIN, RecordsFixture
+from tests.agent_records_support import BIN, HANG, RecordsFixture
 
 
 class RecoveryTest(RecordsFixture):
@@ -64,13 +64,13 @@ class RecoveryTest(RecordsFixture):
            time.monotonic() < deadline):
       time.sleep(0.02)
     self.assertTrue((self.base / "signing-done").exists())
-    time.sleep(0.1)
+    # Git still has to finish its commit, and must release the lock then.
     probe = subprocess.run(
       [sys.executable, "-c", "import fcntl, sys\n"
        "with open(sys.argv[1], 'r+b') as lock:\n"
-       "  fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
+       "  fcntl.flock(lock, fcntl.LOCK_EX)\n",
        str(self.tasks / ".records.lock")], env=env, capture_output=True,
-      text=True)
+      text=True, timeout=HANG)
     self.assertEqual(probe.returncode, 0, probe.stderr)
     self.run_cmd("agent-task", "list", env=env, code=5)
     self.run_cmd("agent-task", "--agent", "agent-a", "recover", env=env)

@@ -455,7 +455,7 @@ fi
     task = self.task("new", "--title", "Example")
     remote, peer = self.pair(self.tasks)
     self.policy()
-    self.env["PEER"] = str(peer)
+    self.env.update(PEER=str(peer), AGENT_RECORDS_PUSH_RETRY="0")
     self.intercept("""
 if [ "$7" = push ]; then
   "$REAL_GIT" -C "$PEER" commit -q --allow-empty -m race || exit 1
@@ -478,7 +478,8 @@ fi
     remote, peer = self.pair(self.tasks)
     name = "T-0001-example.md"
     self.append_peer(peer, "- 2099-01-01 00:00:00 +0000 agent-b -- first\n")
-    self.env.update(PEER=str(peer), TASK_FILE=str(peer / name))
+    self.env.update(PEER=str(peer), TASK_FILE=str(peer / name),
+                    AGENT_RECORDS_PUSH_RETRY="0")
     self.policy()
     self.intercept("""
 if [ "$7" = push ] && [ "$(grep -c '^push$' "$TRACE")" = 2 ]; then

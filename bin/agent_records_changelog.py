@@ -14,7 +14,7 @@ from agent_records_core import (
   git, one_line,
   parse_document, parse_record_date, record_locks, render_document,
   repo_key, slug,
-  stamp, lint_layout, config, pending_seconds,
+  stamp, is_record, lint_layout, config, pending_seconds,
 )
 
 
@@ -96,8 +96,8 @@ def record_path(root, value):
   return path
 
 
-def read_record(path):
-  return parse_document(path.read_bytes())
+def read_record(path, raw=None):
+  return parse_document(path.read_bytes() if raw is None else raw)
 
 
 def put_record(fields, order, body, mistake=False):
@@ -407,23 +407,31 @@ def migrate(root, args, agent, push, tasks_root=None):
            other=tasks_root)
 
 
-def lint_records(root, tasks_root=None, touched=None):
-  errors = lint_layout(root, "changelog")
+def lint_records(root, tasks_root=None, touched=None, trees=None):
+  """With trees, read both stores there. The caller checks their layout."""
+  own, linked = ((trees["changelog"], trees.get("tasks")) if trees else
+                 ({}, {}))
+  errors = [] if trees else lint_layout(root, "changelog")
   if tasks_root:
-    from agent_records_tasks import CLOSED, read_task, task_files
-    task_paths = {}
-    for path in task_files(tasks_root, True):
+    from agent_records_tasks import CLOSED, read_task, task_files, task_paths_in
+    task_paths, found = {}, {}
+    for path in (task_paths_in(tasks_root, linked).values() if trees else
+                 task_files(tasks_root, True)):
       ident = "-".join(path.name.split("-", 2)[:2])
       # As in task_path(), only a unique filename can resolve a link.
       task_paths[ident] = None if ident in task_paths else path
-  if touched is None:
-    paths = sorted((root / "entries").glob("*.md")) + sorted(
-      (root / "mistakes").glob("*.md"))
+  if touched is None and trees:
+    paths = sorted(root / name for name in own.entries
+                   if is_record(name, "changelog"))
+  elif touched is None:
+    paths = sorted(path for name in ("entries", "mistakes")
+                   for path in (root / name).glob("*")
+                   if is_record(name + "/" + path.name, "changelog"))
   else:
     paths = [root / name for name in sorted(touched)]
   for path in paths:
     try:
-      fields, _, _ = read_record(path)
+      fields, _, _ = read_record(path, own.get(str(path.relative_to(root))))
       mistake = path.parent.name == "mistakes"
       keys = ((MISTAKE_ORDER[:11] + ("prevention",))
               if mistake else ENTRY_ORDER[:9])
@@ -450,15 +458,18 @@ def lint_records(root, tasks_root=None, touched=None):
       if tasks_root:
         for ident in comma(fields.get("tasks", "")):
           target = task_paths.get(ident)
-          try:
-            task = read_task(target)[0] if target else None
-          except RecordsError:
-            task = None
+          if ident not in found:
+            try:
+              found[ident] = read_task(target, linked.get(str(
+                target.relative_to(tasks_root))))[0] if target else None
+            except RecordsError:
+              found[ident] = None
+          task = found[ident]
           if task is None:
             errors.append(str(path) + ": missing task " + ident)
           elif task["status"] in CLOSED and fields["status"] == "open":
             errors.append(str(path) + ": open record names archived task")
-    except (RecordsError, KeyError) as exc:
+    except (RecordsError, KeyError, UnicodeDecodeError) as exc:
       errors.append(str(path) + ": " + str(exc))
   return errors
 
