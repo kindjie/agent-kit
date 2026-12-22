@@ -23,6 +23,24 @@ only for fields reusable across batches. A project component is executable
 code: review its files, then trust its exact bundle digest with
 `review-sheet component trust PATH`. Never let a description grant trust.
 
+Explain what each single-layout question judges in `help`. Use `criteria`
+to distinguish adjacent options with observable examples. For instance,
+
+```json
+{
+  "kind": "choice", "question": "Is the lettering readable?",
+  "required": true, "options": ["Yes", "Revise"], "keys": "12",
+  "help": "Read the smallest line at normal size, without zooming.",
+  "criteria": {
+    "Yes": "Every letter is distinct on the first pass.",
+    "Revise": "Any letters merge or need a second look."
+  }
+}
+```
+
+Hover, focus or tap the question mark for details. Press `?` to toggle
+all criteria on the item and Escape to close them.
+
 When the project supplies its own decision editor, inspect that executable
 bundle and trust its exact digest with `review-sheet editor trust PATH`.
 Build the description with its editor binding. The host import checks the
@@ -30,6 +48,16 @@ recovery envelope and reports `project_validation: "not-run"`. Run the
 project's canonical importer on the editor's exported decisions before
 recording them. Editor recovery files cannot be merged or checked with
 `--require-complete`.
+
+For one item at a time, choose `"settings": {"layout": "single"}` with
+top-level `items` and item decisions. Use `settings.brand` for an optional
+heading, `keys` for choices and flags, and a text decision for notes.
+Give each item pictures or audio. Use image `alt` labels and optional
+item `views` to switch multiple pictures together. Give each view a plain
+label such as "Shape only (no textures)" and explain the visible change
+in its caption. Audio `clips` take a label and start time in seconds.
+See the command reference for examples and reserved keys. Keep groups,
+side-by-side comparisons and review-wide decisions on the ordinary page.
 
 For question-first cards, use item `presentation.prompt` to name the question
 field, and `before_media` / `after_media` arrays to order the visible fields.

@@ -170,6 +170,76 @@ signal. Its own event callbacks retain explicit error handling: hook wrappers
 do not contain arbitrary asynchronous work. Host media cleanup runs separately
 even if view disposal fails.
 
+## One item at a time
+
+Choose `settings.layout` **single** for top-level `items` with item decisions.
+Use the ordinary page for groups, side-by-side comparisons, review-wide
+decisions or project editors. Omitting the layout keeps the existing page.
+Use a fresh review ID when changing layouts. The page code forms part of
+each answer digest.
+
+```json
+{
+  "review": "lamp-studies",
+  "title": "Design review",
+  "settings": {"layout": "single", "brand": "Studio", "media_mode": "embed"},
+  "decisions": {
+    "print": {"kind": "choice", "question": "Ready to print?",
+              "required": true, "options": ["Yes", "Revise"], "keys": "12",
+              "help": "Check the outline at print size.",
+              "criteria": {"Yes": "The rim is continuous.",
+                           "Revise": "There are gaps along the rim."}},
+    "issues": {"kind": "flags", "options": ["Light", "Scale"], "keys": "qw"},
+    "notes": {"kind": "text", "question": "Notes"}
+  },
+  "items": [{
+    "id": "lamp", "title": "Desk lamp", "fields": {"Height": "42 cm"},
+    "views": [
+      {"id": "finish", "label": "Full colour",
+       "caption": "Painted finish in daylight."},
+      {"id": "form", "label": "Shape only (no textures)",
+       "caption": "Grey surfaces show the shape without paint or grain."}
+    ],
+    "media": [
+      {"kind": "image", "src": "room.png", "alt": "In context"},
+      {"kind": "image", "src": "lamp.png", "view": "finish", "alt": "Whole"},
+      {"kind": "image", "src": "rim.png", "view": "finish", "alt": "Rim"},
+      {"kind": "image", "src": "plain.png", "view": "form", "alt": "Whole"},
+      {"kind": "image", "src": "edge.png", "view": "form", "alt": "Rim"}
+    ]
+  }]
+}
+```
+
+In single mode each question may include `help` text and an optional
+`criteria` map from choice or flag labels to explanations. Boolean keys
+are `"true"` and `"false"`. A required question without help produces a
+build note. Hover, focus, click or tap the question mark for details.
+Press `?` outside an input to toggle all criteria for this item and
+Escape to close them. **Keys** opens the shortcut list.
+
+Omit `views` for a plain grid. Each button selects all pictures with its
+`view` ID and shows the caption. The first view opens initially. Pictures
+without a view stay visible. Use `alt` for short tile labels. Click a picture
+or Tab to it and press Enter to enlarge it. Escape closes it.
+
+An item can instead contain one or more audio tracks. For example, use
+`{"kind":"audio","src":"loop.wav","alt":"Take 1","clips":[{"label":"Bridge","seconds":24.5}]}`
+in its media list. Clip buttons play from that offset. Stop resets to the
+beginning. Changing items pauses playback. Gain starts at 0.15 by default
+and `settings.gain` can set a value from 0 to 0.5.
+
+Use arrows or `j`/`k` to move, `s` to skip, `n` for the next unrated item,
+`u` to undo, `c` to cycle views, `z` to zoom and `a` for the first note.
+These additional shortcuts reserve `a`, `c` and `s` in single mode. Use the
+displayed choice and flag keys or Tab and Enter. Ordinary text saves as
+you type. Escape returns to rating. Authority decisions still require
+confirmation. A segment counts as rated when all required answers are
+current, or any answer is current if none are required. Select a segment
+to jump. The local draft resumes on the last item. **Sheet** contains
+reviewer, draft cleanup and download details. Export and import use the
+same results format as the ordinary page.
+
 ## Description and decisions
 
 ```json

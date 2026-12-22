@@ -84,6 +84,12 @@ save/escape shortcuts, sheet-specific download names, safe inline code,
 reading measure and dark-mode checks. It measures the pinned bar and card
 placement at 1440 by 900 and 1280 by 720, including focus mode. Run it alone
 with `node tests/review_sheet_page_checks.cjs .` for focused Chrome feedback.
+The single layout fixture covers six viewport heights from 720 to 960,
+narrow dark mode, named image sets, keyboard zoom, navigation, progress,
+notes, inline help on hover, focus and click, criteria reflow at the CSS
+viewport equivalent of 200% zoom, audio decision shortcuts, silent playback
+and seeking, draft recovery and both browser
+and CLI import. Use system Chrome for the playback check.
 The cases also cover select/button/link/native-media focus, a non-colour
 selected-answer mark, legacy field visibility, prompt emphasis, media before,
 between or after fields, and collapsed details after answer controls. Python

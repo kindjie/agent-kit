@@ -65,6 +65,50 @@ class ReviewSheetTest(unittest.TestCase):
     self.assertIn('Content-Security-Policy', self.page.read_text())
     self.assertNotIn('https://', self.page.read_text())
 
+  def test_single_is_opt_in_and_validates_media(self):
+    self.description.pop('groups')
+    item = {'id': 'one', 'media': [{'kind': 'image', 'src': 'sample.txt'}]}
+    self.description['items'] = [item]
+    self.write_desc()
+    baseline = self.build()
+    self.assertFalse(any('review_sheet_single' in f for f in baseline['files']))
+    self.description['settings'] = {'layout': 'single', 'brand': 'Lab'}
+    self.write_desc()
+    single = self.build()
+    self.assertTrue(any('review_sheet_single' in f for f in single['files']))
+    key = 'item:one:verdict'
+    self.assertNotEqual(single['scopes'][key]['digest'],
+                        baseline['scopes'][key]['digest'])
+    for bad in ({'views': [{'id': 'none', 'label': 'No pictures'}]},
+                {'media': [{'kind': 'audio', 'src': 'sample.txt',
+                            'clips': [{'label': 'Start', 'seconds': -1}]}]},
+                {'media': [{'kind': 'image', 'src': 'sample.txt',
+                            'clips': []}]}):
+      self.description['items'] = [{**item, **bad}]
+      self.write_desc()
+      self.run_tool('build', self.desc, '--output', self.page, code=2)
+
+  def test_single_criteria_and_missing_help_advisory(self):
+    self.description.pop('groups')
+    self.description.update(items=[{'id': 'one'}], settings={'layout': 'single'})
+    self.write_desc()
+    def build():
+      return self.run_tool('build', self.desc, '--output', self.page)
+    self.assertIn('verdict has no help', build().stderr)
+    question = self.description['decisions']['verdict']
+    question.update(help='Check alignment.', criteria={'keep': 'Edges line up.'})
+    self.write_desc()
+    self.assertNotIn('has no help', build().stderr)
+    key = 'item:one:verdict'
+    before = json.loads(self.frozen.read_text())['scopes'][key]['digest']
+    question['criteria']['keep'] = 'All four edges line up.'
+    self.write_desc()
+    self.assertNotEqual(before, self.build()['scopes'][key]['digest'])
+    for bad in ({'absent': 'Unlisted'}, [], {'keep': 2}):
+      question['criteria'] = bad
+      self.write_desc()
+      self.run_tool('build', self.desc, '--output', self.page, code=2)
+
   def test_presentation_is_optional_validated_and_bound(self):
     item = self.description['groups'][0]['items'][0]
     baseline = self.build()

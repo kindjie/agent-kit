@@ -627,12 +627,13 @@ def selected_components(description, description_path, limits):
   return selected, scripts, files
 
 
-def check_definition(name, definition):
+def check_definition(name, definition, single=False):
   identifier(name, 'decision name')
   if not isinstance(definition, dict):
     raise ReviewError(f'{name}: decision must be an object')
   keys_only(definition, ('kind', 'question', 'required', 'authority',
-                         'options', 'keys', 'unit', 'min', 'max'), name)
+                         'options', 'keys', 'unit', 'min', 'max') +
+            (('help', 'criteria') if single else ()), name)
   kind = definition.get('kind')
   if kind not in DECISIONS:
     raise ReviewError(f'{name}: unsupported decision kind: {kind}')
@@ -656,6 +657,20 @@ def check_definition(name, definition):
       raise ReviewError(f'{name}: keys must map one-to-one to options')
     if definition.get('authority') and keys:
       raise ReviewError(f'{name}: authority decisions cannot use hotkeys')
+  help_text = definition.get('help', '')
+  if not isinstance(help_text, str):
+    raise ReviewError(f'{name}: help must be text')
+  if 'criteria' in definition:
+    options = (['true', 'false'] if kind == 'boolean' else
+               definition['options'] if kind in ('choice', 'flags') else [])
+    criteria = definition['criteria']
+    if (not options or not isinstance(criteria, dict) or
+        any(key not in options or not isinstance(value, str) or
+            not value.strip() for key, value in criteria.items())):
+      raise ReviewError(f'{name}: criteria must map option labels to text')
+  if single and definition.get('required') and not help_text.strip():
+    print(f'review-sheet: note: required question {name} has no help',
+          file=sys.stderr)
   if kind == 'number':
     for bound in ('min', 'max'):
       if bound in definition and (isinstance(definition[bound], bool) or
@@ -688,6 +703,8 @@ def check_value(definition, value, limits):
 
 def check_hotkeys(description, groups, items, component_keys):
   reserved = set('jkJKnfu?/')
+  if description.get('settings', {}).get('layout') == 'single':
+    reserved.update('asc')
   for item in items:
     definitions = dict(description.get('decisions_review', {}))
     for group in groups:
@@ -884,7 +901,7 @@ def preset_command(args):
         raise ReviewError(f'preset {field} contains a local path')
   settings = saved.get('settings', {})
   if not isinstance(settings, dict) or set(settings) - {
-      'layout', 'media_mode', 'gain', 'controls'}:
+      'layout', 'media_mode', 'gain', 'controls', 'brand'}:
     raise ReviewError('preset settings contain unsupported fields')
   print(json.dumps(saved, indent=2, sort_keys=True))
   if args.write:
@@ -908,6 +925,7 @@ def scopes_for(description, component_hashes, page_core_hashes):
              'fields': item.get('fields', {}),
              **({'presentation': item['presentation']}
                 if 'presentation' in item else {}),
+             **({'views': item['views']} if 'views' in item else {}),
              'evidence': item.get('evidence', {}),
              'media': [m.copy() for m in item.get('media', [])]}
             for item in items]
@@ -1078,6 +1096,43 @@ def check_comparison(group):
     raise ReviewError('comparison supports pick best only')
 
 
+def check_single_media(item):
+  views = item.get('views', [])
+  if not isinstance(views, list):
+    raise ReviewError('views must be an array')
+  ids = set()
+  for view in views:
+    keys_only(view, ('id', 'label', 'caption'), 'view')
+    identifier(view.get('id'), 'view id')
+    if view['id'] in ids or any(not isinstance(view.get(k), str) or
+                                not view[k].strip()
+                                for k in ('label', 'caption')):
+      raise ReviewError('each view needs a unique id, a label and a caption')
+    ids.add(view['id'])
+  media = item.get('media', [])
+  kinds = {m['kind'] for m in media}
+  if len(kinds) > 1 or kinds - {'audio', 'image'}:
+    raise ReviewError('single items support pictures or audio')
+  used = set()
+  for entry in media:
+    if 'view' in entry:
+      if entry['kind'] != 'image' or not isinstance(entry['view'], str):
+        raise ReviewError('view must name an image view')
+      used.add(entry['view'])
+    if 'clips' not in entry:
+      continue
+    if entry['kind'] != 'audio' or not isinstance(entry['clips'], list):
+      raise ReviewError('clips must be an array on audio')
+    for clip in entry['clips']:
+      keys_only(clip, ('label', 'seconds'), 'clip')
+      start = clip.get('seconds')
+      if (not isinstance(clip.get('label'), str) or not clip['label'].strip()
+          or type(start) not in (float, int) or not 0 <= start < math.inf):
+        raise ReviewError('clips need labels and nonnegative seconds')
+  if used != ids:
+    raise ReviewError('image view names must match declared views')
+
+
 def resolve(path, limits):
   source = read_json(path, limits['page'])
   if not isinstance(source, dict):
@@ -1106,8 +1161,11 @@ def resolve(path, limits):
   if description['privacy'] not in ('private', 'shareable'):
     raise ReviewError('privacy must be private or shareable')
   settings = description.get('settings', {})
-  keys_only(settings, ('layout', 'media_mode', 'gain', 'controls'),
-            'settings')
+  single = isinstance(settings, dict) and settings.get('layout') == 'single'
+  keys_only(settings, ('layout', 'media_mode', 'gain', 'controls') +
+            (('brand',) if single else ()), 'settings')
+  if not isinstance(settings.get('brand', ''), str):
+    raise ReviewError('brand must be text')
   if settings.get('media_mode', 'reference') not in ('reference', 'embed'):
     raise ReviewError('settings media_mode must be reference or embed')
   if ('gain' in settings and (isinstance(settings['gain'], bool) or
@@ -1121,11 +1179,14 @@ def resolve(path, limits):
     if not isinstance(definitions, dict):
       raise ReviewError(f'{name} must be an object')
     for key, value in definitions.items():
-      check_definition(key, value)
+      check_definition(key, value, single)
   groups = description.get('groups', [])
   top_items = description.get('items', [])
   if not isinstance(groups, list) or not isinstance(top_items, list):
     raise ReviewError('groups and items must be arrays')
+  if single and (not top_items or groups or 'editor' in description or
+                 description.get('decisions_review')):
+    raise ReviewError('single needs top-level items and item decisions only')
   ids = set()
   group_ids = set()
   for group in groups:
@@ -1165,7 +1226,7 @@ def resolve(path, limits):
     for key, value in group.get('decisions', {}).items():
       if key == 'pick' and 'pick' in group:
         raise ReviewError('duplicate group pick decision')
-      check_definition(key, value)
+      check_definition(key, value, single)
   items = top_items + [i for g in groups for i in g['items']]
   if len(items) > limits['items']:
     raise ReviewError('item count exceeds limit')
@@ -1174,6 +1235,9 @@ def resolve(path, limits):
                       selected.items()}
   page_core = {name: (ROOT / name).read_bytes() for name in
                ('review_sheet_page.js', 'review_sheet_page.css')}
+  if single:
+    for name in ('review_sheet_single.js', 'review_sheet_single.css'):
+      page_core[name] = (ROOT / name).read_bytes()
   page_core_hashes = {name: hashlib.sha256(raw).hexdigest()
                       for name, raw in page_core.items()}
   files.update({str(ROOT / name): hash_ for name, hash_ in
@@ -1182,7 +1246,8 @@ def resolve(path, limits):
   embedded = {}
   for item in items:
     keys_only(item, ('id', 'title', 'fields', 'evidence', 'decisions',
-                     'media', 'prefill', 'presentation'), 'item')
+                     'media', 'prefill', 'presentation') +
+              (('views',) if single else ()), 'item')
     identifier(item.get('id'), 'item id')
     if 'title' in item and not isinstance(item['title'], str):
       raise ReviewError('item title must be text')
@@ -1219,7 +1284,7 @@ def resolve(path, limits):
           not isinstance(item['prefill'].get('values'), dict)):
         raise ReviewError('prefill needs source text and values object')
     for key, value in item.get('decisions', {}).items():
-      check_definition(key, value)
+      check_definition(key, value, single)
     for group in groups:
       if item in group['items']:
         overlap = (set(group.get('decisions', {})) |
@@ -1236,6 +1301,8 @@ def resolve(path, limits):
                         + ', '.join(sorted(overlap)))
     if not isinstance(item.get('media', []), list):
       raise ReviewError('media must be an array')
+    if single:
+      check_single_media(item)
     authoritative = any(d.get('authority') for d in {
       **description.get('decisions', {}), **item.get('decisions', {})
     }.values())
@@ -1258,8 +1325,8 @@ def resolve(path, limits):
                         if isinstance(media, dict) and
                         media.get('kind') == 'image'), None)
     for media in item.get('media', []):
-      keys_only(media, ('kind', 'src', 'alt', 'fps', 'sha256', 'mode', 'view'),
-                'media')
+      keys_only(media, ('kind', 'src', 'alt', 'fps', 'sha256', 'mode', 'view') +
+                (('clips',) if single else ()), 'media')
       kind = media.get('kind')
       if kind not in selected:
         raise ReviewError(f'unsupported media kind: {kind}')
@@ -1457,11 +1524,20 @@ def build(args):
 def make_page(description, scopes, resolved_hash, scripts, limits, output,
               page_core, editor=None):
   css = page_core['review_sheet_page.css'].decode('utf-8')
+  if 'review_sheet_single.css' in page_core:
+    css += '\n' + page_core['review_sheet_single.css'].decode('utf-8')
   if editor and page_core.get('editor_styles'):
     css += '\n' + page_core['editor_styles'].decode('utf-8')
   # Hash the same text the HTML parser exposes inside the style element.
   css = css.replace('\r\n', '\n').replace('\r', '\n')
   core = page_core['review_sheet_page.js'].decode('utf-8')
+  if 'review_sheet_single.js' in page_core:
+    # Share private page state without changing the core bytes bound into
+    # every existing draft. Insert only at the outer closure boundary.
+    body, end, tail = core.rpartition('})();')
+    if not end or tail.strip():
+      raise ReviewError('missing review page closure')
+    core = body + page_core['review_sheet_single.js'].decode('utf-8') + '\n' + end
   component_specs = {}
   for bundle, contents in scripts:
     manifest = bundle['manifest']

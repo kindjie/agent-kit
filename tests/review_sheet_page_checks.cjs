@@ -239,6 +239,147 @@ async function checkPageLayout(browser, root) {
     const imageBuilt = spawnSync(path.join(root, 'bin/review-sheet'),
       ['build', imageInput, '--output', imagePage], {encoding: 'utf8'});
     assert.equal(imageBuilt.status, 0, imageBuilt.stderr);
+    await test('single layout', async page => {
+      const errors = [];
+      page.on('pageerror', error => errors.push(String(error)));
+      const silent = Buffer.alloc(44 + 32000, 128);
+      silent.write('RIFF'); silent.writeUInt32LE(silent.length - 8, 4);
+      silent.write('WAVEfmt ', 8); silent.writeUInt32LE(16, 16);
+      silent.writeUInt16LE(1, 20); silent.writeUInt16LE(1, 22);
+      silent.writeUInt32LE(8000, 24); silent.writeUInt32LE(8000, 28);
+      silent.writeUInt16LE(1, 32); silent.writeUInt16LE(8, 34);
+      silent.write('data', 36); silent.writeUInt32LE(32000, 40);
+      fs.writeFileSync(path.join(temp, 'silent.wav'), silent);
+      const sample = {
+        review: 'solo', title: 'Print review',
+        settings: {layout: 'single', brand: 'Studio', media_mode: 'embed'},
+        decisions: {
+          print: {kind: 'choice', options: ['Ready', 'Revise', 'Drop'],
+            required: true, keys: '123', help: 'Inspect the margins.',
+            criteria: {Ready: 'Even margins.', Drop: 'Cropped artwork.'}},
+          detail: {kind: 'choice', options: ['Fine', 'Bold', 'Mixed', 'None'],
+            required: true, keys: '4567', help: 'Inspect the stroke.'},
+          palette: {kind: 'choice', options: ['Warm', 'Cool', 'Neutral'],
+            required: true, keys: '890'},
+          issues: {kind: 'flags', keys: 'qwerty',
+            options: ['Size', 'Line', 'Tone', 'Edge', 'Scale', 'Colour']},
+          note: {kind: 'text', help: 'Describe any other changes.'}},
+        items: [{id: 'print', title: 'Blue curves',
+          fields: {Paper: 'Matte', Size: 'A4'},
+          views: [{id: 'a', label: 'Colour', caption: 'Printed ink'},
+            {id: 'b', label: 'Shape only', caption: 'No textures'}],
+          media: [null, null, null, null, 'a', 'a', 'b', 'b'].map(view =>
+            ({kind: 'image', src: view === 'b' ? 'tall.svg' : 'wide.svg',
+              ...(view ? {view} : {})}))},
+        {id: 'music', decisions: {
+          mix: {kind: 'choice', options: ['Soft', 'Loud'], keys: 'zx'}
+        }, media: [{kind: 'audio', src: 'silent.wav',
+          clips: [{label: 'Bridge', seconds: 2}]}]},
+        {id: 'last', media: [{kind: 'image', src: 'third.svg'}]}]};
+      const target = path.join(temp, 'solo.html');
+      fs.writeFileSync(input, JSON.stringify(sample));
+      const build = spawnSync(path.join(root, 'bin/review-sheet'),
+        ['build', input, '--output', target], {encoding: 'utf8'});
+      assert.equal(build.status, 0, build.stderr);
+      await page.goto('file://' + target);
+      const key = k => page.keyboard.press(k);
+      const card = page.locator('article:visible');
+      const current = () => card.getAttribute('data-item-id');
+      const images = card.locator('img:visible');
+      await images.first().waitFor();
+      assert.equal(await current(), 'print');
+      assert.equal(await images.count(), 6);
+      for (const height of [720, 768, 800, 864, 900, 960]) {
+        await page.setViewportSize({width: 1280, height});
+        const nav = await page.locator('nav').boundingBox();
+        assert(nav.y + nav.height <= height, JSON.stringify({height, nav}));
+      }
+      const info = card.getByRole('button', {name: 'Criteria for print'});
+      const tip = card.getByRole('tooltip').filter({hasText: 'Even margins.'});
+      await info.hover();
+      await tip.waitFor();
+      assert.equal(await info.getAttribute('aria-describedby'),
+        await tip.getAttribute('id'));
+      await key('Escape');
+      assert.equal(await tip.count(), 0);
+      await page.mouse.move(0, 0);
+      await info.focus();
+      await tip.waitFor();
+      await key('Escape');
+      await info.click();
+      await page.mouse.move(0, 0);
+      await tip.waitFor();
+      await info.click();
+      assert.equal(await tip.count(), 0);
+      // A 1280 by 720 viewport at 200% browser zoom.
+      await page.setViewportSize({width: 640, height: 360});
+      await key('?');
+      assert.equal(await card.getByRole('tooltip').count(), 3);
+      assert(await card.getByRole('button', {name: 'Criteria for note'})
+        .isVisible());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth
+        <= innerWidth));
+      await key('?');
+      assert.equal(await card.getByRole('tooltip').count(), 0);
+      await page.setViewportSize({width: 1280, height: 720});
+      await page.getByText('Shape only', {exact: true}).click();
+      await page.getByText('No textures', {exact: true}).waitFor();
+      assert.equal(await images.count(), 6);
+      assert.equal(await images.evaluateAll(nodes =>
+        nodes.filter(n => n.naturalHeight > n.naturalWidth).length), 2);
+      await images.last().focus();
+      await key('Enter');
+      await page.locator('dialog[open] img').waitFor();
+      await key('Escape');
+      assert(await images.last().evaluate(n => n.matches(':focus-visible')));
+      for (const k of '148q') await key(k);
+      assert.equal(await card.locator(
+        '.decision [aria-pressed=true]').count(), 4);
+      await key('u');
+      assert.equal(await card.locator('.decision [aria-pressed=true]').count(), 3);
+      await key('a');
+      await page.keyboard.type('Test 123');
+      await key('Escape');
+      await key('s');
+      assert.equal(await current(), 'music');
+      await key('z');
+      assert.equal(await card.locator('[data-value=Soft]').getAttribute(
+        'aria-pressed'), 'true');
+      const audio = card.locator('audio');
+      assert.equal(await audio.evaluate(a => a.volume), 0.15);
+      await card.getByText('Bridge').click();
+      await page.waitForFunction(() => document.querySelector('audio')
+        .currentTime >= 2 && !document.querySelector('audio').paused);
+      await card.getByText('Stop').click();
+      assert(await audio.evaluate(a => a.paused && !a.currentTime));
+      await card.getByText('Play', {exact: true}).click();
+      await key('ArrowRight');
+      assert(await page.locator('audio').evaluate(a => a.paused));
+      await key('n');
+      assert.equal(await current(), 'music');
+      await page.reload();
+      assert.equal(await current(), 'music');
+      await key('ArrowLeft');
+      assert.equal(await card.locator('textarea').inputValue(), 'Test 123');
+      await page.emulateMedia({colorScheme: 'dark'});
+      await page.setViewportSize({width: 360, height: 720});
+      assert(await page.evaluate(() => document.documentElement.scrollWidth
+        <= innerWidth));
+      const pending = page.waitForEvent('download');
+      await page.locator('#export-results').click();
+      const result = path.join(temp, 'solo.json');
+      await (await pending).saveAs(result);
+      const checked = spawnSync(path.join(root, 'bin/review-sheet'),
+        ['import', result, '--resolved', path.join(temp, 'solo.resolved.json'),
+          '--check-current'], {encoding: 'utf8'});
+      assert.equal(checked.status, 0, checked.stderr);
+      await page.evaluate(() => localStorage.clear());
+      await page.reload();
+      await page.locator('#import-file').setInputFiles(result);
+      await page.getByText('1 of 3 rated').waitFor();
+      assert.equal(await card.locator('textarea').inputValue(), 'Test 123');
+      assert.deepEqual(errors, []);
+    });
     await test('multi-image compare cycles, zooms and closes', async page => {
       await page.goto('file://' + imagePage);
       const card = page.locator('[data-item-id=gallery]');
