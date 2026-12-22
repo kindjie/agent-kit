@@ -369,7 +369,8 @@ class StoreTest(ContentionFixture):
     self.git(self.tasks, "fetch", "-q")
     head, tip = (self.git(self.tasks, "rev-parse", name)
                  for name in ("HEAD", "@{upstream}"))
-    with closing(Store(self.tasks)) as store:
+    with (mock.patch.dict(os.environ, self.env),
+          closing(Store(self.tasks)) as store):
       new = publish.candidate(store, "tasks", head, tip, 30)
       self.assertLessEqual(len(store.trees), 8)
       self.assertEqual(store.tree(tip).entries,
