@@ -24,7 +24,7 @@ class ObjectsFixture(ContentionFixture):
 class LostRaceTest(ObjectsFixture):
   def test_log_arrives_while_another_machine_keeps_pushing(self):
     stop = threading.Event()
-    far = []
+    near, far = [], []
 
     def remote_writer():
       while not stop.is_set():
@@ -44,17 +44,17 @@ class LostRaceTest(ObjectsFixture):
     thread = threading.Thread(target=remote_writer)
     thread.start()
     try:
-      near = [f"near-{number}" for number in range(6)]
-      for note in near:
-        self.task("log", self.example, note)
-        self.assertEqual(self.count(note), 1)
+      while len(far) < 3 or len(near) < 6:
+        self.assertLess(len(near), HANG, "the other machine never pushed")
+        near.append(f"near-{len(near)}")
+        self.task("log", self.example, near[-1])
+        self.assertEqual(self.count(near[-1]), 1)
     finally:
       stop.set()
       thread.join(HANG)
     notes = re.findall(r" -- ((?:near|far)-\d+)$", self.text(), re.MULTILINE)
     self.assertEqual([n for n in notes if n.startswith("near")], near)
     self.assertEqual([n for n in notes if n.startswith("far")], far)
-    self.assertGreater(len(far), 1)
 
   def lose(self, times):
     """Let a peer win the race for the first few pushes."""
