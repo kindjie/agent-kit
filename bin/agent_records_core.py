@@ -984,6 +984,30 @@ def recover_single(root, journal=None, keep=(), discard=(), validator=None):
     raise
 
 
+def check_pair(root, journal, other):
+  """Refuse to settle half of a linked installation with another store."""
+  pair = journal["pair"]
+  if not pair:
+    return
+  if not other:
+    raise RecordsError("recovery of an interrupted sync needs both "
+                       "directories", 5)
+  if str(other.resolve()) != pair["root"]:
+    raise RecordsError(f"interrupted sync of {root} belongs with "
+                       f"{pair['root']}, not {other}", 5)
+  counterpart = read_journal(other)
+  if counterpart:
+    if counterpart.get("id") != journal["id"]:
+      raise RecordsError("the stores hold journals of different operations", 5)
+    return
+  # Its journal goes only once both stores agree, so it must hold its half.
+  moved = git(root, "rev-parse", "HEAD")[1].strip() == journal["installed"]
+  if git(other, "merge-base", "--is-ancestor",
+         pair["installed" if moved else "head"], "HEAD", check=False)[0]:
+    raise RecordsError(f"{other} does not hold its half of the interrupted "
+                       "sync", 5)
+
+
 def recover_install(installs):
   """Settle interrupted installations of [(root, journal)] as one unit.
 
@@ -997,6 +1021,12 @@ def recover_install(installs):
     heads.append(git(root, "rev-parse", "HEAD")[1].strip())
     if heads[-1] not in (journal["head"], journal["installed"]):
       raise RecordsError("HEAD diverged during installation", 5)
+    # The checkout was clean and Git replaces the index in one step, so it
+    # matches one of the two commits unless someone staged work since.
+    if all(git(root, "diff", "--cached", "--quiet", journal[key],
+               check=False)[0] for key in ("head", "installed")):
+      raise RecordsError(f"{root} has staged changes made after the "
+                         "interruption; unstage them, then recover", 5)
   forward = any(head == journal["installed"]
                 for head, (_, journal) in zip(heads, installs))
   for root, journal in installs:
@@ -1017,7 +1047,6 @@ def recover_install(installs):
     if forward and head != journal["installed"]:
       git(root, "update-ref", "-m", journal["operation"], "HEAD",
           journal["installed"], head)
-    # The checkout was clean, so the index holds nothing of its own.
     git(root, "reset", "-q")
     if snapshot(root) != journal["status"]:
       raise RecordsError("unjournaled changes appeared during recovery", 5)
@@ -1030,7 +1059,7 @@ def _recover_single(root, journal, keep, discard, validator):
   if not journal:
     return
   if "installed" in journal:
-    if journal["paired"] or keep or discard:
+    if journal["pair"] or keep or discard:
       raise RecordsError("recovery of an interrupted sync needs both "
                          "directories and takes no --keep or --discard", 5)
     recover_install([(root, journal)])
@@ -1447,10 +1476,8 @@ def _cross_recover(tasks, changes):
               ((changes, change_journal), (tasks, task_journal))
               if journal and "installed" in journal]
   if installs:
-    if any(journal["paired"] for _, journal in installs) and not (
-        tasks and changes):
-      raise RecordsError("recovery of an interrupted sync needs both "
-                         "directories", 5)
+    for root, journal in installs:
+      check_pair(root, journal, tasks if root == changes else changes)
     recover_install(installs)
     return _cross_recover(tasks, changes)
   if change_journal and change_journal.get("cross_stub") and not tasks:

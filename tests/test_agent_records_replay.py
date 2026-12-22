@@ -3,8 +3,10 @@
 import json
 import os
 import signal
+import subprocess
+import sys
 
-from tests.agent_records_support import HANG
+from tests.agent_records_support import BIN, HANG
 from tests.test_agent_records_contention import ContentionFixture, NAME
 
 # Hold a publisher in its first private checkout, after its fetch.
@@ -44,15 +46,54 @@ class JointValidationTest(JointFixture):
       self.tasks, "ls-tree", "--name-only", "HEAD"), "task did not close")
     self.release()
     self.assertIn("open record names archived task", self.finish(syncing, 5))
-    self.finish(closing)
+    # The queued close passes every local check, but not the remote one.
+    self.held(self.finish(closing, 3))
     self.assertFalse((self.changes / entry).exists())
     self.lint()
+    env = dict(self.env, AGENT_CHANGELOG_DIR=str(self.change_peer))
+    self.run_cmd("agent-changelog", "--agent", "agent-a", "close", entry,
+                 "--what", "removed", env=env)
+    self.git(self.change_peer, "push", "-q")
+    self.task("sync", "--both")
+    self.lint_remotes()
+
+  def held(self, error):
+    self.assertIn("the published stores would disagree", error)
+    self.assertIn("open record names archived task", error)
+    self.assertIn(": not delivered", error)
+    self.lint_remotes()
+
+  def lint_remotes(self):
+    """A new machine must be able to clone both stores and pass lint."""
+    self.clones = getattr(self, "clones", 0) + 1
+    roots = [self.clone(remote, self.base / f"{remote.stem}-{self.clones}")
+             for remote in (self.remote, self.change_remote)]
+    env = dict(self.env, AGENT_TASKS_DIR=str(roots[0]),
+               AGENT_CHANGELOG_DIR=str(roots[1]))
+    for command in ("agent-task", "agent-changelog"):
+      self.run_cmd(command, "lint", env=env)
 
   def test_joint_sync_checks_a_task_closed_during_preparation(self):
     self.race("agent-task", "--both")
 
   def test_changelog_sync_checks_a_task_closed_during_preparation(self):
     self.race("agent-changelog")
+
+  def test_entry_for_a_task_closed_on_another_machine_is_held(self):
+    self.task("claim", self.example, root=self.peer)
+    self.task("close", self.example, "cancelled", "--reason", "obsolete",
+              root=self.peer)
+    self.git(self.peer, "push", "-q")
+    self.held(self.failure(
+      "new", "--scope", "demo", "--slug", "late", "--kind", "scratch",
+      "--location", "scratch", "--why", "needed", "--cleanup-when", "later",
+      "--cleanup-how", "remove", "--task", self.example,
+      command="agent-changelog"))
+
+  def test_plain_log_does_not_wait_for_the_other_store(self):
+    self.git(self.changes, "remote", "set-url", "mirror", "/nonexistent")
+    self.task("log", self.example, "quick")
+    self.assertEqual(self.text().count(" -- quick"), 1)
 
 
 class JointInstallTest(JointFixture):
@@ -105,17 +146,67 @@ if [ "$7" = read-tree ]; then kill -9 "$PPID"; exit 1; fi
     self.settled(moved=False)
 
   def test_killed_between_the_stores(self):
-    self.interrupt("""
-if [ "$7" = read-tree ] && [ "$2" = "$TASKS" ]; then
-  kill -9 "$PPID"; exit 1
-fi
-""")
+    self.interrupt(self.BETWEEN)
     # One store alone cannot decide, so it must not guess.
     env = {key: value for key, value in self.env.items()
            if key != "AGENT_TASKS_DIR"}
     self.run_cmd("agent-changelog", "--agent", "agent-b", "recover", env=env,
                  code=5)
     self.settled(moved=True)
+
+  BETWEEN = """
+if [ "$7" = read-tree ] && [ "$2" = "$TASKS" ]; then
+  kill -9 "$PPID"; exit 1
+fi
+"""
+
+  def recover_refused(self, reason, **env):
+    result = subprocess.run(
+      [sys.executable, str(BIN / "agent-changelog"), "--agent", "agent-b",
+       "recover"], env=dict(self.env, **env), cwd=self.base, text=True,
+      capture_output=True, timeout=HANG)
+    self.assertEqual(result.returncode, 5, result.stderr)
+    self.assertIn(reason, result.stderr)
+    self.assertTrue((self.changes / ".records-journal.json").exists())
+
+  def test_recovery_refuses_another_clone_of_the_counterpart(self):
+    self.interrupt(self.BETWEEN)
+    other = self.clone(self.remote, self.base / "other")
+    self.recover_refused("belongs with " + str(self.tasks.resolve()),
+                         AGENT_TASKS_DIR=str(other))
+    self.settled(moved=True)
+
+  def test_recovery_refuses_a_journal_from_another_sync(self):
+    self.interrupt(self.BETWEEN)
+    path = self.tasks / ".records-journal.json"
+    original = path.read_text()
+    path.write_text(json.dumps(dict(json.loads(original), id="other")))
+    self.recover_refused("different operations")
+    path.write_text(original)
+    self.settled(moved=True)
+
+  def test_recovery_refuses_a_counterpart_that_never_moved(self):
+    self.interrupt(self.BETWEEN)
+    path = self.tasks / ".records-journal.json"
+    original = path.read_text()
+    path.unlink()
+    self.recover_refused("does not hold its half")
+    path.write_text(original)
+    self.settled(moved=True)
+
+  def test_recovery_keeps_work_staged_after_the_interruption(self):
+    self.interrupt("""
+if [ "$7" = read-tree ]; then kill -9 "$PPID"; exit 1; fi
+""")
+    readme = self.changes / "README.md"
+    original = readme.read_text()
+    readme.write_text(original + "Staged\n")
+    self.git(self.changes, "add", "README.md")
+    readme.write_text(original)
+    self.recover_refused("staged changes")
+    self.assertIn("Staged", self.git(self.changes, "show", ":README.md"))
+    self.git(self.changes, "restore", "--staged", "README.md")
+    self.settled(moved=False)
 
   def test_killed_with_one_journal_left(self):
     self.interrupt("""
@@ -235,6 +326,65 @@ class ArchivedTaskTest(ContentionFixture):
     self.task("new", "--title", "Unrelated")
     self.assertEqual(self.git(self.remote, "rev-parse", "HEAD"),
                      self.git(self.tasks, "rev-parse", "HEAD"))
+
+  def test_owner_log_follows_without_renewing_the_claim(self):
+    self.task("claim", self.example, "--hours", "1")
+    self.git(self.peer, "pull", "-q")
+    self.task("close", self.example, "cancelled", "--reason", "obsolete",
+              root=self.peer)
+    self.git(self.peer, "push", "-q")
+    self.policy(False)
+    self.task("log", self.example, "owner")
+    self.assertNotEqual(self.git(self.tasks, "diff", "HEAD^", "-G^expires:"),
+                        "")
+    self.task("log", self.example, "helper", actor="agent-b")
+    self.policy()
+    self.task("sync")
+    closed = self.git(self.peer, "show", "HEAD:" + self.ARCHIVED)
+    text = self.git(self.remote, "show", "HEAD:" + self.ARCHIVED)
+    self.assertIn("\nexpires: \n", closed)
+    self.assertTrue(text.startswith(closed))
+    self.assertEqual([line.rpartition(" -- ")[2] for line in
+                      text[len(closed):].split("\n") if line],
+                     ["owner", "helper (not owner)"])
+    self.run_cmd("agent-task", "lint")
+
+  def test_claim_extension_does_not_follow_a_closed_task(self):
+    self.task("claim", self.example, "--hours", "1")
+    self.git(self.peer, "pull", "-q")
+    self.task("close", self.example, "cancelled", "--reason", "obsolete",
+              root=self.peer)
+    self.git(self.peer, "push", "-q")
+    self.refused("claim", self.example, "--hours", "5")
+
+  def test_line_above_the_end_does_not_follow_a_closed_task(self):
+    self.close_on_peer()
+    path = self.tasks / NAME
+    path.write_text(path.read_text().replace(
+      "## Log\n", "## Log\n- 2001-01-01 00:00:00 +0000 agent-b -- above\n"))
+    self.git(self.tasks, "commit", "-qam", "Insert")
+    self.refused("log", self.example, "late")
+
+  def test_log_does_not_follow_a_task_closed_twice(self):
+    self.close_on_peer()
+    self.task("reopen", self.example, "--reason", "again", root=self.peer)
+    self.task("claim", self.example, root=self.peer)
+    self.task("close", self.example, "cancelled", "--reason", "obsolete",
+              root=self.peer)
+    self.git(self.peer, "push", "-q")
+    self.refused("log", self.example, "late")
+
+  def test_documented_steps_clear_one_blocked_commit(self):
+    self.close_on_peer()
+    self.refused("set", self.example, "--priority", "P1")
+    blocked = self.git(self.tasks, "rev-parse", "HEAD")
+    self.failure("new", "--title", "Unrelated")
+    self.git(self.tasks, "rebase", "-q", "--onto", blocked + "^", blocked)
+    self.task("sync")
+    names = self.git(self.remote, "ls-tree", "-r", "--name-only", "HEAD")
+    self.assertIn("T-0002-unrelated.md", names)
+    self.assertIn(self.ARCHIVED, names)
+    self.run_cmd("agent-task", "lint")
 
   def test_header_edit_does_not_follow_a_closed_task(self):
     self.close_on_peer()

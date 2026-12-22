@@ -15,7 +15,8 @@ counted in one summary line and acknowledged with the rest. With a valid
 cursor every later line stays unread however old. At most SHOW_LIMIT lines
 print per task, oldest first, except that lines younger than FRESH_SECONDS
 move ahead of an older backlog. Acknowledgement is a prefix of the log, so
-it stops before the first unread line not printed.
+it stops before the first unread line not printed. Unread lines that a
+replay put before an acknowledged one therefore all print at once.
 """
 
 from __future__ import annotations
@@ -114,25 +115,29 @@ def start(lines, saved):
 
 
 def pending(lines, agent, saved, root, task):
-  """Unread (index, line) pairs, oldest first, and the older-line count.
+  """Unread (index, line) pairs, the older-line count and the ahead count.
 
+  Pairs are oldest first. The first `ahead` precede an acknowledged line.
   The older count is only non-zero without a valid cursor: addressed
   lines from before the window, summarised and not presented as unread.
   """
   fresh_lines = unread_positions(root, task, lines, saved) if saved else None
   cutoff = None if fresh_lines is not None else now() - timedelta(
     hours=window_hours())
-  hits, older = [], 0
-  for index in range(len(lines)) if fresh_lines is None else fresh_lines:
-    line = lines[index]
+  hits, older, ahead = [], 0, 0
+  unread_lines = None if fresh_lines is None else set(fresh_lines)
+  for index, line in enumerate(lines):
     if author(line) == agent or not addressed(line, agent):
+      continue
+    if unread_lines is not None and index not in unread_lines:
+      ahead = len(hits)
       continue
     when = line_time(line) if cutoff else None
     if cutoff and when and when < cutoff:
       older += 1
     else:
       hits.append((index, line))
-  return hits, older
+  return hits, older, ahead
 
 
 def save(agent, root, task, lines, upto):
@@ -168,13 +173,15 @@ def fresh(line, moment):
   return when is not None and (moment - when).total_seconds() < FRESH_SECONDS
 
 
-def batch(lines, hits):
+def batch(lines, hits, ahead=0):
   """(printed lines, how many wait, cursor position after the printed).
 
   The oldest SHOW_LIMIT lines print, except that the newest fresh lines
   beyond them replace stale ones, so a new stop is never queued behind
-  an old backlog. The cursor stops before the first line not printed.
+  an old backlog. The cursor stops before the first line not printed, so
+  the `ahead` lines before an acknowledged one print on top of the limit.
   """
+  early, hits = hits[:ahead], hits[ahead:]
   chosen = hits[:SHOW_LIMIT]
   moment = now()
   jump = [hit for hit in hits[SHOW_LIMIT:] if fresh(hit[1], moment)]
@@ -186,7 +193,8 @@ def batch(lines, hits):
   shown = set(chosen)
   upto = next((index for index, line in hits if (index, line) not in shown),
               len(lines))
-  return [line for _, line in sorted(chosen)], len(hits) - len(chosen), upto
+  return ([line for _, line in early + sorted(chosen)],
+          len(hits) - len(chosen), upto)
 
 
 def summary(task, older):
@@ -212,10 +220,11 @@ def before_write(root, task, agent):
   try:
     _, _, body = read_task(task_path(root, task))
     lines = log_lines(body)
-    hits, older = pending(lines, agent, stored(agent, root, task), root, task)
+    hits, older, ahead = pending(lines, agent, stored(agent, root, task),
+                                 root, task)
     if not hits:
       return None
-    shown, more, _ = batch(lines, hits)
+    shown, more, _ = batch(lines, hits, ahead)
     return {"task": task, "shown": shown, "more": more, "older": older}
   except Exception:
     return None
@@ -286,10 +295,10 @@ def unread(root, args, authoritative):
     if not (given or involved(fields, lines, agent)):
       continue
     task = fields["id"]
-    hits, older = pending(lines, agent, stored(agent, root, task, data), root,
-                          task)
+    hits, older, ahead = pending(
+      lines, agent, stored(agent, root, task, data), root, task)
     if hits or older:
-      found.append((task, lines, hits, older))
+      found.append((task, lines, hits, older, ahead))
   # Newest activity first, so a fresh line is never below a long backlog.
   found.sort(key=lambda item: max((line_time(line) or now()).timestamp()
                                   for _, line in item[2])
@@ -299,7 +308,7 @@ def unread(root, args, authoritative):
     print(json.dumps({"agent": agent, "authoritative": authoritative,
                       "messages": [{"task": task, "older": older,
                                     "lines": [line for _, line in hits]}
-                                   for task, _, hits, older in found]}))
+                                   for task, _, hits, older, _ in found]}))
     return
   prefix = "" if authoritative else "UNVERIFIED "
   acknowledge = authoritative and not args.peek
@@ -307,8 +316,8 @@ def unread(root, args, authoritative):
   try:
     if found:
       print(prefix + HEADER + ". " + NOTE)
-    for task, lines, hits, older in found:
-      shown, more, upto = batch(lines, hits)
+    for task, lines, hits, older, ahead in found:
+      shown, more, upto = batch(lines, hits, ahead)
       for line in block(task, shown, more, older, prefix=task + " "):
         print(prefix + (line if line.startswith(task) else task + " " + line))
       acknowledged.append((task, lines, upto))

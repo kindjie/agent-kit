@@ -27,6 +27,7 @@ from agent_records_core import (
 
 
 INSTALL = "Sync records"
+EXPIRY = re.compile(r"^expires: (.*)$", re.MULTILINE)
 
 
 class ReplayRefusal(RecordsError):
@@ -87,6 +88,21 @@ def fetch_tip(root, target, timeout=PUSH_TIMEOUT):
   return fields[1]
 
 
+def remote_tip(root, timeout):
+  """Fetch the upstream commit without moving any ref.
+
+  The caller does not hold this store's publication turn.
+  """
+  target = upstream(root)
+  tip = git(root, "ls-remote", "--exit-code", target.remote, target.ref,
+            timeout=timeout)[1].split()[0]
+  if git(root, "cat-file", "-e", tip + "^{commit}", check=False)[0]:
+    git(root, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune",
+        "--no-recurse-submodules", "--refmap=", target.remote, target.ref,
+        timeout=timeout)
+  return tip
+
+
 def oid(root, ref="HEAD"):
   return git(root, "rev-parse", "--verify", ref)[1].strip()
 
@@ -145,7 +161,7 @@ def check_changelog_first(side, changes):
 def archived(root, ident, paths, base, head, tip):
   """The archived path when only upstream moved this task there, else None.
 
-  Accept exactly one unrenamed move, seen from every revision involved.
+  Accept exactly one unrenamed move, in one upstream commit.
   """
   live = {path for path in paths if not path.startswith("archive/")}
   if len(live) != 1 or paths != live | {"archive/" + path for path in live}:
@@ -154,7 +170,11 @@ def archived(root, ident, paths, base, head, tip):
                                  rev)[1].split("\0")
             if task_id(path) == ident] for rev in (base, head, tip)]
   moved = "archive/" + next(iter(live))
-  return moved if found == [[*live], [*live], [moved]] else None
+  local, remote = (git(
+    root, "log", "--format=%H", "--no-renames", "--diff-filter=AD",
+    base + ".." + end, "--", *live, moved)[1].split() for end in (head, tip))
+  return moved if (found == [[*live], [*live], [moved]] and not local and
+                   len(remote) == 1) else None
 
 
 def overlap(root, kind, base, head, tip):
@@ -222,6 +242,12 @@ def insertions(path, original, lines):
   return added
 
 
+def only_renewed(old, new):
+  """Whether two document prefixes differ at most in the claim's expiry."""
+  (old, body), (new, other) = (text.split("\n\n", 1) for text in (old, new))
+  return body == other and EXPIRY.sub("", old) == EXPIRY.sub("", new)
+
+
 def merged_prefix(path, base, local, remote):
   """Only concurrent expiry renewals may change both headers."""
   conflict = ReplayRefusal("conflicting task edits: " + path, path)
@@ -235,12 +261,11 @@ def merged_prefix(path, base, local, remote):
     return local
 
   # Compare the rest byte for byte, including field order and extensions.
-  expiry = re.compile(r"^expires: (.*)$", re.MULTILINE)
-  if (any(len(expiry.findall(h)) != 1 for h in headers) or
-      len({expiry.sub("", h) for h in headers}) != 1):
+  if (any(len(EXPIRY.findall(h)) != 1 for h in headers) or
+      len({EXPIRY.sub("", h) for h in headers}) != 1):
     raise conflict
   try:
-    ours, theirs = (parse_time(expiry.search(h)[1]) for h in headers[1:])
+    ours, theirs = (parse_time(EXPIRY.search(h)[1]) for h in headers[1:])
   except RecordsError as exc:
     raise conflict from exc
   return local if ours > theirs else remote
@@ -249,8 +274,9 @@ def merged_prefix(path, base, local, remote):
 def merged_log(root, path, base, tip, commit, moved=None):
   """Merge headers and concurrent insertions without reordering either log.
 
-  With moved, upstream closed the task there: keep its document and accept
-  only added log lines.
+  With moved, upstream closed the task there: keep that document whole and
+  add only lines appended to the end of the log. A closed task has no claim,
+  so drop the renewal that comes with its owner's own log line.
   """
   prefix, original = task_log(root, base, path)
   old_prefix, before = task_log(root, commit + "^", path)
@@ -258,12 +284,19 @@ def merged_log(root, path, base, tip, commit, moved=None):
   remote_prefix, remote = task_log(root, tip, moved or path)
   if not insertions(path, before, local) and local_prefix == old_prefix:
     raise ReplayRefusal("conflicting task edits: " + path)
-  if moved and local_prefix != prefix:
+  if moved:
+    insertions(path, original, remote)
+    renewal = re.match(rf"Log {task_id(path)} by \S+\n", git(
+      root, "log", "-1", "--format=%B", commit)[1])
+    if (set(insertions(path, before, local)) == {len(before)} and
+        (local_prefix == old_prefix or
+         renewal and only_renewed(old_prefix, local_prefix))):
+      return "".join([remote_prefix, *remote,
+                      *local[len(original):]]).encode()
     raise ReplayRefusal(path + " was moved to " + moved + " upstream, and "
-                        "local commits change more than its log. Coordinate "
-                        "a repair that keeps the closure.")
-  result = [remote_prefix if moved else
-            merged_prefix(path, prefix, local_prefix, remote_prefix)]
+                        "local commits do more than append to its log. "
+                        "Coordinate a repair that keeps the closure.")
+  result = [merged_prefix(path, prefix, local_prefix, remote_prefix)]
   # A prior rejected retry can leave new lines *between* base lines.
   # Merge each gap separately so the base never moves or appears twice.
   theirs = insertions(path, original, remote)
@@ -526,14 +559,18 @@ def install(sides, views, agent):
   """
   sides = [side for side in sides if side.head != side.proposed]
   installs = []
+  ident = str(uuid.uuid4())
   try:
     for side in sides:
+      pair = next((other for other in sides if other is not side), None)
       names = git(side.root, "diff", "--name-only", "--no-renames", "-z",
                   side.head, side.proposed)[1].split("\0")
       installs.append((side.root, {
-        "id": str(uuid.uuid4()), "operation": INSTALL, "agent": agent,
+        "id": ident, "operation": INSTALL, "agent": agent,
         "head": side.head, "installed": side.proposed,
-        "paired": len(sides) > 1, "status": status(side.root),
+        "pair": pair and {"root": str(pair.root.resolve()),
+                          "head": pair.head, "installed": pair.proposed},
+        "status": status(side.root),
         "paths": {name: {
           "pre": state_encode(file_bytes(side.root / name)),
           "post": state_encode(file_bytes(views[side.kind] / name))}
@@ -566,9 +603,10 @@ def install(sides, views, agent):
 class Publisher:
   """One publication turn over one store, or over both for linked changes."""
 
-  def __init__(self, views, agent, operation, git_timeout, push_timeout,
-               requeue):
-    self.views = views
+  def __init__(self, views, linked, agent, operation, git_timeout,
+               push_timeout, requeue):
+    # linked: both stores are published, so their remotes must agree.
+    self.views, self.linked = views, linked
     self.agent, self.operation = agent or "publisher", operation or "sync"
     self.git_timeout, self.push_timeout = git_timeout, push_timeout
     self.requeue = requeue
@@ -629,9 +667,43 @@ class Publisher:
         recheck(views, moved)
       install(sides, views, self.agent)
 
-  def deliver(self, side):
+  def check_remotes(self, side):
+    """Hold a push that would leave the two published stores inconsistent.
+
+    The local copy of the other store can be behind its remote, so read the
+    remote. Git cannot push to two repositories at once, so a commit that
+    lands there after this check is still possible.
+    """
+    tip = side.tip or oid(side.root, side.target.tracking)
+    if not self.linked or side.proposed == tip:
+      return
+    # Of task changes, only a closure can invalidate a changelog entry.
+    if side.kind == "tasks" and not any(
+        path.startswith("archive/") for path in
+        changed(side.root, tip + ".." + side.proposed)):
+      return
+    (kind, root), = (item for item in self.views.items()
+                     if item[0] != side.kind)
+    if git(root, "rev-parse", "--verify", "@{upstream}", check=False)[0]:
+      return
+    with ExitStack() as stack:
+      views = {side.kind: private_checkout(stack, side.root, side.proposed),
+               kind: private_checkout(
+                 stack, root, remote_tip(root, self.git_timeout))}
+      try:
+        recheck(views, {side.kind: scope(views[side.kind], side.kind, tip,
+                                         "HEAD")})
+      except RecordsError as exc:
+        side.delivery = "not delivered"
+        raise RecordsError("held, because the published stores would "
+                           "disagree: " + str(exc), 3) from exc
+
+  def deliver(self, side, last):
     for attempt in range(2):
       side.same_upstream()
+      # Until the last push of a linked change, the remotes may disagree.
+      if last:
+        self.check_remotes(side)
       if side.send(self.push_timeout, retry=not attempt and not self.requeue):
         return
       self.reconcile([side])
@@ -662,8 +734,10 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     for side in sides:
       side.head = side.proposed = oid(side.root)
     release_locks()
-    publisher = Publisher(views, agent, operation, git_timeout, push_timeout,
-                          requeue)
+    linked = len(views) == 2 and all(push_enabled(push, path)
+                                     for path in views.values())
+    publisher = Publisher(views, linked, agent, operation, git_timeout,
+                          push_timeout, requeue)
     # Turns follow the lock order, tasks before changelog.
     turns = [side.root for side in
              sorted(active, key=lambda side: side.kind != "tasks")]
@@ -695,7 +769,7 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
       code = 3
       for side in active:
         if side.enabled:
-          publisher.deliver(side)
+          publisher.deliver(side, side is active[-1])
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.
@@ -719,6 +793,7 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     elif code == 3 and isinstance(exc, ReplayRefusal):
       guidance = ("Publication for other writers on this checkout is blocked. "
                   "Pause writes and coordinate a repair, then run sync. "
+                  "See \"Clear one blocked commit\" in docs/records.md. "
                   "Do not repeat the mutation.")
       if side.can_requeue(agent, exc.task_path):
         guidance += ("\nFor your own single log append, review both tips "

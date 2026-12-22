@@ -342,6 +342,29 @@ class ReplayCursorTest(ContentionFixture):
     self.assertNotIn(" -- local", text)
     self.assertNotIn("agent-c", self.run_cmd("agent-task", *unread, env=env))
 
+  def test_acknowledged_lines_never_hide_an_unread_one(self):
+    self.release()
+    self.policy(False)
+    for number in range(10):
+      self.task("log", self.example, f"local-{number}", "--to", "agent-c")
+    unread = ("--agent", "agent-c", "unread", self.example)
+    self.assertIn("local-9", self.run_cmd("agent-task", *unread))
+    # More than one page of fresh lines, all older than the ones just read.
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S +0000",
+                          time.gmtime(time.time() - 100))
+    self.append_peer(self.peer, *(
+      f"- {stamp} agent-b -> agent-c -- peer-{number}\n"
+      for number in range(11)))
+    self.policy({"tasks": True})
+    self.task("sync")
+    self.task("log", self.example, "urgent", "--to", "agent-c")
+    text = self.run_cmd("agent-task", *unread)
+    for number in range(11):
+      self.assertEqual(text.count(f" -- peer-{number}\n"), 1)
+    self.assertIn("urgent", text)
+    self.assertNotIn("local-", text)
+    self.assertNotIn("agent-c", self.run_cmd("agent-task", *unread))
+
   def test_an_edited_line_is_still_a_rewritten_log(self):
     self.release()
     self.finish(self.log("local"))

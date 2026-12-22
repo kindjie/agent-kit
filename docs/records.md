@@ -713,6 +713,16 @@ checkouts without holding a records lock. They lock briefly to add any
 commits made meanwhile, check those records and every record that names a
 changed task in either store, then install the result.
 
+When both stores are pushed, a task closure or a changelog change is also
+checked against the other store's remote just before its push. The local
+copy can be behind: another machine may have published an open entry for
+the task being closed. The push is then held with exit 3, because a fresh
+clone of both stores would fail lint. Close or move the entry where it was
+written, or finish delivering the missing task, then run `sync --both`.
+Other task changes skip this check. Git cannot push to two repositories at
+once, so a commit that reaches the other remote after the check can still
+disagree.
+
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
 fetched tip and validates the result before retrying. If only one side
@@ -726,21 +736,24 @@ gap the next upstream line wins a tie. Two distinct journals can carry
 identical messages.
 
 If another machine closed a task after a local log line was written, replay
-adds the line to the closed task's archived document and keeps the closure.
-This needs one move to `archive/` under the same filename and local commits
-that only add log lines. An owner's own log line also renews its claim, so
-it counts as a header change and is refused, as are other edits, renames and
-a local closure that meets a remote change. Renumbering does not help there.
-Coordinate a repair that keeps both changes. A refused commit blocks the
-local commits after it, because a push sends a commit with all its parents
-and sending later ones first would reorder history.
+adds the line to the end of the closed task's archived document, which is
+otherwise kept whole. An owner's own log line normally renews its claim. A
+closed task has none, so that renewal is dropped. This needs exactly one
+move to `archive/` under the same filename and local commits that only
+append log lines. Other edits, claim extensions, renames, a task closed
+twice and a local closure that meets a remote change are refused.
+Renumbering does not help there. Coordinate a repair that keeps both
+changes. A refused commit blocks the local commits after it, because a push
+sends a commit with all its parents and sending later ones first would
+reorder history. See [Clear one blocked commit](#clear-one-blocked-commit).
 
-A replay can place another machine's line before a local line that was
-already read. Task cursors and read acknowledgements from before the replay
-stay valid: `show --after`, `watch`, `events` and `unread` return only the
-lines not yet consumed. They find the earlier log through the checkout's
-Git reflog. An edited or removed line, or an expired reflog, still reports
-a rewritten log.
+A replay can place another machine's line before a local line that was already
+read. Task cursors and read acknowledgements from before the replay stay
+valid: `show --after`, `watch`, `events` and `unread` return only the lines
+not yet consumed. If more than a page of unread lines landed before an
+acknowledged one, `unread` prints them all at once, so the acknowledged line
+never repeats. They find the earlier log through the checkout's Git reflog. An
+edited or removed line, or an expired reflog, still reports a rewritten log.
 
 If another writer wins the race again, run `sync`. It recognises lines
 inserted by the first replay. Authentication errors, timeouts and server
@@ -762,6 +775,33 @@ A transfer can commit in both repositories. The changelog publishes first.
 The two pushes are separate. If only the task push failed, sync tasks.
 If neither side was delivered, sync both together. A repository with
 pushing disabled never publishes its local commits.
+
+### Clear one blocked commit
+
+Use this when replay refuses one local commit and `requeue` does not apply.
+Nothing here is published until step 2. Pause writers on this checkout
+first, and agree with the commit's author.
+
+1. In the affected store, find the commit, save it outside the store and
+   drop it. Later local commits keep their messages and journal IDs.
+
+   ```sh
+   git log --oneline @{upstream}..HEAD
+   git show COMMIT > /path/outside/the/store/blocked.patch
+   git rebase --onto COMMIT^ COMMIT
+   ```
+
+2. Deliver the rest, then make the saved change again with a normal command
+   against the record as it is now.
+
+   ```sh
+   agent-task --agent helper sync
+   ```
+
+If the rebase stops, a later commit depends on this one. Run `git rebase
+--abort`, which restores every commit, and coordinate a repair. Do not drop
+one half of a transfer: if the other store has a commit with the same
+`Records-Journal`, repair both together.
 
 ### Requeue your own task log
 
@@ -836,13 +876,14 @@ needed. An interrupted git operation or a stale `index.lock`, which the next
 writer cannot recover either, still exits 5 at once. The window may extend a
 watch past `--timeout`; `--pending-wait 0` exits at once.
 Mutations retain automatic recovery before applying their own transaction.
-Installing a replay is journalled too. If it is interrupted, the next
-writer restores the earlier files or completes the installation, depending
-on whether a branch had moved. `sync --both` journals both stores before
-changing either, and recovery settles them together, so it needs both
-directories. A pending journal of this kind needs the same version of the
-tools to recover it. An interrupted command stops its Git child before it
-releases a lock.
+Installing a replay is journalled too. If it is interrupted, the next writer
+restores the earlier files or completes the installation, depending on whether
+a branch had moved. `sync --both` journals both stores before changing either,
+and recovery settles them together, so it needs the original pair of
+directories and refuses another clone of either. It also refuses while the
+index holds changes staged since the interruption, so unstage those first. A
+pending journal of this kind needs the same version of the tools to recover
+it. An interrupted command stops its Git child before it releases a lock.
 `--unlocked` permits a diagnostic read of pending state marked `UNVERIFIED`
 (`authoritative: false` in JSON); it cannot establish completion or ownership.
 A live writer may still hold a lock: readers wait up to `--wait` rather than
