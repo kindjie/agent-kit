@@ -47,7 +47,13 @@ GIT_TIMEOUT = 120.0
 PUSH_TIMEOUT = 60.0
 PENDING_WAIT = 60.0
 PENDING_POLL = 0.25
+LOCK_POLL = 0.05
+DRIFT_CHECKS = 20
 HELD_LOCKS = contextvars.ContextVar("records_lock_fds", default=())
+# Publication turns by root, held apart from the records locks: a turn
+# spans network calls, which must never keep a reader or writer waiting.
+HELD_TURNS = contextvars.ContextVar("records_turn_fds", default={})
+LOCK_BUDGET = contextvars.ContextVar("records_lock_wait", default=LOCK_WAIT)
 
 
 class RecordsError(Exception):
@@ -414,6 +420,26 @@ def create_exclusive(path, data):
     os.unlink(name)
 
 
+def inherited_locks():
+  """Descriptors a Git child keeps, so it still excludes others if we die."""
+  return HELD_LOCKS.get() + tuple(HELD_TURNS.get().values())
+
+
+def end_git(proc):
+  """Reap an interrupted Git child, so it cannot write after we unlock."""
+  # Git removes its own lock files on SIGTERM.
+  for sig, limit in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
+    try:
+      os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+      pass  # Already exited. macOS reports EPERM for an unreaped group.
+    try:
+      proc.communicate(timeout=limit)
+      return
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+      pass
+
+
 def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
@@ -429,7 +455,7 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
     ["git", "-C", str(root), "-c", "core.fsmonitor=false", "-c",
      "gc.auto=0", *args], stdout=subprocess.PIPE,
     stderr=subprocess.PIPE, start_new_session=True,
-    pass_fds=HELD_LOCKS.get() if writes_git_state else (),
+    pass_fds=inherited_locks() if writes_git_state else (),
     env={**os.environ, **env} if env else None,
   )
   try:
@@ -438,6 +464,9 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None):
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
     raise RecordsError("git timed out: " + " ".join(args), 5)
+  except BaseException:
+    end_git(proc)
+    raise
   if check and proc.returncode:
     raise RecordsError("git " + " ".join(args) +
                        " [exit " + str(proc.returncode) + "]: " +
@@ -652,17 +681,25 @@ def active_hook(root):
   return None
 
 
-def intent_path(root):
+def local_path(root, name):
   # Keep local coordination out of the worktree, including on old stores
   # whose tracked .gitignore knows only about the main lock.
   directory = root / ".git"
   if not directory.is_dir():
     directory = git_path(root, ".")
-  return directory / "records.write-intent"
+  return directory / name
+
+
+def intent_path(root):
+  return local_path(root, "records.write-intent")
+
+
+def turn_path(root):
+  return local_path(root, "records.publish")
 
 
 def provision_locks(root):
-  for path in (root / ".records.lock", intent_path(root)):
+  for path in (root / ".records.lock", intent_path(root), turn_path(root)):
     path.touch(mode=0o600, exist_ok=True)
 
 
@@ -675,7 +712,13 @@ def open_lock(path, write, stack):
   return fd
 
 
-def acquire_lock(fd, mode, deadline, path):
+def holder_info(agent, operation):
+  return (json.dumps({"pid": os.getpid(), "agent": agent,
+                      "operation": operation,
+                      "started": stamp()}) + "\n").encode()
+
+
+def acquire_lock(fd, mode, deadline, path, advice="; retry"):
   while True:
     try:
       fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -683,7 +726,7 @@ def acquire_lock(fd, mode, deadline, path):
     except BlockingIOError:
       remaining = deadline - time.monotonic()
       if remaining > 0:
-        time.sleep(min(0.05, remaining))
+        time.sleep(min(LOCK_POLL, remaining))
         continue
       os.lseek(fd, 0, os.SEEK_SET)
       holder = os.read(fd, 4096).decode(errors="replace").strip()
@@ -704,7 +747,49 @@ def acquire_lock(fd, mode, deadline, path):
         # Both files can still describe a previous exclusive holder
         # while readers (or an inherited descriptor) block admission.
         holder = "another reader or writer"
-      raise RecordsError(f"{path}: lock held; {holder}; retry", 1)
+      raise RecordsError(f"{path}: lock held; {holder}{advice}", 1)
+
+
+@contextmanager
+def publication_turn(roots, wait=None, agent="publisher", operation="publish"):
+  """Admit one publisher per store, in caller order (tasks, then changes).
+
+  Only a publisher waits here. Always take the turn before any records
+  lock, never while holding one: a publisher takes records locks briefly
+  inside its turn. An operation that already holds a turn keeps it.
+  """
+  held = dict(HELD_TURNS.get())
+  deadline = time.monotonic() + (LOCK_BUDGET.get() if wait is None else wait)
+  with ExitStack() as lifetime:
+    for root in roots:
+      if root is None or root in held:
+        continue
+      path = turn_path(root)
+      try:
+        fd = open_lock(path, True, lifetime)
+      except OSError as exc:
+        raise RecordsError("cannot open lock: " + str(exc), 1)
+      acquire_lock(fd, fcntl.LOCK_EX, deadline, path, "")
+      lifetime.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+      os.ftruncate(fd, 0)
+      os.write(fd, holder_info(agent, operation))
+      held[root] = fd
+    token = HELD_TURNS.set(held)
+    try:
+      yield
+    finally:
+      HELD_TURNS.reset(token)
+
+
+def release_locks():
+  """End the caller's records locks early, once its commit is complete.
+
+  The caller must not read or write records afterwards. Unwinding its
+  `locks` block then unlocks the same descriptors again, harmlessly.
+  """
+  for fd in HELD_LOCKS.get():
+    fcntl.flock(fd, fcntl.LOCK_UN)
+  HELD_LOCKS.set(())
 
 
 @contextmanager
@@ -745,9 +830,7 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
           acquire_lock(gate, mode, deadline, intent)
         if write:
           held.append(gate)
-          info = (json.dumps({"pid": os.getpid(), "agent": agent,
-                              "operation": operation,
-                              "started": stamp()}) + "\n").encode()
+          info = holder_info(agent, operation)
           os.ftruncate(gate, 0)
           os.write(gate, info)
         acquire_lock(fd, mode, deadline, root / ".records.lock")
@@ -761,9 +844,11 @@ def locks(roots, writes=(), wait=LOCK_WAIT, agent="reader", operation="read",
     for fd in held:
       lifetime.callback(fcntl.flock, fd, fcntl.LOCK_UN)
     token = HELD_LOCKS.set(HELD_LOCKS.get() + tuple(held))
+    budget = LOCK_BUDGET.set(wait)
     try:
       yield True
     finally:
+      LOCK_BUDGET.reset(budget)
       HELD_LOCKS.reset(token)
 
 
@@ -792,13 +877,16 @@ def head_bytes(root, relative):
   proc = subprocess.Popen(
     ["git", "-C", str(root), "show", "HEAD:" + relative],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-    pass_fds=HELD_LOCKS.get())
+    pass_fds=inherited_locks())
   try:
     out, _ = proc.communicate(timeout=GIT_TIMEOUT)
   except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
     raise RecordsError("git show timed out", 5)
+  except BaseException:
+    end_git(proc)
+    raise
   return out if proc.returncode == 0 else None
 
 
@@ -896,9 +984,85 @@ def recover_single(root, journal=None, keep=(), discard=(), validator=None):
     raise
 
 
+def check_pair(root, journal, other):
+  """Refuse to settle half of a linked installation with another store."""
+  pair = journal["pair"]
+  if not pair:
+    return
+  if not other:
+    raise RecordsError("recovery of an interrupted sync needs both "
+                       "directories", 5)
+  if str(other.resolve()) != pair["root"]:
+    raise RecordsError(f"interrupted sync of {root} belongs with "
+                       f"{pair['root']}, not {other}", 5)
+  counterpart = read_journal(other)
+  if counterpart:
+    if counterpart.get("id") != journal["id"]:
+      raise RecordsError("the stores hold journals of different operations", 5)
+    return
+  # Its journal goes only once both stores agree, so it must hold its half.
+  moved = git(root, "rev-parse", "HEAD")[1].strip() == journal["installed"]
+  if git(other, "merge-base", "--is-ancestor",
+         pair["installed" if moved else "head"], "HEAD", check=False)[0]:
+    raise RecordsError(f"{other} does not hold its half of the interrupted "
+                       "sync", 5)
+
+
+def recover_install(installs):
+  """Settle interrupted installations of [(root, journal)] as one unit.
+
+  If any branch moved, complete every store, else undo every store. All
+  journals stay until every store is settled. One journal left alone
+  therefore belongs to a store that already agrees with the other.
+  """
+  heads = []
+  for root, journal in installs:
+    check_index_lock(root)
+    heads.append(git(root, "rev-parse", "HEAD")[1].strip())
+    if heads[-1] not in (journal["head"], journal["installed"]):
+      raise RecordsError("HEAD diverged during installation", 5)
+    # The checkout was clean and Git replaces the index in one step, so it
+    # matches one of the two commits unless someone staged work since.
+    if all(git(root, "diff", "--cached", "--quiet", journal[key],
+               check=False)[0] for key in ("head", "installed")):
+      raise RecordsError(f"{root} has staged changes made after the "
+                         "interruption; unstage them, then recover", 5)
+  forward = any(head == journal["installed"]
+                for head, (_, journal) in zip(heads, installs))
+  for root, journal in installs:
+    for relative, values in journal["paths"].items():
+      before = state_decode(values["pre"])
+      after = state_decode(values["post"])
+      current = file_bytes(root / relative)
+      # Git removes a file and writes it in place, so an interruption can
+      # also leave it absent or cut short. Anything else is an edit.
+      if current not in (before, after) and not (after or b"").startswith(
+          current or b""):
+        raise RecordsError("conflicting edit during recovery: " +
+                           relative, 5)
+  for head, (root, journal) in zip(heads, installs):
+    for relative, values in journal["paths"].items():
+      restore(root / relative,
+              state_decode(values["post" if forward else "pre"]))
+    if forward and head != journal["installed"]:
+      git(root, "update-ref", "-m", journal["operation"], "HEAD",
+          journal["installed"], head)
+    git(root, "reset", "-q")
+    if snapshot(root) != journal["status"]:
+      raise RecordsError("unjournaled changes appeared during recovery", 5)
+  for root, _ in installs:
+    journal_path(root).unlink()
+
+
 def _recover_single(root, journal, keep, discard, validator):
   journal = journal or read_journal(root)
   if not journal:
+    return
+  if "installed" in journal:
+    if journal["pair"] or keep or discard:
+      raise RecordsError("recovery of an interrupted sync needs both "
+                         "directories and takes no --keep or --discard", 5)
+    recover_install([(root, journal)])
     return
   if journal.get("cross"):
     raise RecordsError("cross-directory recovery needs both directories", 5)
@@ -1042,7 +1206,7 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
   if push_enabled(push, root):
     from agent_records_publish import publish
     publish(root, other, push, operation, ident, git_timeout, push_timeout,
-            agent=agent, touched=set(changes))
+            agent=agent)
 
 
 def log_line_time(line):
@@ -1308,6 +1472,14 @@ def _cross_recover(tasks, changes):
   for root in (tasks, changes):
     if root and read_journal(root):
       check_index_lock(root)
+  installs = [(root, journal) for root, journal in
+              ((changes, change_journal), (tasks, task_journal))
+              if journal and "installed" in journal]
+  if installs:
+    for root, journal in installs:
+      check_pair(root, journal, tasks if root == changes else changes)
+    recover_install(installs)
+    return _cross_recover(tasks, changes)
   if change_journal and change_journal.get("cross_stub") and not tasks:
     raise RecordsError("cross recovery needs tasks directory", 5)
   if task_journal and not task_journal.get("cross"):
@@ -1561,20 +1733,24 @@ def mutate_cross(tasks, changes, task_changes, change_changes, operation,
     journal_path(tasks).unlink()
   if push_enabled(push, changes) or push_enabled(push, tasks):
     from agent_records_publish import publish
-    publish(changes, tasks, push, operation, ident, cross=True)
+    publish(changes, tasks, push, operation, ident, cross=True, agent=agent)
 
 
 @contextmanager
 def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
                  operation="read", unlocked=False, auto_recover=True,
-                 pending_wait=0.0):
+                 pending_wait=0.0, repair=False):
   """Hold ordered records locks, refusing or recovering a pending journal.
 
   A reader holds shared locks, so a journal it sees has no live writer:
   that writer was killed or failed before removing it. The next writer
   normally recovers it automatically. With pending_wait, a reader releases its
   locks and re-reads until the journal clears or the window passes; it
-  never recovers.
+  never recovers. With repair, a writer reading under shared locks may.
+
+  An operation on both stores also holds both publication turns from
+  before its commits until they are delivered. Otherwise a task-only
+  publisher could find half of a linked change still pending.
   """
   roots = [r for r in (tasks, changes) if r]
   for root in roots:
@@ -1582,13 +1758,25 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
       validate_root(root, "tasks")
     else:
       validate_root(root, "changelog")
+  turns = roots if len(set(writes)) > 1 else ()
+  with (publication_turn(turns, wait, agent, operation),
+        settled_locks(roots, tasks, changes, writes, wait, agent, operation,
+                      unlocked, auto_recover, pending_wait,
+                      repair) as authoritative):
+    yield authoritative
+
+
+@contextmanager
+def settled_locks(roots, tasks, changes, writes, wait, agent, operation,
+                  unlocked, auto_recover, pending_wait, repair):
+  """Yield under records locks once no pending journal remains."""
   pending_since = None
   while True:
     with locks(roots, writes, wait, agent, operation,
                unlocked) as authoritative:
       journals = [read_journal(root) for root in roots]
       pending = any(journals)
-      if pending and not writes:
+      if pending and not writes and not repair:
         if unlocked:
           yield False
           return
@@ -1620,7 +1808,7 @@ def record_locks(tasks, changes, writes=(), wait=LOCK_WAIT, agent="reader",
       elif not pending or not auto_recover:
         yield authoritative
         return
-    if not writes:
+    if not writes and not repair:
       # Re-read without holding locks, so the next writer can recover.
       time.sleep(min(PENDING_POLL, pending_wait - waited))
       continue
@@ -1646,8 +1834,39 @@ def copy_signing_config(root, temp):
       git(temp, "config", key, value.strip())
 
 
-def doctor_records(root, kind, push, other, allow_drift):
-  """Check local records and live drift together under the records locks."""
+def upstream_drift(root, allow_drift, wait):
+  """Return (report, error, code) for the live upstream.
+
+  A commit can be local only because its writer is still waiting for the
+  publication turn. Look again while such a publisher is active.
+  """
+  from agent_records_publish import fetch_tip, upstream
+  for _ in range(DRIFT_CHECKS):
+    try:
+      with publication_turn([root], wait, "doctor", "fetch"):
+        target = upstream(root)
+        tip = fetch_tip(root, target)
+        ahead, behind = git(root, "rev-list", "--left-right", "--count",
+                            "HEAD..." + tip)[1].split()
+    except RecordsError as exc:
+      return None, "upstream status unknown: " + str(exc), exc.code
+    name = target.remote + "/" + target.ref.removeprefix("refs/heads/")
+    report = f"upstream {name}: ahead {ahead}, behind {behind}"
+    if allow_drift or (ahead == "0" and behind == "0"):
+      return report, None, 0
+    if ahead == "0":
+      break
+    time.sleep(4 * LOCK_POLL)
+    try:
+      with publication_turn([root], 0):
+        break
+    except RecordsError:
+      pass
+  return None, report, 1
+
+
+def doctor_records(root, kind, other, drift):
+  """Check local records under the records locks and report upstream drift."""
   if kind == "tasks":
     from agent_records_tasks import lint_tasks
     errors = lint_tasks(root, other)
@@ -1656,23 +1875,13 @@ def doctor_records(root, kind, push, other, allow_drift):
     errors = lint_records(root, other)
 
   code = 1
-  if push_enabled(push, root):
-    from agent_records_publish import fetch_tip, upstream
-    try:
-      target = upstream(root)
-      tip = fetch_tip(root, target)
-      ahead, behind = git(root, "rev-list", "--left-right", "--count",
-                          "HEAD..." + tip)[1].split()
-    except RecordsError as exc:
-      errors.append("upstream status unknown: " + str(exc))
-      code = exc.code
+  if drift:
+    report, error, drift_code = drift
+    if error:
+      errors.append(error)
+      code = drift_code
     else:
-      name = target.remote + "/" + target.ref.removeprefix("refs/heads/")
-      report = f"upstream {name}: ahead {ahead}, behind {behind}"
-      if not allow_drift and (ahead != "0" or behind != "0"):
-        errors.append(report)
-      else:
-        print(report)
+      print(report)
   if errors:
     raise RecordsError("\n".join(errors), code)
 
@@ -1692,6 +1901,9 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
   for path in ordered:
     if path:
       provision_locks(path)
+  # The network comes first, so no reader or writer waits for it.
+  drift = (upstream_drift(root, allow_drift, wait)
+           if push_enabled(push, root) else None)
   with locks(ordered, [root], wait, "doctor", "probe"):
     if any(read_journal(path) for path in ordered if path):
       raise RecordsError("pending journal needs recovery", 5)
@@ -1704,7 +1916,7 @@ def doctor(root, kind, push=False, wait=LOCK_WAIT, other=None,
                          "writable roots: " + str(exc), 1)
     finally:
       probe.unlink(missing_ok=True)
-    doctor_records(root, kind, push, other, allow_drift)
+    doctor_records(root, kind, other, drift)
   with tempfile.TemporaryDirectory() as temp:
     git(temp, "init", "-q")
     copy_signing_config(root, temp)

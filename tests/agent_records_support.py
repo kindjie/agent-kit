@@ -13,6 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
+# Ends a hung child. No test relies on it to order events.
+HANG = 120
 
 
 class RecordsFixture(unittest.TestCase):
@@ -62,7 +64,7 @@ class RecordsFixture(unittest.TestCase):
     result = subprocess.run(
       [sys.executable, str(BIN / name), *map(str, args)],
       cwd=cwd or self.base, env=env or self.env, text=True,
-      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HANG)
     self.assertEqual(result.returncode, code,
                      (result.stdout, result.stderr))
     return result.stdout

@@ -10,6 +10,7 @@ from agent_records_core import (
 )
 from agent_records_tasks import (
   addressed, cursor, live_owner, log_lines, read_task, task_path,
+  unread_positions,
 )
 
 
@@ -67,11 +68,11 @@ def events(root, changes, args):
         if previous is None or ident not in previous:
           continue
         old = previous[ident]
-        count = int(old['log'].split(':', 1)[0])
-        if cursor(lines[:count]) != old['log']:
+        fresh = unread_positions(root, ident, lines, old['log'])
+        if fresh is None:
           rewritten.append(ident)
           continue
-        new = [line for line in lines[count:]
+        new = [line for line in (lines[index] for index in fresh)
                if not args.for_id or addressed(line, args.for_id)]
         if new or mark['header'] != old['header']:
           batch.append({'task': ident, 'log': new,

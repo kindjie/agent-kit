@@ -610,7 +610,8 @@ def write_or_read(args, cfg, root, changes, agent, authoritative,
       read_journal(changes) if changes else None)
     if pending:
       print("journal:", pending.get("operation", pending["id"]))
-      if pending.get("cross") or pending.get("cross_stub"):
+      if any(pending.get(key) for key in
+             ("cross", "cross_stub", "pair")):
         from agent_records_changelog import lint_records
         resolve_cross(
           root, changes, args.keep, args.discard,

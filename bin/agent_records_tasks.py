@@ -40,6 +40,9 @@ FIXED = (
 )
 LIVE = ("open", "in-progress", "in-review", "blocked")
 CLOSED = ("done", "cancelled", "abandoned", "superseded")
+# Local history searched for a cursor that a replay moved.
+REPLAY_SCAN = 2000
+REPLAY_LIMIT = 100
 
 
 def dependency_ids(value):
@@ -379,6 +382,47 @@ def cursor(lines):
   return str(len(lines)) + ":" + hashlib.sha256(raw).hexdigest()[:16]
 
 
+def unread_positions(root, task, lines, after):
+  """Indexes of the lines a cursor has not consumed; None if it is stale.
+
+  Local commits are readable before they are published, and publishing can
+  replay them after lines another machine wrote earlier. A cursor taken
+  before such a replay still counts its own lines, so match those in order
+  and return the rest. An edited or removed line stays a stale cursor.
+  """
+  count = int(after.split(":", 1)[0])
+  if count <= len(lines) and cursor(lines[:count]) == after:
+    return list(range(count, len(lines)))
+  for earlier in replayed_logs(root, task):
+    if len(earlier) >= count and cursor(earlier[:count]) == after:
+      fresh, index = [], 0
+      for position, line in enumerate(lines):
+        if index < count and line == earlier[index]:
+          index += 1
+        else:
+          fresh.append(position)
+      return fresh if index == count else None
+  return None
+
+
+def replayed_logs(root, task):
+  """Yield the task's log as it was just before each recent replay."""
+  from agent_records_publish import INSTALL
+  output = git(root, "log", "--walk-reflogs", "--format=%H%x09%gs",
+               "--max-count=" + str(REPLAY_SCAN), "HEAD", check=False)[1]
+  entries = [line.split("\t", 1) for line in output.splitlines()]
+  names = {path.name for path in task_files(root, True)
+           if path.name.startswith(task + "-")}
+  before = [older[0] for newer, older in zip(entries, entries[1:])
+            if newer[1] == INSTALL]
+  for commit in before[:REPLAY_LIMIT]:
+    for path in (path for name in names for path in (name, "archive/" + name)):
+      code, text, _ = git(root, "show", commit + ":" + path, check=False)
+      if code == 0:
+        yield log_lines(text.partition("\n\n")[2])
+        break
+
+
 def addressed(line, ident):
   prefix = line.split(" -- ", 1)[0]
   if " -> " not in prefix:
@@ -521,7 +565,11 @@ def associations(root, ident, overrides=None):
   for path in sorted((root / "entries").glob("*.md")) + sorted(
       (root / "mistakes").glob("*.md")):
     raw = (overrides or {}).get(str(path.relative_to(root)))
-    fields, _, _ = parse_document(path.read_bytes() if raw is None else raw)
+    raw = path.read_bytes() if raw is None else raw
+    # Readers hold shared locks here, so parse only possible matches.
+    if ident.encode() not in raw:
+      continue
+    fields, _, _ = parse_document(raw)
     if ident in comma(fields.get("tasks", "")):
       found.append((path, fields))
   return found
@@ -1252,13 +1300,13 @@ def task_read(root, changes, args, authoritative=True):
       if args.after:
         if not re.fullmatch(r"\d+:[0-9a-f]{16}", args.after):
           raise bad_cursor(args.after, args.task)
-        n = int(args.after.split(":", 1)[0])
-        if cursor(lines[:n]) != args.after:
+        fresh = unread_positions(root, args.task, lines, args.after)
+        if fresh is None:
           raise RecordsError(
             "log rewritten since cursor " + args.after + "; earlier "
             "entries changed, so re-read with agent-task show " + args.task +
             " --full and use the cursor it prints", 5)
-        lines = lines[n:]
+        lines = [lines[index] for index in fresh]
         body = preamble + "## Log\n" + "\n".join(lines) + "\n"
       if args.no_messages:
         body, lines = preamble, []
@@ -1364,9 +1412,10 @@ def watch_task(root, changes, args):
       fields, body = task_read(root, changes, args, authoritative)
       lines = log_lines(body)
       printed_cursor = False
+      fresh = []
       if previous:
-        count = int(previous.split(":", 1)[0])
-        if cursor(lines[:count]) != previous:
+        fresh = unread_positions(root, args.task, lines, previous)
+        if fresh is None:
           prefix = "" if authoritative else "UNVERIFIED "
           print(prefix + "log rewritten since cursor")
           for line in lines:
@@ -1374,11 +1423,10 @@ def watch_task(root, changes, args):
           print(prefix + "cursor: " + cursor(lines))
           return 5
       else:
-        count = len(lines)
         print(("" if authoritative else "UNVERIFIED ") +
               "cursor: " + cursor(lines))
         printed_cursor = True
-      new_lines = lines[count:]
+      new_lines = [lines[index] for index in fresh]
       changed = []
       if previous_fields is not None:
         changed = [key for key in fields if fields.get(key) !=
