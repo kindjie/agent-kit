@@ -1864,7 +1864,9 @@ def upstream_drift(root, allow_drift, wait):
     time.sleep(4 * LOCK_POLL)
     try:
       with publication_turn([root], 0):
-        break
+        # The queued push may have finished since, so do not report it.
+        if git(root, "rev-list", "-1", target.tracking + "..HEAD")[1]:
+          break
     except RecordsError:
       pass
   return None, report, 1

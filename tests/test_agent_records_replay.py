@@ -2,12 +2,13 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 
 from tests.agent_records_support import BIN, HANG
-from tests.test_agent_records_contention import ContentionFixture, NAME
+from tests.test_agent_records_contention import ContentionFixture, NAME, core
 
 # Hold a publisher at its first use of a commit's files, after its fetch.
 HOLD_PREPARATION = """
@@ -333,8 +334,10 @@ class ArchivedTaskTest(ContentionFixture):
     self.git(self.peer, "push", "-q")
     self.policy(False)
     self.task("log", self.example, "owner")
-    self.assertNotEqual(self.git(self.tasks, "diff", "HEAD^", "-G^expires:"),
-                        "")
+    old, new = (re.search(r"^expires: (.*)$", self.text(self.tasks, rev),
+                          re.MULTILINE)[1] for rev in ("HEAD^", "HEAD"))
+    self.assertLess(core.parse_time(old), core.parse_time(new),
+                    self.git(self.tasks, "log", "-3", "-p"))
     self.task("log", self.example, "helper", actor="agent-b")
     self.policy()
     self.task("sync")
