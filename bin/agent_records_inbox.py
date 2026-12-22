@@ -32,7 +32,8 @@ from datetime import timedelta
 from agent_records_core import (ID_RE, RecordsError, atomic, comma,
                                 current_id, now, parse_time, state_path)
 from agent_records_tasks import (CLOSED, addressed, cursor, log_lines,
-                                 read_task, task_files, task_path)
+                                 read_task, task_files, task_path,
+                                 unread_positions)
 
 SHOW_LIMIT = 10
 FRESH_SECONDS = 300
@@ -112,17 +113,18 @@ def start(lines, saved):
   return None
 
 
-def pending(lines, agent, saved):
+def pending(lines, agent, saved, root, task):
   """Unread (index, line) pairs, oldest first, and the older-line count.
 
   The older count is only non-zero without a valid cursor: addressed
   lines from before the window, summarised and not presented as unread.
   """
-  first = start(lines, saved)
-  cutoff = None if first is not None else now() - timedelta(
+  fresh_lines = unread_positions(root, task, lines, saved) if saved else None
+  cutoff = None if fresh_lines is not None else now() - timedelta(
     hours=window_hours())
   hits, older = [], 0
-  for index, line in enumerate(lines[first or 0:], first or 0):
+  for index in range(len(lines)) if fresh_lines is None else fresh_lines:
+    line = lines[index]
     if author(line) == agent or not addressed(line, agent):
       continue
     when = line_time(line) if cutoff else None
@@ -210,7 +212,7 @@ def before_write(root, task, agent):
   try:
     _, _, body = read_task(task_path(root, task))
     lines = log_lines(body)
-    hits, older = pending(lines, agent, stored(agent, root, task))
+    hits, older = pending(lines, agent, stored(agent, root, task), root, task)
     if not hits:
       return None
     shown, more, _ = batch(lines, hits)
@@ -284,7 +286,8 @@ def unread(root, args, authoritative):
     if not (given or involved(fields, lines, agent)):
       continue
     task = fields["id"]
-    hits, older = pending(lines, agent, stored(agent, root, task, data))
+    hits, older = pending(lines, agent, stored(agent, root, task, data), root,
+                          task)
     if hits or older:
       found.append((task, lines, hits, older))
   # Newest activity first, so a fresh line is never below a long backlog.

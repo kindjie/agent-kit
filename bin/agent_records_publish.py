@@ -1,21 +1,32 @@
-"""Reconcile and publish committed records under the caller's records locks."""
+"""Reconcile and publish committed records.
+
+A publisher holds its store's publication turn throughout and the records
+locks only while it inspects or installs local state. Fetches, pushes and
+the checkouts used to prepare a replay never hold a records lock. While a
+turn is held, other writers can only append commits to the local branch.
+"""
 
 from __future__ import annotations
 
 import heapq
 import re
 import tempfile
+import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from agent_records_core import (
-  GIT_TIMEOUT, LOG_LINE_RE, PUSH_TIMEOUT, RecordsError, active_hook,
-  allowed_path, check_index_lock, copy_signing_config, git, git_path,
-  journal_path, log_line_time, operation_state, parse_time, push_enabled,
-  read_marker, status,
+  GIT_TIMEOUT, LOCK_BUDGET, LOG_LINE_RE, PUSH_TIMEOUT, RecordsError,
+  active_hook, allowed_path, check_index_lock, copy_signing_config,
+  file_bytes, git, git_path, journal_path, log_line_time, operation_state,
+  parse_time, publication_turn, push_enabled, read_marker, record_locks,
+  recover_single, release_locks, state_encode, status, write_journal,
 )
+
+
+INSTALL = "Sync records"
 
 
 class ReplayRefusal(RecordsError):
@@ -28,6 +39,10 @@ class ReplayRefusal(RecordsError):
 
 class LostRace(RecordsError):
   """Upstream advanced after the final candidate was prepared."""
+
+
+class InstallFailure(RecordsError):
+  """The local checkout could not be moved to the reconciled commits."""
 
 
 class Upstream(NamedTuple):
@@ -256,11 +271,16 @@ def requeued_log(root, path, base, tip, request):
   return (remote_prefix + "".join(remote) + local[-1]).encode()
 
 
-def replay(root, work, kind, base, head, tip, timeout, requeue=None):
-  """Restore disjoint edits verbatim, never silently drop a local commit."""
+def replay(root, work, kind, base, head, tip, timeout, requeue=None,
+           since=None):
+  """Restore disjoint edits verbatim, never silently drop a local commit.
+
+  With since, work already holds the local commits up to that one.
+  """
   shared = overlap(root, kind, base, head, tip)
   copy_signing_config(root, work)
-  commits = git(root, "rev-list", "--reverse", base + ".." + head)[1]
+  commits = git(root, "rev-list", "--reverse",
+                (since or base) + ".." + head)[1]
   for commit in commits.splitlines():
     paths = changed(root, commit + "^!")
     if not paths:
@@ -285,22 +305,8 @@ def replay(root, work, kind, base, head, tip, timeout, requeue=None):
         timeout=timeout)
 
 
-def candidate(stack, root, kind, head, tip, timeout, requeue=None):
-  """Build a proposed checkout without mutating the records ref or index."""
-  if requeue and (kind != "tasks" or head != requeue.commit or
-                  tip != requeue.onto or head == tip):
-    raise RecordsError("requeue needs the exact pending HEAD and upstream", 5)
-  if head == tip:
-    return root
-  linear(root, head + "..." + tip)
-  code, output, _ = git(root, "merge-base", head, tip, check=False)
-  if code:
-    raise ReplayRefusal("no shared records history")
-  base = output.strip()
-  if requeue and (base in (head, tip) or oid(root, head + "^") != base):
-    raise RecordsError("requeue requires exactly one divergent commit", 5)
-  if base == tip:
-    return root
+def private_checkout(stack, root, rev):
+  """Check out one commit in a temporary repository, away from any lock."""
   work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
   # Only immutable Git objects are shared. Refs, index, checkout and
   # configuration live in the private temporary repository.
@@ -310,10 +316,40 @@ def candidate(stack, root, kind, head, tip, timeout, requeue=None):
   fmt = git(root, "rev-parse", "--show-object-format")[1].strip()
   git(work, "init", "--template=", "--object-format=" + fmt, "-q")
   git(work, "config", "core.hooksPath", str(work / ".git/hooks"))
-  git(work, "checkout", "-q", "--detach", tip)
+  git(work, "checkout", "-q", "--detach", rev)
+  return work
+
+
+def candidate(stack, root, kind, head, tip, timeout, requeue=None):
+  """Build a proposed checkout without mutating the records ref or index."""
+  if requeue and (kind != "tasks" or head != requeue.commit or
+                  tip != requeue.onto or head == tip):
+    raise RecordsError("requeue needs the exact pending HEAD and upstream", 5)
+  if head == tip:
+    return private_checkout(stack, root, head)
+  linear(root, head + "..." + tip)
+  code, output, _ = git(root, "merge-base", head, tip, check=False)
+  if code:
+    raise ReplayRefusal("no shared records history")
+  base = output.strip()
+  if requeue and (base in (head, tip) or oid(root, head + "^") != base):
+    raise RecordsError("requeue requires exactly one divergent commit", 5)
+  if base == tip:
+    return private_checkout(stack, root, head)
+  work = private_checkout(stack, root, tip)
   if base != head:
     replay(root, work, kind, base, head, tip, timeout, requeue)
   return work
+
+
+def catch_up(root, work, kind, since, head, tip, timeout):
+  """Add local commits made after a candidate was built from `since`."""
+  linear(root, head + "..." + tip)
+  base = git(root, "merge-base", head, tip)[1].strip()
+  if base == tip:
+    git(work, "checkout", "-q", "--detach", head)
+  else:
+    replay(root, work, kind, base, head, tip, timeout, since=since)
 
 
 def validate(views, only=None, touched=None):
@@ -346,17 +382,37 @@ class Publication:
   tip: str = ""
   delivery: str = "not delivered"
 
-  def guard(self):
-    clean(self.root)
-    if oid(self.root) != self.head or upstream(self.root) != self.target:
-      raise RecordsError("records HEAD or upstream changed", 5)
+  def same_upstream(self):
+    if upstream(self.root) != self.target:
+      raise RecordsError("records upstream changed", 5)
 
-  def prepare(self, stack, views, timeout, requeue=None):
-    self.tip = fetch_tip(self.root, self.target, timeout)
-    work = candidate(stack, self.root, self.kind, self.head, self.tip, timeout,
-                     requeue)
-    views[self.kind] = work
-    self.proposed = oid(work)
+  def undelivered(self, ident):
+    """Whether this operation's commit still awaits publication.
+
+    Another publisher may have sent it, possibly replayed as a new commit.
+    Only refs are read, and none can be replayed during this turn, so this
+    needs no records lock.
+    """
+    return ident in journals(self.root, self.target.tracking + "..HEAD")
+
+  def scope(self, base=None):
+    """Records changed since base, or None when all need a check.
+
+    The default base is the upstream, which covers every pending commit.
+    """
+    base = base or self.target.tracking
+    if git(self.root, "merge-base", "--is-ancestor", base, self.head,
+           check=False)[0]:
+      return None
+    paths = changed(self.root, base + ".." + self.head)
+    for path in paths:
+      record = (path == ".next-id" or task_id(path) if self.kind == "tasks"
+                else path.startswith(("entries/", "mistakes/")) and
+                allowed_path(path, self.kind) and
+                (self.root / path).is_file())
+      if not record:
+        return None
+    return paths
 
   def can_requeue(self, agent, path):
     """Offer recovery only if the same checks accept this pending log."""
@@ -400,19 +456,42 @@ class Publication:
       raise RecordsError("git push: " + reason, 3)
     raise RecordsError("git push failed: " + err.strip(), 3)
 
-  def install(self):
+  def install(self, work, agent):
+    """Move the clean checkout to the proposed commit under a write lock.
+
+    The journal makes an interruption recoverable by the next writer: the
+    ref update decides whether recovery completes or undoes the files.
+    """
     if self.head == self.proposed:
       return
-    # Update only the branch we inspected, conditional on its exact old tip.
-    # Never reset over a concurrent writer's edits.
-    git(self.root, "update-ref", "-m", "Sync records", self.target.branch,
-        self.proposed, self.head)
-    if (git(self.root, "symbolic-ref", "HEAD")[1].strip() !=
-        self.target.branch or oid(self.root) != self.proposed):
-      raise RecordsError("records branch changed during installation", 5)
-    git(self.root, "read-tree", "-m", "-u", self.head, self.proposed)
-    self.head = self.proposed
-    self.guard()
+    names = git(self.root, "diff", "--name-only", "--no-renames", "-z",
+                self.head, self.proposed)[1].split("\0")
+    journal = {
+      "id": str(uuid.uuid4()), "operation": INSTALL, "agent": agent,
+      "head": self.head, "installed": self.proposed,
+      "status": status(self.root),
+      "paths": {name: {"pre": state_encode(file_bytes(self.root / name)),
+                       "post": state_encode(file_bytes(work / name))}
+                for name in names if name}}
+    try:
+      write_journal(self.root, journal)
+      try:
+        git(self.root, "read-tree", "-m", "-u", self.head, self.proposed)
+        # Update only the branch we inspected, conditional on its exact old
+        # tip. Never reset over a concurrent writer's edits.
+        git(self.root, "update-ref", "-m", INSTALL, self.target.branch,
+            self.proposed, self.head)
+        if (git(self.root, "symbolic-ref", "HEAD")[1].strip() !=
+            self.target.branch or oid(self.root) != self.proposed):
+          raise RecordsError("records branch changed during installation", 5)
+      except (RecordsError, OSError):
+        recover_single(self.root, journal)
+        raise
+      journal_path(self.root).unlink()
+      self.head = self.proposed
+      clean(self.root)
+    except (RecordsError, OSError) as exc:
+      raise InstallFailure(str(exc), 5) from exc
 
   def report(self):
     delivery = self.delivery if self.enabled else "push disabled"
@@ -424,15 +503,94 @@ class Publication:
     return text
 
 
+class Publisher:
+  """One publication turn over one store, or over both for linked changes."""
+
+  def __init__(self, views, agent, operation, git_timeout, push_timeout,
+               requeue):
+    self.views = views
+    self.agent, self.operation = agent or "publisher", operation or "sync"
+    self.git_timeout, self.push_timeout = git_timeout, push_timeout
+    self.requeue = requeue
+
+  def locked(self, writes=()):
+    # A writer killed since our commit may have left a journal behind.
+    return record_locks(
+      self.views.get("tasks"), self.views.get("changelog"), writes,
+      LOCK_BUDGET.get(), self.agent, self.operation, repair=True)
+
+  def reconcile(self, sides):
+    """Fetch, then install and validate local commits on the live tips.
+
+    Preparation reads only commits, so it needs no records lock. Commits
+    made meanwhile are added under the write lock before installing.
+    """
+    for side in sides:
+      side.same_upstream()
+      side.tip = fetch_tip(side.root, side.target, self.git_timeout)
+    with self.locked():
+      # One instant for both stores: a record may name a task created just
+      # before it.
+      heads = {kind: oid(root) for kind, root in self.views.items()}
+      for side in sides:
+        clean(side.root)
+        side.same_upstream()
+    with ExitStack() as stack:
+      checkouts = {}
+      for side in sides:
+        side.head = heads[side.kind]
+        checkouts[side.kind] = candidate(
+          stack, side.root, side.kind, side.head, side.tip, self.git_timeout,
+          self.requeue)
+      for kind, root in self.views.items():
+        if kind not in checkouts:
+          checkouts[kind] = private_checkout(stack, root, heads[kind])
+      validate(checkouts)
+      stack.enter_context(self.locked([side.root for side in sides]))
+      # Check every side before moving any. A store that is not published
+      # here is read in place, as current as the commits being added.
+      views = self.views | {side.kind: checkouts[side.kind] for side in sides}
+      added = []
+      for side in sides:
+        clean(side.root)
+        side.same_upstream()
+        head = oid(side.root)
+        if head != side.head:
+          if self.requeue:
+            raise RecordsError("requeue needs the exact pending HEAD and "
+                               "upstream", 5)
+          since, side.head = side.head, head
+          catch_up(side.root, views[side.kind], side.kind, since, head,
+                   side.tip, self.git_timeout)
+          added.append((side.kind, side.scope(since)))
+        side.proposed = oid(views[side.kind])
+      for kind, touched in added:
+        validate(views, kind, touched)
+      for side in sides:
+        side.install(views[side.kind], self.agent)
+
+  def deliver(self, side):
+    for attempt in range(2):
+      side.same_upstream()
+      if side.send(self.push_timeout, retry=not attempt and not self.requeue):
+        return
+      self.reconcile([side])
+
+
 def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
-            push_timeout=PUSH_TIMEOUT, cross=False, requeue=None, agent=None,
-            touched=None):
-  """Sync or publish once, reconciling at most one stale push per side."""
+            push_timeout=PUSH_TIMEOUT, cross=False, requeue=None, agent=None):
+  """Sync or publish once, reconciling at most one stale push per side.
+
+  The caller's commit is complete, so this first ends its records locks.
+  Waiting publishers share pushes: each sends every commit made before its
+  turn, and one whose commit has already gone returns without a push.
+  """
   syncing = operation is None
   sides = []
   code = None if syncing else 3
   try:
     kind = read_marker(root)["kind"]
+    release_locks()
     views = {kind: root}
     if other:
       views["tasks" if kind == "changelog" else "changelog"] = other
@@ -441,54 +599,44 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     if cross:
       sides.sort(key=lambda side: side.kind != "changelog")
     active = [side for side in sides if side.enabled or syncing]
-    with ExitStack() as stack:
-      for side in sides:
-        side.head = side.proposed = oid(side.root)
-      for side in active:
-        if syncing or cross:
+    publisher = Publisher(views, agent, operation, git_timeout, push_timeout,
+                          requeue)
+    # Turns follow the lock order, tasks before changelog.
+    turns = [side.root for side in
+             sorted(active, key=lambda side: side.kind != "tasks")]
+    with publication_turn(turns, None, publisher.agent, publisher.operation):
+      if not syncing:
+        for side in active:
+          side.head = side.proposed = oid(side.root)
+          side.target = upstream(side.root)
+        if not any(side.undelivered(ident) for side in active):
+          return
+      with publisher.locked():
+        for side in sides:
+          side.head = side.proposed = oid(side.root)
+        for side in active:
           clean(side.root)
-        side.target = upstream(side.root)
-        if syncing or cross:
-          side.prepare(stack, views, git_timeout, requeue)
-        else:
-          linear(side.root, side.target.tracking + ".." + side.head)
-      if (not cross and kind == "tasks" and sides[0].enabled and other and
-          push_enabled(push, other)):
-        check_changelog_first(sides[0], other)
-      if syncing or cross:
-        validate(views)
-      else:
-        # Only narrow a single fresh mutation. Pending local commits
-        # may include manual edits outside this transaction's paths.
-        side = sides[0]
-        if touched is not None and oid(root, side.head + "^") != oid(
-            root, side.target.tracking):
-          touched = None
-        validate(views, kind, touched)
+          side.target = upstream(side.root)
+        if not syncing and not cross:
+          linear(root, sides[0].target.tracking + ".." + sides[0].head)
+        if (not cross and kind == "tasks" and sides[0].enabled and other and
+            push_enabled(push, other)):
+          check_changelog_first(sides[0], other)
+        if not syncing and not cross:
+          validate(views, kind, sides[0].scope())
       # A cross-directory operation must be ready on both sides before
       # publishing either. There is no atomic push across repositories.
+      if syncing or cross:
+        publisher.reconcile(active)
+      code = 3
       for side in active:
-        side.guard()
-      for index, side in enumerate(active):
-        if index:
-          side.guard()
-        for attempt in range(2):
-          # Install before sending. If delivery times out after acceptance,
-          # the next sync sees the same commit instead of replaying it.
-          code = 5
-          side.install()
-          if not side.enabled:
-            break
-          code = 3
-          if side.send(push_timeout, retry=not attempt and not requeue):
-            break
-          side.guard()
-          side.prepare(stack, views, git_timeout)
-          validate(views)
-          side.guard()
+        if side.enabled:
+          publisher.deliver(side)
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.
+    if isinstance(exc, InstallFailure):
+      code = 5
     if code is None:
       if isinstance(exc, RecordsError):
         raise

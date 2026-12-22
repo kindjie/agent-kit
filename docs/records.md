@@ -98,6 +98,14 @@ finish. Readers share the admission lock only while acquiring the main
 lock. Both steps share one wait budget per store, tasks before changelog.
 On older stores the first writer creates the admission file automatically.
 Readers running older code bypass admission until they restart.
+
+A third file, `records.publish` in the Git directory, admits one publisher
+per store. Only publishers wait for it. A writer releases the records locks
+once its commit is complete, then takes this publication turn for the
+network. A Git child inherits the turn, so a killed publisher's push cannot
+overlap the next one. Code that needs both takes the turn first. `--wait`
+applies to each lock separately.
+
 `doctor` probes writability and tests git signing in a
 temporary repository. It may open a signing prompt. The commands respect
 the repository's signing settings and hooks; an executable commit or push
@@ -681,18 +689,28 @@ or unconfirmed, 4 watch timeout, and 5 recovery needed or Git operation in
 progress. A mutation commits only the named paths. `push` defaults to false,
 including for `sync`. Set it per directory with, for example,
 `"push": {"changelog": true}` to publish changelog records and keep tasks
-local. The records lock covers publication, so readers can wait behind it.
+local.
+
+Publication happens after the records locks are released, so readers and
+other writers do not wait for the network. A local commit is therefore
+readable before it is delivered. Writers waiting for the publication turn
+share a push: each push carries every commit made before it, in order. A
+writer whose commit has already gone returns 0 without another push. Exit 0
+still means delivered. If `--wait` expires while queued to publish, the
+command exits 3 because its commit is local. Killing a queued writer also
+leaves its commit, which the next write or `sync` delivers.
 
 Ordinary task writes validate the edited documents, follow their dependency
 chains and validate those tasks too. They check related links and verify
 IDs and the allocation counter across live and archived filenames.
-A push of one fresh mutation checks its changed
-records, including task links on changelog entries. Unrelated malformed
-documents can therefore go unnoticed during a write. Use each store's
-`lint` or `doctor` for a full audit. Pending earlier commits trigger full
+A push checks every record changed by the commits it carries, including
+task links on changelog entries. Unrelated malformed documents can
+therefore go unnoticed during a write. Use each store's `lint` or `doctor`
+for a full audit. Pending changes to other tracked files trigger full
 validation of the publishing store. Sync, two-store publication and stale
-push reconciliation check the complete configured views. These paths can
-still hold the lock for a full scan and network delays.
+push reconciliation check the complete configured views in temporary
+checkouts without holding a records lock. They lock briefly to add and
+check any commits made meanwhile, then install the result.
 
 When another writer advances the upstream branch, a rejected push can be
 retried once. The command reconciles the existing local commits with the
@@ -705,6 +723,13 @@ Replay merges new local lines by time between upstream lines. Upstream
 order is never changed, even when timestamps go backwards. Within each
 gap the next upstream line wins a tie. Two distinct journals can carry
 identical messages.
+
+A replay can place another machine's line before a local line that was
+already read. Task cursors and read acknowledgements from before the replay
+stay valid: `show --after`, `watch`, `events` and `unread` return only the
+lines not yet consumed. They find the earlier log through the checkout's
+Git reflog. An edited or removed line, or an expired reflog, still reports
+a rewritten log.
 
 If another writer wins the race again, run `sync`. It recognises lines
 inserted by the first replay. Authentication errors, timeouts and server
@@ -800,6 +825,10 @@ needed. An interrupted git operation or a stale `index.lock`, which the next
 writer cannot recover either, still exits 5 at once. The window may extend a
 watch past `--timeout`; `--pending-wait 0` exits at once.
 Mutations retain automatic recovery before applying their own transaction.
+Installing a replay is journalled too. If it is interrupted, the next
+writer restores the earlier files or completes the installation, depending
+on whether the branch had moved. A pending journal of this kind needs the
+same version of the tools to recover it.
 `--unlocked` permits a diagnostic read of pending state marked `UNVERIFIED`
 (`authoritative: false` in JSON); it cannot establish completion or ownership.
 A live writer may still hold a lock: readers wait up to `--wait` rather than

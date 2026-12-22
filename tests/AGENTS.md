@@ -754,6 +754,12 @@ Run `python3 -B -m unittest tests.test_agent_records_locks` for writer
 progress under overlapping snapshots, bounded admission across both roots,
 and read-only compatibility and doctor provisioning on older stores.
 
+Run `python3 -B -m unittest tests.test_agent_records_contention` for reads
+and commits during another writer's push, shared pushes, exit codes while
+queued, killed publishers, interrupted replay installs, cursors across a
+replay and whole records under concurrent writes. It holds a real push open
+with a Git wrapper instead of relying on timing.
+
 Run `python3 -B -m unittest tests.test_agent_records_publish.ScopedWriteTest`
 for scoped task and changelog writes, dependency traversal, pending commits
 and full audits. The recovery suite checks both live and dead writer
