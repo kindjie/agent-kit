@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -17,6 +18,22 @@ sys.path.insert(0, str(BIN))
 import agent_records_core as core
 import agent_records_publish as publish
 from agent_records_objects import Store
+
+
+class RawFiles:
+  """Files that Python cannot decode."""
+
+  def raw_names(self, folder, *names):
+    folder.mkdir(exist_ok=True)
+    for name in names:
+      try:
+        with open(os.fsencode(folder) + b"/" + name, "wb") as stream:
+          stream.write(b"Not a record: %r\n" % name)
+      except OSError:  # As on macOS.
+        self.skipTest("this file system accepts only UTF-8 names")
+
+  def spoil(self, path):
+    path.write_bytes(path.read_bytes().replace(b"\n\n", b" \xff\n\n", 1))
 
 
 class ObjectsFixture(ContentionFixture):
@@ -140,7 +157,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n
                                         "HEAD"))
 
 
-class CheckTest(ContentionFixture):
+class CheckTest(RawFiles, ContentionFixture):
   """A check of the differences must find what a check of everything finds."""
 
   def setUp(self):
@@ -155,7 +172,8 @@ class CheckTest(ContentionFixture):
     marker = self.changes / ".agent-records"
     marker.write_text(json.dumps(dict(
       json.loads(marker.read_text()),
-      allow=["entries/legacy.md", "entries/notes.txt", "entries/é.md"])))
+      allow=["entries/legacy.md", "entries/notes.txt", "entries/é.md",
+             "extra"])))
     for name in ("legacy.md", "é.md"):
       (self.changes / "entries" / name).write_text(
         (self.changes / self.entry_path).read_text().replace(
@@ -220,6 +238,11 @@ class CheckTest(ContentionFixture):
         self.tasks / "T-0004-fourth.md", second),
       "linked entry": lambda: self.link(
         self.changes / "entries/legacy.md", "é.md"),
+      "names that are not UTF-8": lambda: self.raw_names(
+        self.changes / "extra", b"\xfe", b"\xff"),
+      "task that is not UTF-8": lambda: self.spoil(self.tasks / second),
+      "entry that is not UTF-8": lambda: self.spoil(
+        self.changes / self.entry_path),
       "deleted": lambda: self.git(self.tasks, "rm", "-q", second),
       "one-sided related": lambda: self.replace(
         second, "related: T-0001", "related: "),
@@ -261,7 +284,7 @@ class CheckTest(ContentionFixture):
     self.assertEqual(self.errors(broken), "")
 
 
-class CompleteCheckTest(ContentionFixture):
+class CompleteCheckTest(RawFiles, ContentionFixture):
   def test_only_a_check_in_this_run_vouches_for_a_commit(self):
     """A fault outside the local and the fetched changes is still found."""
     self.policy(False)
@@ -283,6 +306,77 @@ class CompleteCheckTest(ContentionFixture):
                   self.failure("log", self.example, "near"))
     self.assertIn("invalid priority", self.failure("sync", code=5))
     self.assertNotIn("near", self.text())
+
+  def test_a_remote_repair_of_an_unreadable_task_arrives(self):
+    for command in (("sync",), ("log", self.example, "near")):
+      with self.subTest(command[0]):
+        self.policy(False)
+        self.task("new", "--title", "Hidden")
+        path = max(self.tasks.glob("T-*-hidden.md"))
+        good = path.read_bytes()
+        self.spoil(path)
+        self.git(self.tasks, "commit", "-qam", "Fault")
+        self.git(self.tasks, "push", "-q")
+        self.git(self.peer, "pull", "-q", "--rebase")
+        (self.peer / path.name).write_bytes(good)
+        self.append_peer(
+          self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
+        self.policy({"tasks": True})
+        self.task(*command)
+        self.assertEqual(path.read_bytes(), good)
+        self.assertEqual(self.git(self.remote, "rev-parse", "HEAD"),
+                         self.git(self.tasks, "rev-parse", "HEAD"))
+
+
+class FileNameTest(RawFiles, JointFixture):
+  """Names that are not UTF-8 are refused, never rewritten."""
+
+  def setUp(self):
+    super().setUp()
+    self.raw_names(self.base / "probe", b"\xff")
+
+  def add(self, root, folder, *names):
+    marker = root / ".agent-records"
+    marker.write_text(json.dumps(
+      dict(json.loads(marker.read_text()), allow=[folder])))
+    self.raw_names(root / folder, *names)
+    self.git(root, "add", "-A")
+    self.git(root, "commit", "-qm", "Names")
+    self.git(root, "push", "-q")
+
+  def names(self, root):
+    return subprocess.check_output(
+      ["git", "-C", str(root), "ls-tree", "-r", "-z", "HEAD"], env=self.env)
+
+  def test_replay_keeps_both_names_upstream(self):
+    self.add(self.peer, "extra", b"\xfe", b"\xff")
+    old = self.names(self.remote)
+    self.assertIn(b"extra/\xfe\0", old)
+    self.assertIn("not UTF-8", self.failure("log", self.example, "near"))
+    self.assertIn("not UTF-8", self.failure("sync", code=5))
+    self.assertEqual(self.names(self.remote), old)
+    self.assertEqual(self.count_near(self.tasks), 1)
+    self.assertEqual(self.count_near(self.remote), 0)
+
+  def count_near(self, root):
+    return self.text(root).count(" -- near")
+
+  def test_a_colliding_name_cannot_hide_a_malformed_entry(self):
+    good = self.entry(self.example, root=self.change_peer)
+    self.git(self.change_peer, "mv", good, os.fsdecode(b"entries/\xff.md"))
+    self.add(self.change_peer, "entries", b"\xfe.md")
+    old = self.git(self.changes, "rev-parse", "HEAD")
+    self.assertIn("not UTF-8", self.failure("sync", "--both", code=5))
+    self.assertEqual(self.git(self.changes, "rev-parse", "HEAD"), old)
+    self.lint()
+
+  def test_lint_writes_and_adoption_refuse_them(self):
+    self.add(self.tasks, "extra", b"\xfe", b"\xff")
+    self.assertIn("not UTF-8", self.run_cmd("agent-task", "lint", code=1))
+    self.assertIn("not UTF-8", self.failure(
+      "log", self.example, "near", code=1))
+    self.assertIn("non-record tracked files", self.failure(
+      "init", "--adopt", "--allow", "extra", str(self.tasks), code=1))
 
 
 class LinkTest(JointFixture):
@@ -361,6 +455,16 @@ class DeadlineTest(ContentionFixture):
 
 
 class StoreTest(ContentionFixture):
+  def test_a_failed_read_does_not_shift_later_ones(self):
+    with closing(Store(self.tasks)) as store:
+      tree = store.tree(self.git(self.tasks, "rev-parse", "HEAD"))
+      good = dict(tree.read(tree.entries))
+      tree.entries = {"missing": ("100644", "0" * 40)} | tree.entries
+      with self.assertRaises(core.RecordsError):
+        tree.load(tree.entries)
+      self.assertEqual({path: tree.get(path) for path in
+                        reversed(good)}, good)
+
   def test_a_long_backlog_keeps_few_trees_in_memory(self):
     self.policy(False)
     for number in range(12):

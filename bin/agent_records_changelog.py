@@ -469,7 +469,7 @@ def lint_records(root, tasks_root=None, touched=None, trees=None):
             errors.append(str(path) + ": missing task " + ident)
           elif task["status"] in CLOSED and fields["status"] == "open":
             errors.append(str(path) + ": open record names archived task")
-    except (RecordsError, KeyError) as exc:
+    except (RecordsError, KeyError, UnicodeDecodeError) as exc:
       errors.append(str(path) + ": " + str(exc))
   return errors
 

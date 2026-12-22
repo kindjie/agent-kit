@@ -718,7 +718,8 @@ a task that was closed, reopened, removed or related differently. If a file
 that is not a record differs, it checks everything again. No result is kept
 for the next command, because nothing could prove that a saved one is right.
 Task and changelog records, `.next-id` and `.agent-records` must be regular
-files, not links.
+files, not links. A file name that is not UTF-8 is refused, even in a
+directory that the marker allows.
 
 When both stores are pushed, a task closure or a changelog change is also
 checked against the other store's remote just before its push. The local

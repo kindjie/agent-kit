@@ -23,7 +23,7 @@ from typing import NamedTuple
 from agent_records_core import (
   GIT_TIMEOUT, LOCK_BUDGET, LOG_LINE_RE, PUSH_RETRY, PUSH_TIMEOUT,
   REPO_FILES, RecordsError, active_hook, allowed_path, check_index_lock,
-  comma, file_bytes, git, is_record, journal_path, layout_errors,
+  comma, file_bytes, git, git_paths, is_record, journal_path, layout_errors,
   log_line_time, operation_state, parse_document, parse_time,
   pending_seconds, publication_turn, push_enabled, read_marker, record_locks,
   recover_install, release_locks, state_encode, status, write_journal,
@@ -131,10 +131,14 @@ def clean(root):
 
 
 def differences(root, commits, *args):
-  """What each of these commits did. Plumbing ignores the user's settings."""
+  """Paths each of these commits changed, after the commit's own ID.
+
+  Plumbing ignores the user's settings.
+  """
   listed = git(root, "rev-list", commits)[1]
-  return git(root, "diff-tree", "--stdin", "--root", "-r", "--no-renames",
-             *args, data=listed.encode())[1]
+  return git_paths(root, "diff-tree", "--stdin", "--root", "-r", "-z",
+                   "--no-renames", "--name-only", *args,
+                   data=listed.encode())
 
 
 def messages(root, *commits):
@@ -149,8 +153,7 @@ def message(root, commit):
 
 def changed(root, commits):
   """All touched paths, including files later moved, reverted or deleted."""
-  names = differences(root, commits, "--name-only", "--no-commit-id", "-z")
-  return set(names.split("\0")) - {""}
+  return set(differences(root, commits, "--no-commit-id"))
 
 
 def task_id(path):
@@ -191,14 +194,14 @@ def archived(root, ident, paths, base, head, tip):
   live = {path for path in paths if not path.startswith("archive/")}
   if len(live) != 1 or paths != live | {"archive/" + path for path in live}:
     return None
-  found = [[path for path in git(root, "ls-tree", "-r", "--name-only", "-z",
-                                 rev)[1].split("\0")
+  found = [[path for path in git_paths(root, "ls-tree", "-r", "--name-only",
+                                       "-z", rev)
             if task_id(path) == ident] for rev in (base, head, tip)]
   moved = "archive/" + next(iter(live))
-  # One line names each commit that adds or removes either path.
-  local, remote = (re.findall(r"^[0-9a-f]{40,64}$", differences(
-    root, base + ".." + end, "--name-only", "--diff-filter=AD", "--",
-    *live, moved), re.MULTILINE) for end in (head, tip))
+  # Besides the paths, this names each commit that adds or removes one.
+  local, remote = ([name for name in differences(
+    root, base + ".." + end, "--diff-filter=AD", "--", *live, moved)
+    if re.fullmatch(r"[0-9a-f]{40,64}", name)] for end in (head, tip))
   return moved if (found == [[*live], [*live], [moved]] and not local and
                    len(remote) == 1) else None
 
@@ -686,7 +689,7 @@ class Publisher:
         heads = self.heads()
       try:
         self.verify(heads)
-      except RecordsError:
+      except Exception:
         pass  # The fetched commits may mend it. Check everything then.
     for side in sides:
       side.same_upstream()

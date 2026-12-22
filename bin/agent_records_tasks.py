@@ -1615,7 +1615,7 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
             errors.append(str(path) + ": asymmetric related")
         except RecordsError:
           errors.append(str(path) + ": missing related task")
-    except (RecordsError, KeyError) as exc:
+    except (RecordsError, KeyError, UnicodeDecodeError) as exc:
       errors.append(str(path) + ": " + str(exc))
   # Iterative traversal keeps long dependency chains independent of recursion.
   visited = set()

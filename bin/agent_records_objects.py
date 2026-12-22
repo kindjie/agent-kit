@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from pathlib import Path
 
-from agent_records_core import RecordsError, git
+from agent_records_core import RecordsError, git, git_paths, undecodable
 
 # Each tree holds an entry for every file, and a replay makes one per commit.
 KEEP_TREES = 8
@@ -82,25 +82,27 @@ class Store:
       try:
         self.reader.stdin.write("".join(n + "\n" for n in part).encode())
         self.reader.stdin.flush()
+        # Take every reply before yielding any: a caller may stop early.
+        replies = []
         for name in part:
           header = self.reader.stdout.readline()
           if header.endswith(b" missing\n"):
-            yield None
+            replies.append(None)
             continue
           size = int(header.split()[2])
           data = self.reader.stdout.read(size + 1)
           if len(data) != size + 1:
             raise ValueError("short read")
-          yield data[:-1]
+          replies.append(data[:-1])
       except (OSError, ValueError, IndexError) as exc:
         raise RecordsError("cannot read Git objects: " + str(exc), 5) from exc
+      yield from replies
 
   def tree(self, commit):
     """The files of a commit, given its full ID."""
     if commit not in self.trees:
       entries = {}
-      for item in git(self.root, "ls-tree", "-r", "-z",
-                      commit)[1].split("\0")[:-1]:
+      for item in git_paths(self.root, "ls-tree", "-r", "-z", commit):
         meta, path = item.split("\t", 1)
         mode, _, blob = meta.split()
         entries[path] = mode, blob
@@ -116,8 +118,8 @@ class Store:
 
   def delta(self, commit):
     """What one commit did: {path: (mode, blob ID), or None if removed}."""
-    fields = git(self.root, "diff-tree", "-r", "-z", "--no-commit-id",
-                 "--no-renames", commit)[1].split("\0")[:-1]
+    fields = git_paths(self.root, "diff-tree", "-r", "-z", "--no-commit-id",
+                       "--no-renames", commit)
     result = {}
     for meta, path in zip(fields[::2], fields[1::2]):
       _, mode, _, blob, action = meta.split()
@@ -134,6 +136,8 @@ class Store:
     Like `git commit -C`, this signs if configured and refuses to make an
     empty commit, so a duplicate patch cannot disappear.
     """
+    for path in filter(undecodable, entries):
+      raise RecordsError("path is not UTF-8: " + ascii(path), 5)
     if not self.tree(parent).changed(Tree(self, entries)):
       raise RecordsError("nothing left to commit when replaying " + original)
     with tempfile.TemporaryDirectory() as temp:
@@ -152,7 +156,7 @@ class Store:
                check=False)[1].strip() == "true"
     commit = git(
       self.root, "-c", "i18n.commitEncoding=" + (
-        encoding[1].decode() if encoding else "UTF-8"),
+        os.fsdecode(encoding[1]) if encoding else "UTF-8"),
       "commit-tree", *(["-S"] if sign else []), "-p", parent, tree,
       data=message, timeout=timeout,
       env={"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,

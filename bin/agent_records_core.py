@@ -443,7 +443,8 @@ def end_git(proc):
       pass
 
 
-def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None, data=None):
+def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None, data=None,
+        errors="replace"):
   if not shutil.which("git"):
     raise RecordsError("git is required", 2)
   if timeout == GIT_TIMEOUT and os.environ.get("AGENT_RECORDS_GIT_TIMEOUT"):
@@ -475,8 +476,19 @@ def git(root, *args, timeout=GIT_TIMEOUT, check=True, env=None, data=None):
     raise RecordsError("git " + " ".join(args) +
                        " [exit " + str(proc.returncode) + "]: " +
                        err.decode(errors="replace").strip(), 1)
-  return (proc.returncode, out.decode(errors="replace"),
+  return (proc.returncode, out.decode(errors=errors),
           err.decode(errors="replace"))
+
+
+def git_paths(root, *args, data=None):
+  """The fields of `git ... -z`, keeping bytes that are not UTF-8 distinct."""
+  return git(root, *args, data=data,
+             errors="surrogateescape")[1].split("\0")[:-1]
+
+
+def undecodable(path):
+  """Whether git_paths() found bytes in this path that are not UTF-8."""
+  return bool(re.search("[\udc80-\udcff]", path))
 
 
 def git_root(path):
@@ -544,7 +556,9 @@ def layout_errors(modes, kind, allowed):
   """Check tracked paths, given {path: Git file mode}."""
   errors = []
   for path, mode in modes.items():
-    if not allowed_path(path, kind) and not any(
+    if undecodable(path):
+      errors.append("path is not UTF-8: " + ascii(path))
+    elif not allowed_path(path, kind) and not any(
         path == item or path.startswith(item.rstrip("/") + "/")
         for item in allowed):
       errors.append("unexpected tracked path: " + path)
@@ -557,7 +571,7 @@ def layout_errors(modes, kind, allowed):
 def lint_layout(root, kind):
   allowed = read_marker(root, kind).get("allow", [])
   modes = {}
-  for item in git(root, "ls-files", "-s", "-z")[1].split("\0")[:-1]:
+  for item in git_paths(root, "ls-files", "-s", "-z"):
     meta, path = item.split("\t", 1)
     modes[path] = meta.split()[0]
   return layout_errors(modes, kind, allowed)
@@ -580,8 +594,9 @@ def init_repo(root, kind, adopt=False, allow=()):
     gitdir = Path(git(root, "rev-parse", "--absolute-git-dir")[1].strip())
     if common != gitdir.resolve():
       raise RecordsError("--adopt requires a main checkout", 2)
-    tracked = git(root, "ls-files", "-z")[1].split("\0")[:-1]
-    bad = [p for p in tracked if not allowed_path(p, kind) and
+    tracked = git_paths(root, "ls-files", "-z")
+    bad = [p for p in tracked if undecodable(p) or
+           not allowed_path(p, kind) and
            not any(p == a or p.startswith(a.rstrip("/") + "/")
                    for a in allow)]
     if bad:
