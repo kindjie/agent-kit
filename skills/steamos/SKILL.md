@@ -26,7 +26,9 @@ or address rather than guessing.
    not "fix" that, and note the version with any result you report.
 2. `steamos lease take 'PURPOSE'` before anything that changes the device
    or depends on it being quiet: deploys, launches, benchmarks, settings.
-   Make the purpose specific (`deploy build 1234 for audio check`). The
+   Make the purpose specific (`deploy build 1234 for audio check`). Add
+   `--wait SECONDS` to stand in line on a busy device, and `--kind timing`
+   for a measurement that a build would spoil. The
    one exception is an on-device build where the project allows building
    without the lease (see below).
 3. Do the work. Re-run `steamos lease check` before each later mutating
@@ -38,15 +40,18 @@ On a shared device, hold a lease only for steps that need the device to
 yourself, such as deploys, launches and benchmarks, and release it before
 other work (builds, reviews, CI waits) and take it again when you next need
 it. Follow the project's rule for builds that run on the device; a project
-may build there without the lease after checking that no one else holds it.
-For such a build, run `steamos inhibit -- COMMAND [ARGS...]` with the
-device-side build command in the foreground. Its own transient user service
+may build there without the lease. Run such a build as
+`steamos lease guard --wait SECONDS -- steamos inhibit -- COMMAND [ARGS...]`
+with the device-side build command in the foreground, and a copy to the
+device as `steamos lease guard -- rsync ...`. The guard refuses, or waits,
+while someone holds a timing lease; a new timing lease waits for it.
+`inhibit` takes the device-side command. Its own transient user service
 blocks sleep and idle until the command exits. Direct `systemd-inhibit`
 over ssh can require interactive authorization. If inhibition fails, resolve
 the error before building. Check for a surviving build after an ssh drop.
-Such a build is invisible to the lease, so a benchmark or other quiet-device
-step must confirm after taking the lease that no build or other load is still
-running before it measures.
+A build started without the guard, or left behind by a lost connection, is
+invisible to the lease, so a benchmark or other quiet-device step must still
+confirm after taking the lease that no other load is running.
 Build SteamOS bundles in the project's supported build environment; where
 that includes an available SteamOS device, building there usually beats
 emulating x86-64 on a host of another architecture.
@@ -203,15 +208,14 @@ locally. Start and stop logging before pulling a completed session.
 
 ## Benchmarks
 
-With your active lease, use `steamos bench run [--pin-governor]
-[--require-power] [--cpus LIST] [--perf-stat] [--thermals SECONDS_INTERVAL]
-[--out DIR] -- COMMAND [ARGS...]`. COMMAND runs on the device as literal
-argv, initially in the ssh user's home; provide a wrapper for another cwd
-or environment. Benchmark stdin is closed. Paths are the caller's
-responsibility. The lease already inhibits sleep.
-Overlapping bench runs are refused until the first supervisor finishes
-cleanup. Its file lock releases automatically; never delete `run.lock`
-to bypass an active run.
+With your active lease, taken with `--kind timing`, use `steamos bench run
+[--pin-governor] [--require-power] [--cpus LIST] [--perf-stat] [--thermals
+SECONDS_INTERVAL] [--out DIR] -- COMMAND [ARGS...]`. COMMAND runs on the device
+as literal argv, initially in the ssh user's home; provide a wrapper for
+another cwd or environment. Benchmark stdin is closed. Paths are the caller's
+responsibility. The lease already inhibits sleep. Overlapping bench runs are
+refused until the first supervisor finishes cleanup. Its file lock releases
+automatically; never delete `run.lock` to bypass an active run.
 
 - `--require-power` requires confirmed external power in the status fields.
 - `--pin-governor` uses only `sudo -n /etc/agent-kit/steamos-governor CPU
@@ -241,8 +245,12 @@ cleanup. Do not infer restoration from the host exit alone.
 
 ## When the lease is held
 
-- Held by someone else and active: wait, or tell the user who holds it
-  and for what. Never break it on your own judgment.
+- Held by someone else and active: wait with `steamos lease take PURPOSE
+  --wait SECONDS`, or tell the user who holds it and for what. Do not poll or
+  ask the others for a turn. Never break it on your own judgment.
+- `line`: the lease is free but others are waiting; join them with `--wait`.
+- `guarded`: a timing lease has to wait for running builds or copies; add
+  `--wait`.
 - Expired: it stays with its holder for a grace period, then your next
   `take` reclaims it and the device log records that.
 - `break --reason` is for the user's explicit instruction; quote it in the

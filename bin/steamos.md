@@ -9,6 +9,8 @@ title uploads. Wake-on-LAN uses UDP broadcast and unicast.
 steamos status                      # device facts and who holds it
 steamos --device NAME status --json
 steamos lease take 'deploy build 12' [--hours N]
+steamos lease take 'timed run' --kind timing --wait 3600   # stand in line
+steamos lease guard [--wait SECONDS] [-- COMMAND [ARGS...]]
 steamos lease renew [--hours N]
 steamos lease show | check | release
 steamos lease break --reason 'why'
@@ -114,7 +116,77 @@ succeed, and the device's clock judges expiry.
   parent. On macOS the host part is the stable local host name, which does
   not change with the network.
 
-Policy, all optional:
+### Wait in line
+
+`lease take PURPOSE --wait SECONDS` (at most a day) joins a line on the
+device, oldest first, and returns when the lease is yours. It prints its
+place on stderr whenever that changes. It asks the device every 10 seconds
+when it is next and every 30 seconds otherwise; nothing stays running on the
+device in between. At the time limit it exits 1; a call to the device already
+under way may still finish. SIGHUP, SIGINT and SIGTERM
+end it with 128 plus the signal number. Each of these removes its ticket,
+and gives back a lease won in that moment. A client that vanishes leaves a
+ticket that stops counting after 3 minutes without renewal. One that returns
+from a short outage keeps its place; an outage of over 3 minutes ends the
+wait with exit 3. If the connection is lost for good just as the lease is
+granted, the lease stays until it expires, as with any `take`, so check
+`lease show` after exit 3.
+
+While anyone waits, `take` without `--wait` is refused, even on a free
+device, so that nobody jumps the line. A holder's own `take` and `renew`
+work as always. Clients older than the line do not see it and can still
+take a free lease ahead of it.
+
+### Timing and builds
+
+`take --kind timing` is for a measurement that other load would spoil.
+The default kind, `shared`, is for pictures, deploys and other work that a
+build does not disturb. The kind stays through `renew` and a repeated `take`
+until `take --kind` changes it. There is still one holder at a time,
+whatever the kind.
+
+`lease guard` is for builds and copies that hold no lease:
+
+```sh
+steamos lease guard                     # exit 0: nobody holds a timing lease
+steamos lease guard -- rsync -a demo/ deck@device:demo/
+steamos lease guard --wait 3600 -- \
+  steamos inhibit -- cmake --build demo/build
+```
+
+- COMMAND runs on this host, without a shell. For a build on the device
+  wrap `steamos inhibit`, as above.
+- During a timing lease, `guard` exits 1 and names the holder and the end
+  time. COMMAND does not run. A timing lease in its grace period still
+  counts. With `--wait` it tries again until the limit. It has no place in
+  the line, so use `lease take --wait` when a build must get a turn.
+- While COMMAND runs, the device lists it by holder and program name, never
+  its arguments. Its exit status is passed on, 128 plus the number for a
+  signal; 126 or 127 means that it could not start. A refusal also exits 1,
+  so read stderr to tell the two apart.
+- Without COMMAND, `guard` only answers whether a timing lease is held and
+  registers nothing, so prefer to pass the command.
+- `take --kind timing` gets no lease while guarded commands run: it exits 1,
+  or with `--wait` waits for them to end. Once it waits only for them, new
+  guarded commands are refused, so builds cannot hold it up for ever.
+- An expired timing lease cannot be renewed as such while guarded commands
+  run. Clients older than the guard still can; `lease show` then lists both,
+  and the guard warns on stderr.
+- SIGHUP and SIGTERM are passed to COMMAND, and SIGINT unless stdin is a
+  terminal, whose Ctrl-C reaches it directly. If the host or its connection is
+  lost, the record stops counting after 3 minutes, although a build on the
+  device may still run. Check for one before measuring.
+
+`lease show` and `status` print `kind=`, the line and the guarded commands.
+Their JSON has `kind` (only while a lease exists), `line` (`place`,
+`holder`, `kind`, `purpose`, `since`, `id`) and `guarded` (`holder`,
+`purpose`, `since`). On the device these are small files in
+`~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and a few
+beside the record inside the lease directory.
+
+### Policy
+
+All optional:
 
 ```json
 {
@@ -177,14 +249,12 @@ inhibitor table. For device validation, inspect
 
 ## Keep one device command awake
 
-When a project allows unleased builds on the device, check that the lease
-is free and run the build in the foreground. For example, with a configured
+When a project allows unleased builds on the device, run the build in the
+foreground, guarded against a timing lease. For example, with a configured
 build tree in the device user's home directory, run
 
 ```sh
-steamos lease show
-# Continue only if the device is free.
-steamos inhibit -- cmake --build demo/build
+steamos lease guard -- steamos inhibit -- cmake --build demo/build
 ```
 
 `inhibit` neither checks nor changes the lease. It gives no exclusive access.
@@ -660,7 +730,7 @@ fallback. JSON gives
 `device` and `files`; start/stop instead give `device` and `logging`.
 
 ```sh
-steamos lease take 'Demo1 frametime check'
+steamos lease take 'Demo1 frametime check' --kind timing
 steamos title launch Demo1 --json
 steamos frametimes start
 # Let the title run through the scenario being measured.

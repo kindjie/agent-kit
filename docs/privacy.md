@@ -96,7 +96,12 @@ lease log and launch ledger, readable by anyone with device access. Set
 `STEAMOS_LEASE_HOLDER` or the config `holder` to override it. An exported
 `AGENT_ID` also names the holder, ahead of the config `holder`, so a
 configured privacy name does not apply while it is set; use
-`STEAMOS_LEASE_HOLDER` or `--holder` to keep the name. The device also
+`STEAMOS_LEASE_HOLDER` or `--holder` to keep the name. While someone waits
+in line, `~/.agent-kit-steamos-line/` holds their holder identity and
+purpose; while a guarded command runs, `~/.agent-kit-steamos-guards/` holds
+its holder identity and program name, without arguments. Each is removed at
+the end. After a lost connection it stops counting in 3 minutes, but the file
+stays until the next entry is added there. The device also
 stores title launch times in `~/.agent-kit-steamos-launches`, benchmark runs
 in `~/.agent-kit-steamos-bench/`, the capture lock at
 `~/.agent-kit-steamos-capture`, temporary capture files under

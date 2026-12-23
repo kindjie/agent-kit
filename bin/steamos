@@ -44,6 +44,11 @@ TITLE_NAME = re.compile(r'[A-Za-z0-9]+')
 # connection after the script began is not mistaken for one that never
 # connected (and the command is not retried at another address).
 PREAMBLE = 'echo connected=1\n'
+# ssh's last line when it failed before it could run anything. After any
+# other failure even the first line of the reply may have been lost.
+NOT_STARTED = re.compile(r'ssh: (connect|Could not resolve)|'
+                         r'\S+: Permission denied \(|'
+                         r'Host key verification failed')
 
 # Shared read-only power fields, also saved with benchmark results.
 POWER_SCRIPT = r'''
@@ -105,9 +110,10 @@ def error_text(message):
 
 
 class Failure(Exception):
-  def __init__(self, code, message):
+  def __init__(self, code, message, started=False):
     super().__init__(error_text(message))
     self.code = code
+    self.started = started  # A device command may have run.
 
 
 def config_path():
@@ -209,16 +215,19 @@ def ssh_options(entry):
   return options
 
 
-def ssh(entry, script, args, timeout=None, remote=None, stdin=None):
+def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
+        detached=False):
   """Run with address fallback; return the selected steamos_address.
 
   This internal result attribute identifies the address used by this call,
   not a guarantee that a later connection to it will succeed.
+  A detached ssh does not receive the terminal's Ctrl-C.
   """
   options = ssh_options(entry)
   if remote is None:
     remote = 'sh -s -- ' + ' '.join(shlex.quote(str(a)) for a in args)
   errors = []
+  started = False
   deadline = time.monotonic() + timeout if timeout is not None else None
   for address in targets(entry):
     remaining = max(0.01, deadline - time.monotonic()) if deadline else None
@@ -227,9 +236,10 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None):
         ['ssh', *options, f'{entry["user"]}@{address}', remote],
         input=stdin if stdin is not None else PREAMBLE + script,
         capture_output=True, text=True,
-        timeout=remaining)
+        timeout=remaining, start_new_session=detached)
     except subprocess.TimeoutExpired:
       errors.append(f'{address}: ssh timed out')
+      started = True
       continue
     if proc.returncode != 255:
       proc.stderr = error_text(proc.stderr)
@@ -238,10 +248,12 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None):
     if 'connected=1' in proc.stdout.splitlines():
       raise Failure(UNREACHABLE, f'the connection to {address} dropped '
                     'after the command started; its effect is unknown, so '
-                    'check with `steamos lease show`')
+                    'check with `steamos lease show`', started=True)
     errors.append(f'{address}: {proc.stderr.strip()}')
+    last = (proc.stderr.strip().splitlines() or [''])[-1]
+    started = started or not NOT_STARTED.match(last)
   raise Failure(UNREACHABLE, 'cannot reach the device over ssh:\n  ' +
-                '\n  '.join(errors))
+                '\n  '.join(errors), started=started)
 
 
 def parse(text):
@@ -252,8 +264,8 @@ def parse(text):
       continue
     if key == 'legacy':
       legacy.append(value)
-    elif key == 'legacy_info':
-      values.setdefault('legacy_info', []).append(value)
+    elif key in ('legacy_info', 'line', 'guard'):
+      values.setdefault(key, []).append(value)
     else:
       values[key] = value
   values['legacy'] = legacy
@@ -2027,6 +2039,8 @@ def main(argv=None):
                        ('renew', 'extend a lease you hold'),
                        ('show', 'who holds the lease'),
                        ('check', 'succeed only if the lease is yours'),
+                       ('guard', 'check, or run COMMAND, while nobody holds '
+                        'a timing lease'),
                        ('release', 'give up a lease you hold'),
                        ('break', 'remove a lease you do not hold')):
     sub = actions.add_parser(action, help=text)
@@ -2036,6 +2050,15 @@ def main(argv=None):
                        help=argparse.SUPPRESS)
     if action in ('take', 'renew'):
       sub.add_argument('--hours', type=float)
+    if action == 'take':
+      sub.add_argument('--kind', choices=('timing', 'shared'),
+                       help='timing excludes guarded builds (default: shared)')
+    if action in ('take', 'guard'):
+      sub.add_argument('--wait', type=float, metavar='SECONDS',
+                       help='wait up to SECONDS for a turn')
+    if action == 'guard':
+      sub.add_argument('argv', nargs=argparse.REMAINDER, metavar='COMMAND',
+                       help='-- and a local command to run')
     if action == 'break':
       sub.add_argument('--reason')
     common_options(sub)

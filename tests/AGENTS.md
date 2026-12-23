@@ -131,6 +131,7 @@ not usability evidence for a real project editor.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_line
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_power
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_game
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_bench
@@ -138,7 +139,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_deploy
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_steamos_build_doctor
 ```
 
-The `SteamOS Linux` GitHub Actions check runs all six suites plus
+The `SteamOS Linux` GitHub Actions check runs all seven suites plus
 `tests.test_agent_records_privacy` on Ubuntu 24.04. It uses the hosted
 image's Python, git and rsync; the first step records the tested revision
 and tool versions. These are Linux fixture checks, not live-device or
@@ -160,6 +161,14 @@ stop failure, unknown-state reporting and opt-in JSON fields. Fake ssh keeps
 capture files inside its temporary fixture and preserves remote stderr.
 Lease fixtures use no detached processes
 or PID signalling; these fixtures do not establish real logind locks or device sleep.
+Line tests cover order, places, timeouts, signals, silent and returning
+clients, a short outage, a lost reply, both kinds, guarded commands and
+their renewal. `fixtures/steamos_lease_before_line.sh` is the frozen device
+script of older clients; it runs against new state and the reverse.
+`STEAMOS_TEST_POLL_SECONDS` sets the pause between polls. These tests
+stub `systemctl`; `test_steamos` cases without the inhibitor fixture reach
+the host's user manager if there is one, so unset `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` before running parts of it at the same time.
 Valve helpers are small fixture scripts; title tests cover lease/pin/name
 refusals, exact shortcut arguments, exit-0 JSON errors, invalid leftovers,
 exact re-registration mirrors, unsafe remote-path refusal, scoped removal
