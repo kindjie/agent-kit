@@ -324,29 +324,44 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
     self.assertEqual(self.lease_json(), before)
 
-  def test_half_written_retake_is_undone(self):
-    self.run_cli('lease', 'take', 'pictures')
-    before = self.lease_json()
-    for part in ('kind', 'info'):
-      with self.subTest(part=part):
-        self.wrap('mv', f'for last; do :; done\n'
-                  f'case $last in */{part}) exit 1 ;; esac\n'
-                  'exec "$real" "$@"')
-        self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
-                                     f'ticket=a{part[0]}'), 'failed')
-        (self.root / 'bin' / 'mv').unlink()
-        self.assertEqual(self.script('leave', 'agent-a',
-                                     f'ticket=a{part[0]}'), 'left')
-        self.assertEqual(self.lease_json(), before)
-
-  def test_failed_downgrade_does_not_revive_timing(self):
-    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
-    self.age_lease(3600 + 31 * 60)
-    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+  def fail_rename_to(self, name):
     self.wrap('mv', 'for last; do :; done\n'
-              'case $last in */kind) exit 1 ;; esac\nexec "$real" "$@"')
-    self.run_cli('lease', 'take', 'pictures', '--kind', 'shared', code=1)
-    self.assertEqual(self.lease_json()['state'], 'reclaimable')
+              f'case $last in */{name}) exit 1 ;; esac\nexec "$real" "$@"')
+
+  def test_failed_write_leaves_the_lease_as_it_was(self):
+    self.run_cli('lease', 'take', 'work', '--hours', '1')
+    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+    for old, new, lapsed in (('shared', 'timing', False),
+                             ('timing', 'shared', False),
+                             ('timing', 'timing', False),
+                             ('timing', 'shared', True)):
+      with self.subTest(old=old, new=new, lapsed=lapsed):
+        guard = self.records('guards')[0]
+        guard.rename(self.root / 'aside')
+        self.run_cli('lease', 'take', 'work', '--kind', old, '--hours', '1')
+        if new == 'shared':
+          (self.root / 'aside').rename(guard)
+        if lapsed:
+          self.age_lease(3600 + 31 * 60)
+        before = self.lease_json()
+        self.fail_rename_to('info')
+        ticket = f'ticket=a{old[0]}{new[0]}{int(lapsed)}'
+        for extra in ((), (ticket,)):
+          self.assertEqual(self.script('take', 'agent-a', f'kind={new}',
+                                       *extra), 'failed')
+        (self.root / 'bin' / 'mv').unlink()
+        self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
+        self.assertEqual(self.lease_json(), before)
+        if not guard.exists():
+          (self.root / 'aside').rename(guard)
+
+  def test_kind_does_not_depend_on_its_copy(self):
+    self.fail_rename_to('kind')
+    for kind in ('timing', 'shared', 'timing'):
+      self.run_cli('lease', 'take', 'work', '--kind', kind)
+      self.assertEqual(self.lease_json()['kind'], kind)
+    self.run_cli('lease', 'renew')
+    self.assertEqual(self.lease_json()['kind'], 'timing')
 
   def test_ssh_warnings_do_not_hide_a_started_command(self):
     ssh = self.root / 'bin' / 'ssh'

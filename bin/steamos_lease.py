@@ -45,8 +45,9 @@ LEASE_INHIBITOR = INHIBIT_UNIT.format(
 # touches it; one left untouched for over three minutes does not count.
 # `leave` puts down .gone-ID, so a call of that client still under way
 # changes nothing once it gets the mutex.
-# The kind is a file of its own in the lock, because clients of before the
-# line rewrite info on renewal; without that file a lease is shared.
+# The kind is a line of info, so one rename decides it. A copy in a file of its
+# own counts when that line is missing: clients of before the line rewrite
+# info on renewal. With neither, a lease is shared.
 LEASE_SCRIPT = r'''
 set -eu
 action=$1 holder=$2 purpose=$3 seconds=$4 grace=$5 reason=$6 prevent_sleep=$7
@@ -149,7 +150,8 @@ state() {
   fi
 }
 lease_kind() {
-  if [ "$(cat "$lock/kind" 2>/dev/null)" = timing ]; then echo timing
+  known=$(field kind)
+  if [ "${known:-$(cat "$lock/kind" 2>/dev/null)}" = timing ]; then echo timing
   else echo shared
   fi
 }
@@ -342,25 +344,25 @@ remove_lock() {
 # repeated poll keeps the first copy.
 save_lease() {
   case $ticket in "$(field ticket)"|"$(field retake)") return 0 ;; esac
-  lease_kind >"$lock/before.kind" && cp "$info" "$lock/before.info"
+  { sed '/^kind=/d' "$info"; echo "kind=$(lease_kind)"; } >"$lock/before"
 }
 restore_lease() {
+  kind=$(sed -n 's/^kind=//p' "$lock/before")
   running=$(live "$guards") || running=unknown
   # A build may have started since the lease was made shared.
-  if [ -n "$running" ] && [ "$(lease_kind)" = shared ]; then
-    rm -f "$lock/before.kind" || return 1
-  else mv -f "$lock/before.kind" "$lock/kind" || return 1
-  fi
-  mv -f "$lock/before.info" "$info" || return 1
+  if [ -n "$running" ] && [ "$(lease_kind)" = shared ]; then kind=shared; fi
+  { sed '/^kind=/d' "$lock/before"; echo "kind=$kind"; } >"$lock/info.new.$$" &&
+    mv -f "$lock/info.new.$$" "$info" || return 1
+  rm -f "$lock/before"
+  copy_kind
   if [ "$(field allow_sleep)" = 1 ]; then stop_inhibitor || true
   else start_inhibitor || true
   fi
 }
-# Shared goes before the record and timing after it, so that a write cut off
-# half way never makes a timing lease.
-put_kind() {
-  printf '%s\n' "$kind" >"$lock/kind.new.$$" &&
-    mv -f "$lock/kind.new.$$" "$lock/kind"
+copy_kind() {
+  [ -n "$kind" ] || return 0
+  { printf '%s\n' "$kind" >"$lock/kind.new.$$" &&
+    mv -f "$lock/kind.new.$$" "$lock/kind"; } || rm -f "$lock/kind" || true
 }
 write() {
   # The record names the ticket whose cleanup may undo it. Any later write,
@@ -371,10 +373,15 @@ write() {
     else mark=retake
     fi
   fi
-  if [ "$kind" = shared ]; then put_kind || return 1; fi
+  if [ -z "$kind" ] && { [ -n "$(field kind)" ] || [ -f "$lock/kind" ]; }
+  then kind=$(lease_kind)
+  fi
   new=$lock/info.new.$$
   printf 'holder=%s\npurpose=%s\nstart=%s\nexpires=%s\n' \
     "$holder" "$purpose" "$1" "$((now + seconds))" >"$new" || return 1
+  if [ -n "$kind" ]; then
+    printf 'kind=%s\n' "$kind" >>"$new" || return 1
+  fi
   if [ -n "$mark" ]; then
     printf '%s=%s\n' "$mark" "$ticket" >>"$new" || return 1
   fi
@@ -383,7 +390,7 @@ write() {
     printf 'allow_sleep=1\n' >>"$new" || return 1
   fi
   mv -f "$new" "$info" || return 1
-  if [ "$kind" = timing ]; then put_kind || return 1; fi
+  copy_kind
   if [ "$(field allow_sleep)" = 1 ]; then
     stop_inhibitor || true
     return 0
