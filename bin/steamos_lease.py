@@ -344,14 +344,18 @@ remove_lock() {
 # repeated poll keeps the first copy.
 save_lease() {
   case $ticket in "$(field ticket)"|"$(field retake)") return 0 ;; esac
-  { sed '/^kind=/d' "$info"; echo "kind=$(lease_kind)"; } >"$lock/before"
+  # Without an earlier ticket's mark, which this write drops as any other.
+  { sed -e '/^kind=/d' -e '/^ticket=/d' -e '/^retake=/d' "$info" &&
+    echo "kind=$(lease_kind)"; } >"$lock/before"
 }
 restore_lease() {
+  [ -s "$lock/before" ] || return 1
   kind=$(sed -n 's/^kind=//p' "$lock/before")
   running=$(live "$guards") || running=unknown
   # A build may have started since the lease was made shared.
   if [ -n "$running" ] && [ "$(lease_kind)" = shared ]; then kind=shared; fi
-  { sed '/^kind=/d' "$lock/before"; echo "kind=$kind"; } >"$lock/info.new.$$" &&
+  { sed '/^kind=/d' "$lock/before" && echo "kind=$kind"; } \
+    >"$lock/info.new.$$" &&
     mv -f "$lock/info.new.$$" "$info" || return 1
   rm -f "$lock/before"
   copy_kind
@@ -361,6 +365,7 @@ restore_lease() {
 }
 copy_kind() {
   [ -n "$kind" ] || return 0
+  if [ "$(cat "$lock/kind" 2>/dev/null)" = "$kind" ]; then return 0; fi
   { printf '%s\n' "$kind" >"$lock/kind.new.$$" &&
     mv -f "$lock/kind.new.$$" "$lock/kind"; } || rm -f "$lock/kind" || true
 }

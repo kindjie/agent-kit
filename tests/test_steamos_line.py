@@ -363,6 +363,35 @@ class SteamosLineTest(unittest.TestCase):
     self.run_cli('lease', 'renew')
     self.assertEqual(self.lease_json()['kind'], 'timing')
 
+  def test_overlapping_cancelled_retakes_keep_a_whole_record(self):
+    self.run_cli('lease', 'take', 'work')
+    for ticket in ('aa', 'bb'):
+      self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                   f'ticket={ticket}'), 'refreshed')
+    for ticket in ('bb', 'aa'):
+      self.assertEqual(self.script('leave', 'agent-a', f'ticket={ticket}'),
+                       'left')
+      lease = self.lease_json()
+      self.assertEqual((lease['holder'], lease['state']),
+                       ('agent-a', 'active'))
+
+  def test_missing_backup_never_replaces_the_record(self):
+    self.run_cli('lease', 'take', 'work')
+    self.assertEqual(self.script('take', 'agent-a', 'ticket=aa'),
+                     'refreshed')
+    before = self.lease_json()
+    (self.home / '.agent-kit-steamos-lease' / 'before').unlink()
+    self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'failed')
+    self.assertEqual(self.lease_json(), before)
+
+  def test_failed_copy_keeps_a_matching_one_for_old_clients(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    self.fail_rename_to('kind')
+    self.run_cli('lease', 'renew')
+    (self.root / 'bin' / 'mv').unlink()
+    self.old_client('renew', 'agent-a')
+    self.assertEqual(self.lease_json()['kind'], 'timing')
+
   def test_ssh_warnings_do_not_hide_a_started_command(self):
     ssh = self.root / 'bin' / 'ssh'
     log = self.root / 'calls'
