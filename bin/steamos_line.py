@@ -15,6 +15,7 @@ import uuid
 LIFE = 180
 NEXT_POLL, LINE_POLL, BUSY_POLL, BEAT = 10, 30, 1, 60
 CALL_TIMEOUT = 30
+CLEANUP_LIMIT, CLEANUP_TRIES, CLEANUP_POLL = 30, 10, 3
 WAIT_LIMIT = 24 * 3600
 TAKEN = ('took', 'refreshed', 'reclaimed')
 TRANSIENT = ('busy', 'gone')
@@ -91,15 +92,20 @@ def say(text):
 def leave(call, ticket, api):
   """Remove what the ticket left on the device, or say that it lapses."""
   problem = 'the device is busy'
-  for _ in range(10):
+  deadline = time.monotonic() + CLEANUP_LIMIT
+  for _ in range(CLEANUP_TRIES):
+    if time.monotonic() >= deadline:
+      break
+    pause = BUSY_POLL
     try:
       reply = call('leave', ticket=ticket, timeout=CALL_TIMEOUT)
     except api.Failure as failure:
       problem = str(failure)
-      break
-    if reply['result'] == 'left':
-      return
-    time.sleep(scaled(BUSY_POLL))
+      pause = CLEANUP_POLL
+    else:
+      if reply['result'] == 'left':
+        return
+    time.sleep(scaled(pause))
   say(f'could not clean up on the device ({problem}); a waiting ticket or '
       'guard record lapses by itself in 3 minutes, but check '
       '`steamos lease show` for a lease of yours')
@@ -121,6 +127,8 @@ def poll(call, action, ticket, wait, api, signals, notice):
     except api.Failure as failure:
       if failure.code != api.UNREACHABLE or reached is None or \
           time.monotonic() - reached > LIFE or time.monotonic() >= deadline:
+        # Whether there can be anything to clean up on the device.
+        failure.started = failure.started or reached is not None
         raise
     else:
       reached = time.monotonic()
@@ -168,8 +176,12 @@ def busy_text(lease):
     f'{g["purpose"]} of {g["holder"]}' for g in lease['guarded'])
 
 
+def timing_held(lease):
+  return lease.get('kind') == 'timing' and lease.get('state') != 'reclaimable'
+
+
 def guard_text(name, lease):
-  if lease.get('kind') == 'timing':
+  if timing_held(lease):
     return f'The {name} has a timing lease, {held_text(lease)}.'
   waiting = next((t for t in lease['line'] if t['kind'] == 'timing'), None)
   who = waiting['holder'] if waiting else 'another agent'
@@ -198,6 +210,9 @@ def take(call, wait, name, api):
       if settled:
         signals.check()
       return reply
+    except api.Failure as failure:
+      settled = not failure.started
+      raise
     except Interrupted:
       settled = False
       raise interrupted(signals, api, f'left the {name} line')
@@ -218,10 +233,12 @@ def guard(call, command, wait, name, api):
       reply = poll(call, 'guard', ticket, wait, api, signals,
                    lambda reply, own: guard_text(name, reply))
       if reply['result'] != 'clear' or not command:
-        recorded = recorded and reply['result'] != 'timing'
         return reply, None
       signals.check()
       return reply, run(call, command, ticket, signals)
+    except api.Failure as failure:
+      recorded = recorded and failure.started
+      raise
     except Interrupted:
       raise interrupted(signals, api, 'stopped before the command')
     finally:
@@ -233,11 +250,12 @@ def beat(call, ticket):
   """Renew the guard record; the problem, if that fails."""
   for _ in range(5):
     try:
-      result = call('beat', ticket=ticket, timeout=CALL_TIMEOUT)['result']
+      reply = call('beat', ticket=ticket, timeout=CALL_TIMEOUT)
     except Exception as error:  # The command goes on whatever happens here.
       return error
+    result = reply['result']
     if result == 'beating':
-      return None
+      return held_text(reply) if timing_held(reply) else None
     if result != 'busy':
       break
     time.sleep(scaled(BUSY_POLL))
@@ -261,5 +279,6 @@ def run(call, command, ticket, signals):
       pass
     problem = beat(call, ticket)
     if problem and not warned:
-      say(f'cannot renew the guard record, so a timing may start: {problem}')
+      say('the guard no longer protects this command from a timing lease: '
+          f'{problem}')
     warned = bool(problem)

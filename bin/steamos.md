@@ -169,19 +169,20 @@ steamos lease guard --wait 3600 -- \
 - `take --kind timing` gets no lease while guarded commands run: it exits 1,
   or with `--wait` waits for them to end. Once it waits only for them, new
   guarded commands are refused, so builds cannot hold it up for ever.
-- A timing lease past its grace period cannot be renewed as such while
-  guarded commands run. Clients older than the guard still can; `lease show`
-  then lists both.
-- SIGHUP, SIGINT and SIGTERM are passed to COMMAND. If the host or its
-  connection is lost, the record stops counting after 3 minutes, although a
-  build on the device may still run. Check for one before measuring.
+- An expired timing lease cannot be renewed as such while guarded commands
+  run. Clients older than the guard still can; `lease show` then lists both,
+  and the guard warns on stderr.
+- SIGHUP and SIGTERM are passed to COMMAND, and SIGINT unless stdin is a
+  terminal, whose Ctrl-C reaches it directly. If the host or its connection is
+  lost, the record stops counting after 3 minutes, although a build on the
+  device may still run. Check for one before measuring.
 
 `lease show` and `status` print `kind=`, the line and the guarded commands.
 Their JSON has `kind` (only while a lease exists), `line` (`place`,
 `holder`, `kind`, `purpose`, `since`, `id`) and `guarded` (`holder`,
 `purpose`, `since`). On the device these are small files in
-`~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and `kind`,
-`ticket` and `upgrade` inside the lease directory.
+`~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and a few
+beside the record inside the lease directory.
 
 ### Policy
 

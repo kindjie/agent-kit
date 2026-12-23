@@ -263,9 +263,14 @@ class SteamosLineTest(unittest.TestCase):
     self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
 
   def test_lease_won_by_a_lost_reply_is_given_back(self):
-    self.env['FAKE_SSH_DROP'] = '10.0.0.5'
-    self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
-    del self.env['FAKE_SSH_DROP']
+    ssh = self.root / 'bin' / 'ssh'
+    ssh.rename(ssh.with_name('ssh.real'))
+    ssh.write_text(f'#!/bin/sh\nif mkdir "{self.root}/dropped" 2>/dev/null\n'
+                   'then export FAKE_SSH_DROP=10.0.0.5; fi\n'
+                   'exec "$0.real" "$@"\n')
+    ssh.chmod(0o755)
+    proc = self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
+    self.assertNotIn('could not clean up', proc.stderr)
     log = (self.home / '.agent-kit-steamos-lease.log').read_text()
     self.assertIn('released', log)
     self.assertEqual(self.lease_json()['state'], 'free')
@@ -303,14 +308,48 @@ class SteamosLineTest(unittest.TestCase):
     (mutex / 'owner').write_text('other\n')
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'busy')
 
-  def test_cancelled_upgrade_restores_the_shared_kind(self):
-    self.run_cli('lease', 'take', 'pictures')
-    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
-                                 'ticket=aa'), 'refreshed')
+  def test_cancelled_retake_restores_the_lease_as_it_was(self):
+    self.run_cli('lease', 'take', 'pictures', '--hours', '9')
+    before = self.lease_json()
+    for _ in range(2):  # The second is a poll after a lost reply.
+      self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                   'ticket=aa'), 'refreshed')
     self.assertEqual(self.lease_json()['kind'], 'timing')
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
-    lease = self.lease_json()
-    self.assertEqual((lease['holder'], lease['kind']), ('agent-a', 'shared'))
+    self.assertEqual(self.lease_json(), before)
+
+  def test_late_cleanup_spares_what_a_later_take_confirmed(self):
+    for first in ('took', 'refreshed'):
+      with self.subTest(first=first):
+        ticket = f'ticket=a{first[0]}'
+        self.assertEqual(self.script('take', 'agent-a', ticket), first)
+        self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+        self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
+        lease = self.lease_json()
+        self.assertEqual((lease['kind'], lease['purpose']),
+                         ('timing', 'bench'))
+
+  def test_waiting_retake_of_a_timing_lease_is_a_timing_ticket(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
+    self.age_lease(3600 + 31 * 60)
+    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+    self.assertEqual(self.script('take', 'agent-a', 'ticket=bb'), 'guarded')
+    self.assertEqual(self.lease_json()['line'][0]['kind'], 'timing')
+
+  def test_cleanup_survives_a_short_outage(self):
+    calls = []
+    failure = type('Failure', (Exception,), {})
+
+    def call(action, **_options):
+      calls.append(action)
+      if len(calls) < 3:
+        raise failure('down')
+      return {'result': 'left'}
+    error = io.StringIO()
+    with mock.patch.dict(os.environ, STEAMOS_TEST_POLL_SECONDS='0.05'), \
+        contextlib.redirect_stderr(error):
+      steamos_line.leave(call, 'aa', mock.Mock(Failure=failure))
+    self.assertEqual((calls, error.getvalue()), (['leave'] * 3, ''))
 
   def test_stale_mutex_recovery_spares_a_new_owner(self):
     mutex = self.home / '.agent-kit-steamos-lease.mutex'
@@ -333,11 +372,21 @@ class SteamosLineTest(unittest.TestCase):
     # The holder of a current lease keeps every right to it.
     self.run_cli('lease', 'renew', '--hours', '1')
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
-    self.age_lease(3600 + 31 * 60)
+    # In its grace period too: another client may count a shorter one.
+    self.age_lease(3600 + 60)
+    self.run_cli('lease', 'renew', code=1)
+    self.age_lease(30 * 60)
     self.run_cli('lease', 'renew', code=1)
     proc = self.run_cli('lease', 'take', 'bench', code=1)
     self.assertIn('builder', proc.stderr)
     self.run_cli('lease', 'take', 'pictures', '--kind', 'shared')
+
+  def test_repeated_registration_keeps_its_record(self):
+    self.assertEqual(self.script('guard', 'builder', 'ticket=aa'), 'clear')
+    self.record('line', '2-bb', 'timing\t2\tagent-b\tbench\n')
+    self.assertEqual(self.script('guard', 'builder', 'ticket=aa'), 'clear')
+    self.assertEqual(self.script('guard', 'builder', 'ticket=cc'), 'timing')
+    self.assertEqual(len(self.records('guards')), 1)
 
   def test_unreadable_guards_refuse_a_timing_lease(self):
     self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
@@ -355,13 +404,17 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(code, 128 + signal.SIGTERM)
 
   def test_guard_warns_once_when_its_record_is_not_renewed(self):
-    for results, warnings in ((['busy', 'beating'], 0), (['failed'], 1)):
-      with self.subTest(results=results):
+    held = {'state': 'active', 'kind': 'timing', 'holder': 'agent-b'}
+    lapsed = dict(held, state='reclaimable')
+    for results, lease, warnings in (
+        (['busy', 'beating'], {}, 0), (['failed'], {}, 1),
+        (['beating'], held, 1), (['beating'], lapsed, 0)):
+      with self.subTest(results=results, lease=lease):
         replies = list(results)
 
         def call(*_args, **_options):
           reply = replies.pop(0) if len(replies) > 1 else replies[0]
-          return {'result': reply}
+          return dict(lease, result=reply)
         error = io.StringIO()
         with mock.patch.dict(os.environ, STEAMOS_TEST_POLL_SECONDS='0.05'), \
             contextlib.redirect_stderr(error):
@@ -369,7 +422,7 @@ class SteamosLineTest(unittest.TestCase):
             call, [sys.executable, '-c', 'import time; time.sleep(1)'],
             'aa', steamos_line.Signals())
         self.assertEqual(code, 0)
-        self.assertEqual(error.getvalue().count('cannot renew'), warnings)
+        self.assertEqual(error.getvalue().count('no longer protects'), warnings)
 
   def test_guard_refuses_only_during_a_timing_lease(self):
     self.run_cli('lease', 'guard')

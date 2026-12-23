@@ -171,7 +171,8 @@ show_records() {
 # new one may start.
 timing_next() {
   next=1
-  for name in $(live "$line"); do
+  waiters=$(live "$line") || return 0
+  for name in $waiters; do
     IFS=$tab read -r a_kind a_order a_holder a_purpose \
       2>/dev/null <"$line/$name" || continue
     if [ "$a_kind" = timing ]; then
@@ -223,12 +224,14 @@ out_of_turn() {
   done
   return 1
 }
-# timing_blocked: this would start a timing lease, or revive a lapsed one,
-# while guarded commands run. A current timing lease is its holder's to renew.
+# timing_blocked: this would start a timing lease, or revive an expired one,
+# while guarded commands run. Clients may differ about the grace period, so
+# only an active timing lease is its holder's to renew without a look.
 timing_blocked() {
   wanted=$kind
   if mine; then
-    if timing_held; then return 1; fi
+    if [ "$(state)" = active ] && [ "$(lease_kind)" = timing ]; then return 1
+    fi
     wanted=${kind:-$(lease_kind)}
   fi
   [ "$wanted" = timing ] || return 1
@@ -335,7 +338,27 @@ remove_lock() {
     true
   rm -rf -- "$aside"
 }
+# save_lease: what `leave` puts back if this ticket's retake is cancelled. A
+# repeated poll keeps the first copy.
+save_lease() {
+  if [ "$(cat "$lock/retake" 2>/dev/null)" = "$ticket" ]; then return 0; fi
+  lease_kind >"$lock/before.kind" && cp "$info" "$lock/before.info" &&
+    printf '%s\n' "$ticket" >"$lock/retake"
+}
+restore_lease() {
+  mv -f "$lock/before.kind" "$lock/kind" &&
+    mv -f "$lock/before.info" "$info" && rm -f "$lock/retake" || return 1
+  if [ "$(field allow_sleep)" = 1 ]; then stop_inhibitor || true
+  else start_inhibitor || true
+  fi
+}
 write() {
+  # What an earlier ticket did is confirmed now; its cleanup must not undo it.
+  for mark in ticket retake; do
+    if [ -f "$lock/$mark" ] && [ "$(cat "$lock/$mark")" != "$ticket" ]; then
+      rm -f "$lock/$mark" || return 1
+    fi
+  done
   if [ -n "$kind" ]; then
     printf '%s\n' "$kind" >"$lock/kind.new.$$" || return 1
     mv -f "$lock/kind.new.$$" "$lock/kind" || return 1
@@ -373,6 +396,9 @@ case $action in
   take)
     if [ -n "$legacy" ]; then finish legacy 1; fi
     if [ -n "$ticket" ]; then
+      if [ -z "$kind" ] && mine && [ "$(lease_kind)" = timing ]; then
+        kind=timing
+      fi
       # Waiting takes no mutex, so it makes nobody else's command busy.
       if ! touch_record "$line"; then
         lock_mutex || finish busy 1
@@ -393,9 +419,7 @@ case $action in
     if timing_blocked; then finish guarded 1; fi
     if [ -n "$ticket" ]; then
       rm -f -- "$line"/[0-9]*-"$ticket"
-      if mine && [ "$kind" = timing ] && ! timing_held; then
-        printf '%s\n' "$ticket" >"$lock/upgrade" || finish failed 1
-      fi
+      if mine; then save_lease || finish failed 1; fi
     fi
     if [ "$current" = free ]; then
       take_new && finish took 0 || finish failed 1
@@ -437,6 +461,8 @@ case $action in
     # Without a ticket this only looks; with one it registers a command.
     if timing_held; then finish timing 1; fi
     if [ -n "$ticket" ]; then
+      # A repeated call, after a lost reply, finds its own record.
+      if touch_record "$guards"; then finish clear 0; fi
       if timing_next; then finish timing 1; fi
       lock_mutex || finish busy 1
       if timing_held || timing_next; then finish timing 1; fi
@@ -458,8 +484,8 @@ case $action in
     rm -f -- "$line"/[0-9]*-"$ticket" "$guards"/[0-9]*-"$ticket"
     if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
       remove_lock released 'its waiting take ended' || finish gone 1
-    elif [ "$(cat "$lock/upgrade" 2>/dev/null)" = "$ticket" ]; then
-      rm -f -- "$lock/kind" "$lock/upgrade" || finish failed 1
+    elif [ "$(cat "$lock/retake" 2>/dev/null)" = "$ticket" ]; then
+      restore_lease || finish failed 1
     fi
     find "$line" -type f -mmin +3 -exec rm -f {} + 2>/dev/null || true
     finish left 0 ;;
@@ -623,8 +649,9 @@ def lease_command(options, api):
         ('kind', kind), ('ticket', ticket), ('order', order)) if value),
       *legacy], timeout=timeout, detached=ticket is not None)
     if proc.returncode not in (0, 1):
-      raise api.Failure(api.UNREACHABLE,
-                        f'device script failed: {proc.stderr.strip()}')
+      raise api.Failure(
+        api.UNREACHABLE, f'device script failed: {proc.stderr.strip()}',
+        started=True)
     return proc, api.parse(proc.stdout)
 
   last = None

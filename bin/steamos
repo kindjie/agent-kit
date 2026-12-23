@@ -105,9 +105,10 @@ def error_text(message):
 
 
 class Failure(Exception):
-  def __init__(self, code, message):
+  def __init__(self, code, message, started=False):
     super().__init__(error_text(message))
     self.code = code
+    self.started = started  # A device command may have run.
 
 
 def config_path():
@@ -221,6 +222,7 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
   if remote is None:
     remote = 'sh -s -- ' + ' '.join(shlex.quote(str(a)) for a in args)
   errors = []
+  started = False
   deadline = time.monotonic() + timeout if timeout is not None else None
   for address in targets(entry):
     remaining = max(0.01, deadline - time.monotonic()) if deadline else None
@@ -232,6 +234,7 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
         timeout=remaining, start_new_session=detached)
     except subprocess.TimeoutExpired:
       errors.append(f'{address}: ssh timed out')
+      started = True
       continue
     if proc.returncode != 255:
       proc.stderr = error_text(proc.stderr)
@@ -240,10 +243,10 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
     if 'connected=1' in proc.stdout.splitlines():
       raise Failure(UNREACHABLE, f'the connection to {address} dropped '
                     'after the command started; its effect is unknown, so '
-                    'check with `steamos lease show`')
+                    'check with `steamos lease show`', started=True)
     errors.append(f'{address}: {proc.stderr.strip()}')
   raise Failure(UNREACHABLE, 'cannot reach the device over ssh:\n  ' +
-                '\n  '.join(errors))
+                '\n  '.join(errors), started=started)
 
 
 def parse(text):
