@@ -122,12 +122,15 @@ succeed, and the device's clock judges expiry.
 device, oldest first, and returns when the lease is yours. It prints its
 place on stderr whenever that changes. It asks the device every 10 seconds
 when it is next and every 30 seconds otherwise; nothing stays running on the
-device in between. At the time limit it exits 1. SIGHUP, SIGINT and SIGTERM
+device in between. At the time limit it exits 1; a call to the device already
+under way may still finish. SIGHUP, SIGINT and SIGTERM
 end it with 128 plus the signal number. Each of these removes its ticket,
 and gives back a lease won in that moment. A client that vanishes leaves a
 ticket that stops counting after 3 minutes without renewal. One that returns
 from a short outage keeps its place; an outage of over 3 minutes ends the
-wait with exit 3.
+wait with exit 3. If the connection is lost for good just as the lease is
+granted, the lease stays until it expires, as with any `take`, so check
+`lease show` after exit 3.
 
 While anyone waits, `take` without `--wait` is refused, even on a free
 device, so that nobody jumps the line. A holder's own `take` and `renew`
@@ -161,19 +164,24 @@ steamos lease guard --wait 3600 -- \
   its arguments. Its exit status is passed on, 128 plus the number for a
   signal; 126 or 127 means that it could not start. A refusal also exits 1,
   so read stderr to tell the two apart.
+- Without COMMAND, `guard` only answers whether a timing lease is held and
+  registers nothing, so prefer to pass the command.
 - `take --kind timing` gets no lease while guarded commands run: it exits 1,
   or with `--wait` waits for them to end. Once it waits only for them, new
   guarded commands are refused, so builds cannot hold it up for ever.
-- SIGHUP and SIGTERM are passed to COMMAND. If the host or its connection
-  is lost, the record stops counting after 3 minutes, although a build on
-  the device may still run. Check for one before measuring.
+- A timing lease past its grace period cannot be renewed as such while
+  guarded commands run. Clients older than the guard still can; `lease show`
+  then lists both.
+- SIGHUP, SIGINT and SIGTERM are passed to COMMAND. If the host or its
+  connection is lost, the record stops counting after 3 minutes, although a
+  build on the device may still run. Check for one before measuring.
 
 `lease show` and `status` print `kind=`, the line and the guarded commands.
 Their JSON has `kind` (only while a lease exists), `line` (`place`,
 `holder`, `kind`, `purpose`, `since`, `id`) and `guarded` (`holder`,
 `purpose`, `since`). On the device these are small files in
-`~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and `kind`
-and `ticket` inside the lease directory.
+`~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and `kind`,
+`ticket` and `upgrade` inside the lease directory.
 
 ### Policy
 
@@ -721,7 +729,7 @@ fallback. JSON gives
 `device` and `files`; start/stop instead give `device` and `logging`.
 
 ```sh
-steamos lease take 'Demo1 frametime check'
+steamos lease take 'Demo1 frametime check' --kind timing
 steamos title launch Demo1 --json
 steamos frametimes start
 # Let the title run through the scenario being measured.

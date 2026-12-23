@@ -1,14 +1,22 @@
 """The device's waiting line, lease kinds and guarded commands."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from tests import test_steamos
+
+sys.path.insert(0, str(test_steamos.BIN.parent))
+import steamos_lease  # noqa: E402
+import steamos_line  # noqa: E402
 
 OLD_SCRIPT = (Path(__file__).parent / 'fixtures' /
               'steamos_lease_before_line.sh')
@@ -47,8 +55,9 @@ class SteamosLineTest(unittest.TestCase):
     proc.output = lambda: Path(out.name).read_text()
 
     def stop():
-      if proc.poll() is None:
-        proc.kill()
+      # The whole group: a guarded command can outlive its wrapper.
+      with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
       proc.wait()
     self.addCleanup(stop)
     return proc
@@ -95,6 +104,27 @@ class SteamosLineTest(unittest.TestCase):
        'false'], input=OLD_SCRIPT.read_text(), text=True,
       capture_output=True, env=dict(self.env, HOME=str(self.home)),
       timeout=20)
+
+  def script(self, action, holder='agent-a', *extra):
+    """Run one device action directly, as a late or lost call would."""
+    proc = subprocess.run(
+      ['sh', '-s', '--', action, holder, 'work', '3600', '30', '', 'false',
+       *extra], input=steamos_lease.LEASE_SCRIPT, text=True,
+      capture_output=True, env=dict(self.env, HOME=str(self.home)),
+      timeout=20)
+    return proc.stdout.partition('\n')[0].partition('=')[2]
+
+  def record(self, kind, name, text):
+    directory = self.home / f'.agent-kit-steamos-{kind}'
+    directory.mkdir(exist_ok=True)
+    (directory / name).write_text(text)
+    return directory / name
+
+  def wrap_find(self, body):
+    """Put a find first in PATH; body is sh, "$real" the true one."""
+    find = self.root / 'bin' / 'find'
+    find.write_text(f'#!/bin/sh\nreal={shutil.which("find")}\n{body}\n')
+    find.chmod(0o755)
 
   def ended(self, proc, code):
     proc.wait(timeout=30)
@@ -241,7 +271,105 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(self.lease_json()['state'], 'free')
     self.assertEqual(self.records('line'), [])
 
+  def test_no_poll_starts_after_the_time_limit(self):
+    self.run_cli('lease', 'take', 'first')
+    self.env['STEAMOS_TEST_POLL_SECONDS'] = '60'
+    hosts = self.root / 'hosts.log'
+    before = len(hosts.read_text().split())
+    proc = self.run_cli('lease', 'take', 'late', '--wait', '1', '--json',
+                        holder='agent-b', code=1)
+    # One poll and the cleanup, whose answer is the one reported.
+    self.assertEqual(len(hosts.read_text().split()) - before, 2)
+    lease = json.loads(proc.stdout)
+    self.assertEqual((lease['result'], lease['line']), ('held', []))
+
+  def test_unreadable_first_ticket_does_not_open_the_line(self):
+    self.record('line', '1-aa', '')
+    self.record('line', '2-bb', 'shared\t2\tagent-b\twork\n')
+    self.run_cli('lease', 'take', 'jump', holder='agent-c', code=1)
+
+  def test_take_that_arrives_after_its_cleanup_wins_nothing(self):
+    self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
+    self.assertEqual(self.script('take', 'agent-a', 'ticket=aa'),
+                     'cancelled')
+    self.assertEqual(self.script('guard', 'agent-a', 'ticket=aa'),
+                     'cancelled')
+    self.assertEqual(self.lease_json()['state'], 'free')
+    self.assertEqual(self.records('line') + self.records('guards'), [])
+
+  def test_cleanup_waits_for_a_take_in_progress(self):
+    mutex = self.home / '.agent-kit-steamos-lease.mutex'
+    mutex.mkdir()
+    (mutex / 'owner').write_text('other\n')
+    self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'busy')
+
+  def test_cancelled_upgrade_restores_the_shared_kind(self):
+    self.run_cli('lease', 'take', 'pictures')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                 'ticket=aa'), 'refreshed')
+    self.assertEqual(self.lease_json()['kind'], 'timing')
+    self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
+    lease = self.lease_json()
+    self.assertEqual((lease['holder'], lease['kind']), ('agent-a', 'shared'))
+
+  def test_stale_mutex_recovery_spares_a_new_owner(self):
+    mutex = self.home / '.agent-kit-steamos-lease.mutex'
+    mutex.mkdir()
+    (mutex / 'owner').write_text('dead\n')
+    old = time.time() - STALE
+    os.utime(mutex, (old, old))
+    # Another client recovers it just after this one judged its age.
+    self.wrap_find('"$real" "$@"; code=$?\n'
+                   'case $1 in *.mutex) rm -rf "$1"; mkdir "$1"\n'
+                   'echo winner >"$1/owner" ;; esac\nexit $code')
+    self.run_cli('lease', 'take', 'work', code=1)
+    self.assertEqual((mutex / 'owner').read_text(), 'winner\n')
+
   # Guarded commands
+
+  def test_lapsed_timing_is_not_revived_over_a_running_build(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+    # The holder of a current lease keeps every right to it.
+    self.run_cli('lease', 'renew', '--hours', '1')
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
+    self.age_lease(3600 + 31 * 60)
+    self.run_cli('lease', 'renew', code=1)
+    proc = self.run_cli('lease', 'take', 'bench', code=1)
+    self.assertIn('builder', proc.stderr)
+    self.run_cli('lease', 'take', 'pictures', '--kind', 'shared')
+
+  def test_unreadable_guards_refuse_a_timing_lease(self):
+    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+    self.wrap_find('case $1 in *-guards) exit 1 ;; esac\n'
+                   'exec "$real" "$@"')
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', code=1)
+    self.assertEqual(self.lease_json()['state'], 'free')
+
+  def test_signal_during_startup_reaches_the_command(self):
+    signals = steamos_line.Signals()
+    signals.caught.append(signal.SIGTERM)
+    code = steamos_line.run(None, [sys.executable, '-c',
+                                   'import time; time.sleep(9)'],
+                            'aa', signals)
+    self.assertEqual(code, 128 + signal.SIGTERM)
+
+  def test_guard_warns_once_when_its_record_is_not_renewed(self):
+    for results, warnings in ((['busy', 'beating'], 0), (['failed'], 1)):
+      with self.subTest(results=results):
+        replies = list(results)
+
+        def call(*_args, **_options):
+          reply = replies.pop(0) if len(replies) > 1 else replies[0]
+          return {'result': reply}
+        error = io.StringIO()
+        with mock.patch.dict(os.environ, STEAMOS_TEST_POLL_SECONDS='0.05'), \
+            contextlib.redirect_stderr(error):
+          code = steamos_line.run(
+            call, [sys.executable, '-c', 'import time; time.sleep(1)'],
+            'aa', steamos_line.Signals())
+        self.assertEqual(code, 0)
+        self.assertEqual(error.getvalue().count('cannot renew'), warnings)
 
   def test_guard_refuses_only_during_a_timing_lease(self):
     self.run_cli('lease', 'guard')
@@ -293,8 +421,11 @@ class SteamosLineTest(unittest.TestCase):
     self.run_cli('lease', 'release')
     timing = self.join('agent-b', '--kind', 'timing')
     self.until(lambda: 'builder' in timing.output(), 'the busy notice')
-    # Its turn has come: new builds must not keep it waiting.
-    proc = self.run_cli('lease', 'guard', holder='other-builder', code=1)
+    # Its turn has come: new builds must not keep it waiting. Without a
+    # command the guard only answers whether a timing lease is held.
+    self.run_cli('lease', 'guard', holder='other-builder')
+    proc = self.run_cli('lease', 'guard', '--', 'true',
+                        holder='other-builder', code=1)
     self.assertIn('agent-b', proc.stderr)
     self.assertIsNone(timing.poll())
     stop.touch()
@@ -310,7 +441,8 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(self.lease_json()['kind'], 'shared')
     timing = self.join('agent-a', '--kind', 'timing')
     self.until(lambda: 'builder' in timing.output(), 'the busy notice')
-    self.run_cli('lease', 'guard', holder='other-builder', code=1)
+    self.run_cli('lease', 'guard', '--', 'true', holder='other-builder',
+                 code=1)
     stop.touch()
     self.ended(build, 7)
     self.ended(timing, 0)

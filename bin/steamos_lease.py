@@ -43,6 +43,8 @@ LEASE_INHIBITOR = INHIBIT_UNIT.format(
 # the guards directory one record per running guarded command. A file is named
 # ORDER-ID and holds "kind TAB order TAB holder TAB purpose". Its client
 # touches it; one left untouched for over three minutes does not count.
+# `leave` puts down .gone-ID, so a call of that client still under way
+# changes nothing once it gets the mutex.
 # The kind is a file of its own in the lock, because clients of before the
 # line rewrite info on renewal; without that file a lease is shared.
 LEASE_SCRIPT = r'''
@@ -154,8 +156,9 @@ lease_kind() {
 available() { case $(state) in free|reclaimable) ;; *) return 1 ;; esac; }
 # live DIRECTORY: names of the records that count, oldest first.
 live() {
-  find "$1" -type f ! -name '.*' ! -mmin +3 2>/dev/null | sed 's|.*/||' |
-    LC_ALL=C sort
+  [ -d "$1" ] || return 0
+  names=$(find "$1" -type f ! -name '.*' ! -mmin +3 2>/dev/null) || return 1
+  printf '%s\n' "$names" | sed 's|.*/||' | LC_ALL=C sort
 }
 show_records() {
   for name in $(live "$2"); do
@@ -182,15 +185,17 @@ timing_next() {
 timing_held() { ! available && [ "$(lease_kind)" = timing ]; }
 # touch_record DIRECTORY: renew this client's record, if it is still there.
 touch_record() {
-  for path in "$1"/*-"$ticket"; do
+  for path in "$1"/[0-9]*-"$ticket"; do
     [ -f "$path" ] && touch -c "$path" 2>/dev/null && [ -f "$path" ] &&
       return 0
   done
   return 1
 }
+gone() { [ -n "$ticket" ] && [ -e "$line/.gone-$ticket" ]; }
 # add_record DIRECTORY: needs the mutex. A returning client names its order
 # and so keeps its place.
 add_record() {
+  if gone; then finish cancelled 1; fi
   mkdir -p "$1" || return 1
   find "$1" -type f -mmin +3 -exec rm -f {} + 2>/dev/null || true
   if [ -z "$order" ]; then
@@ -207,11 +212,28 @@ add_record() {
 }
 # out_of_turn: someone else's ticket is first in line.
 out_of_turn() {
-  first=$(live "$line" | head -n 1)
-  if [ -z "$first" ] || [ "${first#*-}" = "$ticket" ]; then return 1; fi
-  IFS=$tab read -r a_kind a_order a_holder a_purpose \
-    2>/dev/null <"$line/$first" || return 1
-  [ "$a_holder" != "$holder" ]
+  waiters=$(live "$line") || return 0
+  for name in $waiters; do
+    if [ "${name#*-}" = "$ticket" ]; then return 1; fi
+    # A ticket that just went away says nothing about those after it.
+    IFS=$tab read -r a_kind a_order a_holder a_purpose \
+      2>/dev/null <"$line/$name" || continue
+    [ "$a_holder" != "$holder" ]
+    return
+  done
+  return 1
+}
+# timing_blocked: this would start a timing lease, or revive a lapsed one,
+# while guarded commands run. A current timing lease is its holder's to renew.
+timing_blocked() {
+  wanted=$kind
+  if mine; then
+    if timing_held; then return 1; fi
+    wanted=${kind:-$(lease_kind)}
+  fi
+  [ "$wanted" = timing ] || return 1
+  running=$(live "$guards") || return 0
+  [ -n "$running" ]
 }
 legacy=''
 for path in $legacy_paths; do
@@ -280,8 +302,9 @@ mine() { [ -f "$info" ] && [ "$(field holder)" = "$holder" ]; }
 record() { printf '%s %s by=%s %s\n' "$now" "$1" "$holder" "$2" >>"$log"; }
 lock_mutex() {
   if [ -n "$owned" ]; then return 0; fi
+  # The owner first, then the age: whoever took it in between differs.
+  stale=$(cat "$mutex/owner" 2>/dev/null || echo none)
   if [ -n "$(find "$mutex" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
-    stale=$(cat "$mutex/owner" 2>/dev/null || echo none)
     aside=$mutex.stale.$$
     if mv "$mutex" "$aside" 2>/dev/null; then
       if [ "$(cat "$aside/owner" 2>/dev/null || echo none)" = "$stale" ]
@@ -361,15 +384,19 @@ case $action in
       fi
     fi
     lock_mutex || finish busy 1
+    if gone; then finish cancelled 1; fi
     current=$(state)
     if ! mine; then
       if ! available; then finish held 1; fi
       if out_of_turn; then finish line 1; fi
     fi
-    if [ "$kind" = timing ] && [ -n "$(live "$guards")" ]; then
-      finish guarded 1
+    if timing_blocked; then finish guarded 1; fi
+    if [ -n "$ticket" ]; then
+      rm -f -- "$line"/[0-9]*-"$ticket"
+      if mine && [ "$kind" = timing ] && ! timing_held; then
+        printf '%s\n' "$ticket" >"$lock/upgrade" || finish failed 1
+      fi
     fi
-    if [ -n "$ticket" ]; then rm -f -- "$line"/*-"$ticket"; fi
     if [ "$current" = free ]; then
       take_new && finish took 0 || finish failed 1
     elif mine; then
@@ -382,6 +409,7 @@ case $action in
   renew)
     lock_mutex || finish busy 1
     if mine; then
+      if timing_blocked; then finish guarded 1; fi
       write "$(field start)" && finish refreshed 0 || finish failed 1
     fi
     finish notmine 1 ;;
@@ -407,8 +435,9 @@ case $action in
   show) finish shown 0 ;;
   guard)
     # Without a ticket this only looks; with one it registers a command.
-    if timing_held || timing_next; then finish timing 1; fi
+    if timing_held; then finish timing 1; fi
     if [ -n "$ticket" ]; then
+      if timing_next; then finish timing 1; fi
       lock_mutex || finish busy 1
       if timing_held || timing_next; then finish timing 1; fi
       add_record "$guards" || finish failed 1
@@ -421,14 +450,18 @@ case $action in
     fi
     finish beating 0 ;;
   leave)
-    # Undo whatever this ticket did, including a lease it won unnoticed.
-    rm -f -- "$line"/*-"$ticket" "$guards"/*-"$ticket"
+    # Undo whatever this ticket did, including a lease it won unnoticed. A
+    # call still under way either holds the mutex or will find the mark.
+    mkdir -p "$line" && : >"$line/.gone-$ticket" || finish failed 1
+    rm -f -- "$line"/[0-9]*-"$ticket" "$guards"/[0-9]*-"$ticket"
+    lock_mutex || finish busy 1
+    rm -f -- "$line"/[0-9]*-"$ticket" "$guards"/[0-9]*-"$ticket"
     if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
-      lock_mutex || finish busy 1
-      if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
-        remove_lock released 'its waiting take ended' || finish gone 1
-      fi
+      remove_lock released 'its waiting take ended' || finish gone 1
+    elif [ "$(cat "$lock/upgrade" 2>/dev/null)" = "$ticket" ]; then
+      rm -f -- "$lock/kind" "$lock/upgrade" || finish failed 1
     fi
+    find "$line" -type f -mmin +3 -exec rm -f {} + 2>/dev/null || true
     finish left 0 ;;
 esac
 '''
@@ -599,7 +632,10 @@ def lease_command(options, api):
   def call(action, **ticket):
     nonlocal last
     reply = run(action, **ticket)
-    if action not in ('beat', 'leave'):
+    if action == 'leave' and last:
+      # Report the refusal, with the device as the cleanup left it.
+      last = last[0], dict(reply[1], result=last[1].get('result'))
+    elif action != 'beat':
       last = reply
     return dict(lease_summary(reply[1]),
                 result=reply[1].get('result', 'unknown'))

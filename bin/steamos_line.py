@@ -35,13 +35,16 @@ class Signals:
 
   def handle(self, signum, _frame):
     self.caught.append(signum)
-    # The terminal sends SIGINT to the child itself.
-    if self.child is not None and signum != signal.SIGINT:
-      with contextlib.suppress(ProcessLookupError):
-        self.child.send_signal(signum)
+    if self.child is not None:
+      self.forward(signum)
     if self.pausing:
       self.pausing = False
       raise Interrupted
+
+  def forward(self, signum):
+    # A terminal sends SIGINT to the child itself.
+    if signum != signal.SIGINT or not os.isatty(0):
+      self.child.send_signal(signum)
 
   def check(self):
     if self.caught:
@@ -88,13 +91,13 @@ def say(text):
 def leave(call, ticket, api):
   """Remove what the ticket left on the device, or say that it lapses."""
   problem = 'the device is busy'
-  for _ in range(5):
+  for _ in range(10):
     try:
       reply = call('leave', ticket=ticket, timeout=CALL_TIMEOUT)
     except api.Failure as failure:
       problem = str(failure)
       break
-    if reply['result'] in ('left', 'released'):
+    if reply['result'] == 'left':
       return
     time.sleep(scaled(BUSY_POLL))
   say(f'could not clean up on the device ({problem}); a waiting ticket or '
@@ -109,7 +112,7 @@ def poll(call, action, ticket, wait, api, signals, notice):
   while waiting; it is printed when it changes.
   """
   deadline = time.monotonic() + (wait or 0)
-  reached = order = said = None
+  reached = order = said = reply = None
   busy = 0
   while True:
     pause = NEXT_POLL
@@ -144,6 +147,9 @@ def poll(call, action, ticket, wait, api, signals, notice):
     if wait is not None:
       pause = min(pause, max(0, deadline - time.monotonic()))
     signals.pause(pause)
+    # A call may outlast the limit, but none starts after it.
+    if wait is not None and time.monotonic() >= deadline:
+      return reply
 
 
 def interrupted(signals, api, what):
@@ -191,8 +197,6 @@ def take(call, wait, name, api):
       settled = reply['result'] in TAKEN
       if settled:
         signals.check()
-      else:
-        say(f'gave up on the {name} line; no ticket is left')
       return reply
     except Interrupted:
       settled = False
@@ -225,9 +229,26 @@ def guard(call, command, wait, name, api):
         leave(call, ticket, api)
 
 
+def beat(call, ticket):
+  """Renew the guard record; the problem, if that fails."""
+  for _ in range(5):
+    try:
+      result = call('beat', ticket=ticket, timeout=CALL_TIMEOUT)['result']
+    except Exception as error:  # The command goes on whatever happens here.
+      return error
+    if result == 'beating':
+      return None
+    if result != 'busy':
+      break
+    time.sleep(scaled(BUSY_POLL))
+  return result
+
+
 def run(call, command, ticket, signals):
   try:
     child = signals.child = subprocess.Popen(command)
+    for signum in list(signals.caught):  # Those that came while it started.
+      signals.forward(signum)
   except OSError as error:
     say(f'cannot run {command[0]}: {error.strerror}')
     return 127 if isinstance(error, FileNotFoundError) else 126
@@ -238,9 +259,7 @@ def run(call, command, ticket, signals):
       return code if code >= 0 else 128 - code
     except subprocess.TimeoutExpired:
       pass
-    try:
-      call('beat', ticket=ticket, timeout=CALL_TIMEOUT)
-    except Exception as error:  # The command goes on whatever happens here.
-      if not warned:
-        say(f'cannot renew the guard record, so a timing may start: {error}')
-      warned = True
+    problem = beat(call, ticket)
+    if problem and not warned:
+      say(f'cannot renew the guard record, so a timing may start: {problem}')
+    warned = bool(problem)
