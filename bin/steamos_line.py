@@ -94,11 +94,12 @@ def leave(call, ticket, api):
   problem = 'the device is busy'
   deadline = time.monotonic() + CLEANUP_LIMIT
   for _ in range(CLEANUP_TRIES):
-    if time.monotonic() >= deadline:
+    left = deadline - time.monotonic()
+    if left <= 0:
       break
     pause = BUSY_POLL
     try:
-      reply = call('leave', ticket=ticket, timeout=CALL_TIMEOUT)
+      reply = call('leave', ticket=ticket, timeout=left)
     except api.Failure as failure:
       problem = str(failure)
       pause = CLEANUP_POLL
@@ -167,8 +168,10 @@ def interrupted(signals, api, what):
 
 
 def held_text(lease):
+  expires = lease.get('expires')
+  end = iso(expires) if isinstance(expires, int) else 'an unknown time'
   return (f'held by {lease.get("holder")} for "{lease.get("purpose")}", '
-          f'until {iso(lease.get("expires") or 0)}')
+          f'until {end}')
 
 
 def busy_text(lease):

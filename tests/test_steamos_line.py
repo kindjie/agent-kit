@@ -265,12 +265,18 @@ class SteamosLineTest(unittest.TestCase):
   def test_lease_won_by_a_lost_reply_is_given_back(self):
     ssh = self.root / 'bin' / 'ssh'
     ssh.rename(ssh.with_name('ssh.real'))
-    ssh.write_text(f'#!/bin/sh\nif mkdir "{self.root}/dropped" 2>/dev/null\n'
-                   'then export FAKE_SSH_DROP=10.0.0.5; fi\n'
-                   'exec "$0.real" "$@"\n')
-    ssh.chmod(0o755)
-    proc = self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
-    self.assertNotIn('could not clean up', proc.stderr)
+    # Either only the end of the reply is lost, or all of it, at both names.
+    for lost, count in (('', 1), ('>/dev/null', 2)):
+      with self.subTest(lost=lost):
+        drops = ' || '.join(f'mkdir "{self.root}/drop{count}{n}" 2>/dev/null'
+                            for n in range(count))
+        ssh.write_text(f'#!/bin/sh\nif {drops}; then\n'
+                       f'  FAKE_SSH_DROP="10.0.0.5 unit.local" "$0.real" "$@" '
+                       f'{lost}\n  exit 255\nfi\nexec "$0.real" "$@"\n')
+        ssh.chmod(0o755)
+        proc = self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
+        self.assertNotIn('could not clean up', proc.stderr)
+        self.assertEqual(self.lease_json()['state'], 'free')
     log = (self.home / '.agent-kit-steamos-lease.log').read_text()
     self.assertIn('released', log)
     self.assertEqual(self.lease_json()['state'], 'free')
@@ -328,6 +334,32 @@ class SteamosLineTest(unittest.TestCase):
         lease = self.lease_json()
         self.assertEqual((lease['kind'], lease['purpose']),
                          ('timing', 'bench'))
+
+  def test_late_cleanup_spares_an_old_clients_renewal(self):
+    for first in ('took', 'refreshed'):
+      with self.subTest(first=first):
+        ticket = f'ticket=a{first[0]}'
+        self.assertEqual(self.script('take', 'agent-a', ticket), first)
+        self.old_client('renew', 'agent-a')
+        before = self.lease_json()
+        self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
+        self.assertEqual(self.lease_json(), before)
+
+  def test_cancelled_downgrade_spares_a_running_build(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=shared',
+                                 'ticket=aa'), 'refreshed')
+    self.assertEqual(self.script('guard', 'builder', 'ticket=bb'), 'clear')
+    self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
+    lease = self.lease_json()
+    self.assertEqual((lease['kind'], lease['purpose']), ('shared', 'bench'))
+
+  def test_malformed_expiry_is_still_shown(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    info = self.home / '.agent-kit-steamos-lease' / 'info'
+    info.write_text('holder=agent-a\npurpose=bench\nexpires=soon\n')
+    self.run_cli('lease', 'show')
+    self.run_cli('lease', 'guard', holder='builder', code=1)
 
   def test_waiting_retake_of_a_timing_lease_is_a_timing_ticket(self):
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')

@@ -341,24 +341,30 @@ remove_lock() {
 # save_lease: what `leave` puts back if this ticket's retake is cancelled. A
 # repeated poll keeps the first copy.
 save_lease() {
-  if [ "$(cat "$lock/retake" 2>/dev/null)" = "$ticket" ]; then return 0; fi
-  lease_kind >"$lock/before.kind" && cp "$info" "$lock/before.info" &&
-    printf '%s\n' "$ticket" >"$lock/retake"
+  case $ticket in "$(field ticket)"|"$(field retake)") return 0 ;; esac
+  lease_kind >"$lock/before.kind" && cp "$info" "$lock/before.info"
 }
 restore_lease() {
-  mv -f "$lock/before.kind" "$lock/kind" &&
-    mv -f "$lock/before.info" "$info" && rm -f "$lock/retake" || return 1
+  running=$(live "$guards") || running=unknown
+  # A build may have started since the lease was made shared.
+  if [ -n "$running" ] && [ "$(lease_kind)" = shared ]; then
+    rm -f "$lock/before.kind" || return 1
+  else mv -f "$lock/before.kind" "$lock/kind" || return 1
+  fi
+  mv -f "$lock/before.info" "$info" || return 1
   if [ "$(field allow_sleep)" = 1 ]; then stop_inhibitor || true
   else start_inhibitor || true
   fi
 }
 write() {
-  # What an earlier ticket did is confirmed now; its cleanup must not undo it.
-  for mark in ticket retake; do
-    if [ -f "$lock/$mark" ] && [ "$(cat "$lock/$mark")" != "$ticket" ]; then
-      rm -f "$lock/$mark" || return 1
+  # The record names the ticket whose cleanup may undo it. Any later write,
+  # also by a client of before the line, drops that mark.
+  mark=''
+  if [ -n "$ticket" ]; then
+    if [ -n "$fresh" ] || [ "$(field ticket)" = "$ticket" ]; then mark=ticket
+    else mark=retake
     fi
-  done
+  fi
   if [ -n "$kind" ]; then
     printf '%s\n' "$kind" >"$lock/kind.new.$$" || return 1
     mv -f "$lock/kind.new.$$" "$lock/kind" || return 1
@@ -366,6 +372,9 @@ write() {
   new=$lock/info.new.$$
   printf 'holder=%s\npurpose=%s\nstart=%s\nexpires=%s\n' \
     "$holder" "$purpose" "$1" "$((now + seconds))" >"$new" || return 1
+  if [ -n "$mark" ]; then
+    printf '%s=%s\n' "$mark" "$ticket" >>"$new" || return 1
+  fi
   if [ "$allow_sleep" = 1 ] ||
       { mine && [ "$(field allow_sleep)" = 1 ]; }; then
     printf 'allow_sleep=1\n' >>"$new" || return 1
@@ -386,9 +395,6 @@ write() {
 take_new() {
   mkdir "$lock" 2>/dev/null || return 1
   fresh=1
-  if [ -n "$ticket" ]; then
-    printf '%s\n' "$ticket" >"$lock/ticket" || return 1
-  fi
   write "$now" || return 1
   fresh=''
 }
@@ -482,9 +488,9 @@ case $action in
     rm -f -- "$line"/[0-9]*-"$ticket" "$guards"/[0-9]*-"$ticket"
     lock_mutex || finish busy 1
     rm -f -- "$line"/[0-9]*-"$ticket" "$guards"/[0-9]*-"$ticket"
-    if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
+    if [ "$(field ticket)" = "$ticket" ]; then
       remove_lock released 'its waiting take ended' || finish gone 1
-    elif [ "$(cat "$lock/retake" 2>/dev/null)" = "$ticket" ]; then
+    elif [ "$(field retake)" = "$ticket" ]; then
       restore_lease || finish failed 1
     fi
     find "$line" -type f -mmin +3 -exec rm -f {} + 2>/dev/null || true

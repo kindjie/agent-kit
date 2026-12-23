@@ -44,6 +44,11 @@ TITLE_NAME = re.compile(r'[A-Za-z0-9]+')
 # connection after the script began is not mistaken for one that never
 # connected (and the command is not retried at another address).
 PREAMBLE = 'echo connected=1\n'
+# ssh's own words when it failed before it could run anything. After any
+# other failure even the first line of the reply may have been lost.
+NOT_STARTED = re.compile(r'^ssh: (connect|Could not resolve)|'
+                         r'Permission denied|Host key verification failed',
+                         re.MULTILINE)
 
 # Shared read-only power fields, also saved with benchmark results.
 POWER_SCRIPT = r'''
@@ -245,6 +250,7 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
                     'after the command started; its effect is unknown, so '
                     'check with `steamos lease show`', started=True)
     errors.append(f'{address}: {proc.stderr.strip()}')
+    started = started or not NOT_STARTED.search(proc.stderr)
   raise Failure(UNREACHABLE, 'cannot reach the device over ssh:\n  ' +
                 '\n  '.join(errors), started=started)
 
