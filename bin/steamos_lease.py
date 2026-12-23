@@ -52,7 +52,7 @@ LEASE_SCRIPT = r'''
 set -eu
 action=$1 holder=$2 purpose=$3 seconds=$4 grace=$5 reason=$6 prevent_sleep=$7
 shift 7
-allow_sleep=0 kind='' ticket='' order=''
+allow_sleep=0 kind='' ticket='' order='' started=''
 while :; do
   case ${1-} in
     allow_sleep=1) allow_sleep=1 ;;
@@ -212,7 +212,7 @@ add_record() {
       order=$((last + 1))
     fi
   fi
-  printf '%s\t%s\t%s\t%s\n' "${kind:-shared}" "$order" "$holder" \
+  printf '%s\t%s\t%s\t%s\n' "${kind:-shared}" "${started:-$order}" "$holder" \
     "$purpose" >"$1/.new.$$" || return 1
   mv -f "$1/.new.$$" "$1/$order-$ticket"
 }
@@ -221,7 +221,7 @@ stand_in_line() {
   lock_mutex || finish busy 1
   add_record "$line" || finish failed 1
 }
-# out_of_turn: someone else's ticket is first in line.
+# out_of_turn: someone else's take is first in line.
 out_of_turn() {
   waiters=$(live "$line") || return 0
   for name in $waiters; do
@@ -229,16 +229,18 @@ out_of_turn() {
     # A ticket that just went away says nothing about those after it.
     IFS=$tab read -r a_kind a_order a_holder a_purpose \
       2>/dev/null <"$line/$name" || continue
-    # A place that this holder's guard has is not one for its take.
-    [ "$a_holder" != "$holder" ] || [ "$a_kind" = guard ]
+    # Guards take no lease; only a timing waits for them, in guard_first.
+    if [ "$a_kind" = guard ]; then continue; fi
+    [ "$a_holder" != "$holder" ]
     return
   done
   return 1
 }
-# upgrade_first: the holder of a shared lease wants timing before a guard that
-# waited longer has started.
-upgrade_first() {
-  mine && [ "$kind" = timing ] && [ "$(lease_kind)" = shared ] || return 1
+# guard_first: this would start a timing lease before a guard that has waited
+# longer. The holder of a timing lease keeps every right to it.
+guard_first() {
+  [ "$kind" = timing ] || return 1
+  if mine && [ "$(lease_kind)" = timing ]; then return 1; fi
   waiters=$(live "$line") || return 0
   for name in $waiters; do
     if [ "${name#*-}" = "$ticket" ]; then return 1; fi
@@ -450,7 +452,7 @@ case $action in
       fi
       if ! mine; then
         if ! available; then finish held 1; fi
-        if out_of_turn; then finish line 1; fi
+        if out_of_turn || guard_first; then finish line 1; fi
       fi
     fi
     lock_mutex || finish busy 1
@@ -460,7 +462,7 @@ case $action in
       if ! available; then finish held 1; fi
       if out_of_turn; then finish line 1; fi
     fi
-    if upgrade_first; then finish line 1; fi
+    if guard_first; then finish line 1; fi
     if timing_blocked; then finish guarded 1; fi
     if [ -n "$ticket" ]; then
       rm -f -- "$line"/[0-9]*-"$ticket"
@@ -510,11 +512,14 @@ case $action in
       finish clear 0
     fi
     # A repeated call, after a lost reply, finds its own record.
-    if ! timing_held && touch_record "$guards"; then finish clear 0; fi
+    if ! timing_held && touch_record "$guards"; then
+      rm -f -- "$line"/[0-9]*-"$ticket"
+      finish clear 0
+    fi
     if timing_held || timing_next; then stand_in_line; finish timing 1; fi
     lock_mutex || finish busy 1
     if timing_held || timing_next; then stand_in_line; finish timing 1; fi
-    order=''  # The record tells when the command started.
+    order='' started=$now
     add_record "$guards" || finish failed 1
     rm -f -- "$line"/[0-9]*-"$ticket"
     finish clear 0 ;;

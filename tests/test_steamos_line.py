@@ -123,6 +123,14 @@ class SteamosLineTest(unittest.TestCase):
     (directory / name).write_text(text)
     return directory / name
 
+  def lease_record(self):
+    """The lease without what only passing time changes."""
+    lease = self.lease_json()
+    lease.pop('overdue_minutes')
+    for command in lease['guarded']:
+      command.pop('minutes')
+    return lease
+
   def wrap(self, name, body):
     """Put a tool first in PATH; body is sh, "$real" the true one."""
     tool = self.root / 'bin' / name
@@ -319,13 +327,13 @@ class SteamosLineTest(unittest.TestCase):
 
   def test_cancelled_retake_restores_the_lease_as_it_was(self):
     self.run_cli('lease', 'take', 'pictures', '--hours', '9')
-    before = self.lease_json()
+    before = self.lease_record()
     for _ in range(2):  # The second is a poll after a lost reply.
       self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
                                    'ticket=aa'), 'refreshed')
     self.assertEqual(self.lease_json()['kind'], 'timing')
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
-    self.assertEqual(self.lease_json(), before)
+    self.assertEqual(self.lease_record(), before)
 
   def fail_rename_to(self, name):
     self.wrap('mv', 'for last; do :; done\n'
@@ -346,7 +354,7 @@ class SteamosLineTest(unittest.TestCase):
           (self.root / 'aside').rename(guard)
         if lapsed:
           self.age_lease(3600 + 31 * 60)
-        before = self.lease_json()
+        before = self.lease_record()
         self.fail_rename_to('info')
         ticket = f'ticket=a{old[0]}{new[0]}{int(lapsed)}'
         for extra in ((), (ticket,)):
@@ -354,7 +362,7 @@ class SteamosLineTest(unittest.TestCase):
                                        *extra), 'failed')
         (self.root / 'bin' / 'mv').unlink()
         self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
-        self.assertEqual(self.lease_json(), before)
+        self.assertEqual(self.lease_record(), before)
         if not guard.exists():
           (self.root / 'aside').rename(guard)
 
@@ -382,10 +390,10 @@ class SteamosLineTest(unittest.TestCase):
     self.run_cli('lease', 'take', 'work')
     self.assertEqual(self.script('take', 'agent-a', 'ticket=aa'),
                      'refreshed')
-    before = self.lease_json()
+    before = self.lease_record()
     (self.home / '.agent-kit-steamos-lease' / 'before').unlink()
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'failed')
-    self.assertEqual(self.lease_json(), before)
+    self.assertEqual(self.lease_record(), before)
 
   def test_failed_copy_keeps_a_matching_one_for_old_clients(self):
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
@@ -430,9 +438,9 @@ class SteamosLineTest(unittest.TestCase):
         ticket = f'ticket=a{first[0]}'
         self.assertEqual(self.script('take', 'agent-a', ticket), first)
         self.old_client('renew', 'agent-a')
-        before = self.lease_json()
+        before = self.lease_record()
         self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
-        self.assertEqual(self.lease_json(), before)
+        self.assertEqual(self.lease_record(), before)
 
   def test_cancelled_downgrade_spares_a_running_build(self):
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
@@ -756,6 +764,69 @@ class SteamosLineTest(unittest.TestCase):
     self.release_timing('a0')
     self.assertEqual(self.script('take', 'agent-a', 'kind=timing'), 'line')
 
+  def test_timing_cannot_use_a_shared_ticket_to_pass_a_guard(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.script('take', 'agent-b', 'ticket=b1'), 'held')
+    self.assertEqual(self.wait_guard('c2'), 'timing')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing',
+                                 'ticket=b3'), 'held')
+    self.release_timing('a0')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing'), 'line')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing',
+                                 'ticket=b3'), 'line')
+    self.assertEqual(self.script('take', 'agent-b', 'ticket=b1'), 'took')
+    self.assertEqual(self.wait_guard('c2'), 'clear')
+
+  def test_waiting_guard_does_not_hold_up_a_shared_take(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.release_timing('a0')
+    self.run_cli('lease', 'take', 'pictures')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.run_cli('lease', 'release')
+    # Nor may it pass the takes that wait before it.
+    self.assertEqual(self.wait_timing('a2'), 'guarded')
+    self.run_cli('lease', 'take', 'pictures', code=1)
+
+  def test_interrupted_waiting_guard_leaves_no_ticket(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    for signum in (signal.SIGINT, signal.SIGTERM):
+      with self.subTest(signum=signum):
+        marker = self.root / 'ran'
+        proc = self.spawn('lease', 'guard', '--wait', '60', '--', 'touch',
+                          str(marker), holder='builder')
+        self.until(lambda: 'Place 1' in proc.output(), 'the place')
+        self.assertEqual(len(self.records('line')), 1)
+        os.killpg(proc.pid, signum)
+        self.ended(proc, 128 + signum)
+        self.assertEqual(self.records('line') + self.records('guards'), [])
+        self.assertFalse(marker.exists())
+
+  def test_repeated_start_removes_a_ticket_left_behind(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    ticket, = self.records('line')
+    text = ticket.read_text()
+    self.release_timing('a0')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    ticket.write_text(text)
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.assertEqual(self.records('line'), [])
+    self.assertEqual(len(self.records('guards')), 1)
+
+  def test_guards_started_together_report_their_own_start(self):
+    for number in range(4):
+      self.assertEqual(self.wait_guard(f'b{number}'), 'clear')
+    now = json.loads(self.run_cli('lease', 'show', '--json').stdout)
+    self.assertLessEqual(max(g['since'] for g in now['guarded']),
+                         int(time.time()))
+    ahead = int(time.time()) + 100
+    self.record('guards', f'{ahead}-ff', f'shared\t{ahead}\tx\tmake\n')
+    self.assertEqual(self.wait_guard('b9'), 'clear')
+    since = [g['since'] for g in self.lease_json()['guarded']
+             if g['holder'] == 'builder-b9']
+    self.assertLess(since[0], ahead)
+
   def test_upgrade_to_timing_lets_an_earlier_guard_start(self):
     self.run_cli('lease', 'take', 'pictures')
     self.record('line', '1-bb', 'guard\t1\tbuilder\tmake\n')
@@ -806,6 +877,10 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(self.script('show', '', source=first), 'shown')
     self.release_timing('a0')
     self.assertEqual(self.wait_timing('a2', source=first), 'line')
+    # Their guards can join the window of the first in line, not extend it.
+    self.assertEqual(self.script('guard', 'builder', 'ticket=b0',
+                                 source=first), 'clear')
+    self.script('leave', 'builder', 'ticket=b0', source=first)
     self.assertEqual(self.wait_guard('b1'), 'clear')
     self.assertEqual(self.wait_timing('a2', source=first), 'guarded')
     # Their waiting guard has no ticket and behaves as it always did.

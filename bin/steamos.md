@@ -142,7 +142,14 @@ waits only for a timing lease that is held and for timings ahead of it. A
 timing that joined later waits until the guard has started, and then for its
 command to end, so builds get their turn. A guard that comes after a waiting
 timing is behind it, so builds cannot hold it up for ever either. Guards with
-no timing between them run at the same time.
+no timing between them run at the same time. Shared leases and guards do not
+wait for each other. While a shared lease is held, or a shared take is the
+next in line, a guard can start before a waiting timing, which could not
+start then anyway.
+
+In clients of before this, a waiting guard has no place. It can start
+together with the guard that is first in line, but later timings still pass
+it.
 
 ### Timing and builds
 
@@ -175,7 +182,7 @@ steamos lease guard --wait 3600 -- \
   registers nothing, so prefer to pass the command.
 - `take --kind timing` gets no lease while guarded commands run: it exits 1,
   or with `--wait` waits for them to end. Once it waits only for them, no
-  guard behind it can start. The holder of a shared lease cannot change it to
+  guard behind it can start. Nor can the holder of a shared lease change it to
   timing before a guard that already waits has started.
 - An expired timing lease cannot be renewed as such while guarded commands
   run. Clients older than the guard still can; `lease show` then lists both,
