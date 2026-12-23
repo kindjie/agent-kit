@@ -840,9 +840,10 @@ class SteamosLineTest(unittest.TestCase):
     guards = self.home / '.agent-kit-steamos-guards'
     dropping.write_text(
       f'#!/bin/sh\n"{ssh}.real" "$@"; code=$?\n'
-      f'if ls "{guards}"/[0-9]* >/dev/null 2>&1 &&\n'
-      f'  mkdir "{self.root}/dropped" 2>/dev/null; then exit 255; fi\n'
-      'exit $code\n')
+      'case "$*" in *kind=guard*)\n'
+      f'  if ls "{guards}"/[0-9]* >/dev/null 2>&1 &&\n'
+      f'    mkdir "{self.root}/dropped" 2>/dev/null; then exit 255; fi;;\n'
+      'esac\nexit $code\n')
     dropping.chmod(0o755)
     os.replace(dropping, ssh)
     self.run_cli('lease', 'release')
