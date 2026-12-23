@@ -39,10 +39,10 @@ LEASE_INHIBITOR = INHIBIT_UNIT.format(
 # aside and removed only if it is still the one judged stale. Functions
 # return explicit statuses because `set -e` does not apply inside `if`.
 #
-# Beside the lease, the line directory holds one ticket per waiting take and
-# the guards directory one record per running guarded command. A file is named
-# ORDER-ID and holds "kind TAB order TAB holder TAB purpose". Its client
-# touches it; one left untouched for over three minutes does not count.
+# Beside the lease, the line directory holds one ticket per waiting take or
+# guard and the guards directory one record per running guarded command. A file
+# is named ORDER-ID and holds "kind TAB order TAB holder TAB purpose". Its
+# client touches it; one left untouched for over three minutes does not count.
 # `leave` puts down .gone-ID, so a call of that client still under way
 # changes nothing once it gets the mutex.
 # The kind is a line of info, so one rename decides it. A copy in a file of its
@@ -52,7 +52,7 @@ LEASE_SCRIPT = r'''
 set -eu
 action=$1 holder=$2 purpose=$3 seconds=$4 grace=$5 reason=$6 prevent_sleep=$7
 shift 7
-allow_sleep=0 kind='' ticket='' order=''
+allow_sleep=0 kind='' ticket='' order='' started=''
 while :; do
   case ${1-} in
     allow_sleep=1) allow_sleep=1 ;;
@@ -170,13 +170,16 @@ show_records() {
 }
 # The timing ticket whose turn it is: next in line for an available lease, or
 # its holder has the lease already. It waits only for guarded commands, so no
-# new one may start.
+# new one may start. A guard that waits has a ticket too, and only the timings
+# before it count: later ones wait for it to start, as they do for any ticket.
 timing_next() {
   next=1
   waiters=$(live "$line") || return 0
   for name in $waiters; do
+    if [ "${name#*-}" = "$ticket" ]; then return 1; fi
     IFS=$tab read -r a_kind a_order a_holder a_purpose \
       2>/dev/null <"$line/$name" || continue
+    if [ "$a_kind" = guard ]; then continue; fi
     if [ "$a_kind" = timing ]; then
       if [ "$a_holder" = "$(field holder)" ]; then return 0; fi
       if [ -n "$next" ] && available; then return 0; fi
@@ -209,11 +212,16 @@ add_record() {
       order=$((last + 1))
     fi
   fi
-  printf '%s\t%s\t%s\t%s\n' "${kind:-shared}" "$order" "$holder" \
+  printf '%s\t%s\t%s\t%s\n' "${kind:-shared}" "${started:-$order}" "$holder" \
     "$purpose" >"$1/.new.$$" || return 1
   mv -f "$1/.new.$$" "$1/$order-$ticket"
 }
-# out_of_turn: someone else's ticket is first in line.
+stand_in_line() {
+  if [ "$kind" != guard ] || touch_record "$line"; then return 0; fi
+  lock_mutex || finish busy 1
+  add_record "$line" || finish failed 1
+}
+# out_of_turn: someone else's take is first in line.
 out_of_turn() {
   waiters=$(live "$line") || return 0
   for name in $waiters; do
@@ -221,8 +229,24 @@ out_of_turn() {
     # A ticket that just went away says nothing about those after it.
     IFS=$tab read -r a_kind a_order a_holder a_purpose \
       2>/dev/null <"$line/$name" || continue
+    # Guards take no lease; only a timing waits for them, in guard_first.
+    if [ "$a_kind" = guard ]; then continue; fi
     [ "$a_holder" != "$holder" ]
     return
+  done
+  return 1
+}
+# guard_first: this would start a timing lease before a guard that has waited
+# longer. The holder of a timing lease keeps every right to it.
+guard_first() {
+  [ "$kind" = timing ] || return 1
+  if mine && [ "$(lease_kind)" = timing ]; then return 1; fi
+  waiters=$(live "$line") || return 0
+  for name in $waiters; do
+    if [ "${name#*-}" = "$ticket" ]; then return 1; fi
+    IFS=$tab read -r a_kind a_order a_holder a_purpose \
+      2>/dev/null <"$line/$name" || continue
+    if [ "$a_kind" = guard ]; then return 0; fi
   done
   return 1
 }
@@ -428,7 +452,7 @@ case $action in
       fi
       if ! mine; then
         if ! available; then finish held 1; fi
-        if out_of_turn; then finish line 1; fi
+        if out_of_turn || guard_first; then finish line 1; fi
       fi
     fi
     lock_mutex || finish busy 1
@@ -438,6 +462,7 @@ case $action in
       if ! available; then finish held 1; fi
       if out_of_turn; then finish line 1; fi
     fi
+    if guard_first; then finish line 1; fi
     if timing_blocked; then finish guarded 1; fi
     if [ -n "$ticket" ]; then
       rm -f -- "$line"/[0-9]*-"$ticket"
@@ -480,16 +505,23 @@ case $action in
     finish notmine 1 ;;
   show) finish shown 0 ;;
   guard)
-    # Without a ticket this only looks; with one it registers a command.
-    if timing_held; then finish timing 1; fi
-    if [ -n "$ticket" ]; then
-      # A repeated call, after a lost reply, finds its own record.
-      if touch_record "$guards"; then finish clear 0; fi
-      if timing_next; then finish timing 1; fi
-      lock_mutex || finish busy 1
-      if timing_held || timing_next; then finish timing 1; fi
-      add_record "$guards" || finish failed 1
+    # Without a ticket this only looks; with one it registers a command. With
+    # kind=guard the command waits, and stands in line until it may start.
+    if [ -z "$ticket" ]; then
+      if timing_held; then finish timing 1; fi
+      finish clear 0
     fi
+    # A repeated call, after a lost reply, finds its own record.
+    if ! timing_held && touch_record "$guards"; then
+      rm -f -- "$line"/[0-9]*-"$ticket"
+      finish clear 0
+    fi
+    if timing_held || timing_next; then stand_in_line; finish timing 1; fi
+    lock_mutex || finish busy 1
+    if timing_held || timing_next; then stand_in_line; finish timing 1; fi
+    order='' started=$now
+    add_record "$guards" || finish failed 1
+    rm -f -- "$line"/[0-9]*-"$ticket"
     finish clear 0 ;;
   beat)
     if ! touch_record "$guards"; then
@@ -515,6 +547,7 @@ esac
 '''
 
 
+GUARD_MINUTES = 30  # a guarded command that runs longer is marked
 HOLDER_OVERRIDE = None  # set from --holder; beats every other source
 
 
@@ -585,7 +618,7 @@ def lease_summary(values, *, include_allow_sleep=False):
            'legacy_info': values.get('legacy_info', []),
            'line': device_records(values.get('line', [])),
            'guarded': [
-             {key: record[key] for key in ('holder', 'purpose', 'since')}
+             {key: record[key] for key in ('holder', 'purpose', 'since', 'id')}
              for record in device_records(values.get('guard', []))]}
   if 'kind' in values:
     lease['kind'] = values['kind']
@@ -595,6 +628,14 @@ def lease_summary(values, *, include_allow_sleep=False):
   for key in ('start', 'expires'):
     if lease.get(key, '').isdigit():
       lease[key] = int(lease[key])
+  # By the device's clock. Marks only: nothing ends a lease or a command.
+  now = int(values['now']) if values.get('now', '').isdigit() else 0
+  if isinstance(lease.get('expires'), int):
+    lease['overdue'] = now > lease['expires']
+    lease['overdue_minutes'] = max(0, now - lease['expires']) // 60
+  for command in lease['guarded']:
+    command['minutes'] = max(0, now - command['since']) // 60
+    command['overdue'] = command['minutes'] >= GUARD_MINUTES
   if include_allow_sleep and 'lease_allow_sleep' in values:
     lease['allow_sleep'] = values['lease_allow_sleep'] == '1'
   return lease
@@ -612,6 +653,9 @@ def describe(name, lease):
             f'{lease.get("holder")} for "{lease.get("purpose")}" since '
             f'{iso(lease.get("start", 0))}, until '
             f'{iso(lease.get("expires", 0))}.')
+  if lease.get('overdue'):
+    text += (f'\nOVERDUE: {lease.get("holder")} said it would end '
+             f'{lease["overdue_minutes"]} minutes ago.')
   for path in lease['legacy']:
     text += (f'\nAn older project lock is present on the device: ~/{path}; '
              'remove it with that project\'s tool once it is not needed.')
@@ -627,6 +671,8 @@ def describe(name, lease):
   for command in lease['guarded']:
     text += (f'\nGuarded command: {command["purpose"]} of '
              f'{command["holder"]} since {iso(command["since"])}')
+    if command['overdue']:
+      text += f' OVERDUE: {command["minutes"]} minutes'
   return text
 
 
@@ -660,7 +706,9 @@ def lease_command(options, api):
     if '\t' in who:
       raise api.Failure(api.USAGE, 'the holder must not contain a tab')
     purpose = purpose.replace('\t', ' ')
-  kind = getattr(options, 'kind', None)
+  # A command that waits for its turn stands in line as a guard.
+  kind = 'guard' if command and wait is not None else \
+    getattr(options, 'kind', None)
 
   def run(action, ticket=None, order=None, timeout=None):
     proc = api.ssh(entry, LEASE_SCRIPT, [

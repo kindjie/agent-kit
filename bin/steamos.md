@@ -132,10 +132,25 @@ wait with exit 3. If the connection is lost for good just as the lease is
 granted, the lease stays until it expires, as with any `take`, so check
 `lease show` after exit 3.
 
-While anyone waits, `take` without `--wait` is refused, even on a free
+While another take waits, one without `--wait` is refused, even on a free
 device, so that nobody jumps the line. A holder's own `take` and `renew`
 work as always. Clients older than the line do not see it and can still
 take a free lease ahead of it.
+
+`lease guard --wait SECONDS -- COMMAND` stands in the same line. A guard
+waits only for a timing lease that is held and for timings ahead of it. A
+timing that joined later waits until the guard has started, and then for its
+command to end, so builds get their turn. A guard that comes after a waiting
+timing is behind it, so builds cannot hold it up for ever either. Guards with
+no timing between them run at the same time. Shared leases and guards do not
+wait for each other. While a shared lease is held, or a shared take is the
+next in line, a guard can start before a waiting timing, which could not
+start then anyway.
+
+In clients of before this, a waiting guard has no place. It can start
+together with the guard that is first in line, but later timings still pass
+it. Their holder of a shared lease can still change it to timing before a
+waiting guard.
 
 ### Timing and builds
 
@@ -158,8 +173,8 @@ steamos lease guard --wait 3600 -- \
   wrap `steamos inhibit`, as above.
 - During a timing lease, `guard` exits 1 and names the holder and the end
   time. COMMAND does not run. A timing lease in its grace period still
-  counts. With `--wait` it tries again until the limit. It has no place in
-  the line, so use `lease take --wait` when a build must get a turn.
+  counts. With `--wait` COMMAND gets a place in the line and starts in its
+  turn; without it, `guard` leaves no ticket and later timings pass it.
 - While COMMAND runs, the device lists it by holder and program name, never
   its arguments. Its exit status is passed on, 128 plus the number for a
   signal; 126 or 127 means that it could not start. A refusal also exits 1,
@@ -167,8 +182,9 @@ steamos lease guard --wait 3600 -- \
 - Without COMMAND, `guard` only answers whether a timing lease is held and
   registers nothing, so prefer to pass the command.
 - `take --kind timing` gets no lease while guarded commands run: it exits 1,
-  or with `--wait` waits for them to end. Once it waits only for them, new
-  guarded commands are refused, so builds cannot hold it up for ever.
+  or with `--wait` waits for them to end. Once it waits only for them, no
+  guard behind it can start. Nor can the holder of a shared lease change it to
+  timing before a guard that already waits has started.
 - An expired timing lease cannot be renewed as such while guarded commands
   run. Clients older than the guard still can; `lease show` then lists both,
   and the guard warns on stderr.
@@ -178,9 +194,13 @@ steamos lease guard --wait 3600 -- \
   device may still run. Check for one before measuring.
 
 `lease show` and `status` print `kind=`, the line and the guarded commands.
+They mark a lease past its `--hours` and a guarded command that has run for
+30 minutes as `OVERDUE`. That only tells; it ends nothing.
 Their JSON has `kind` (only while a lease exists), `line` (`place`,
-`holder`, `kind`, `purpose`, `since`, `id`) and `guarded` (`holder`,
-`purpose`, `since`). On the device these are small files in
+`holder`, `kind`, which is `guard` for a waiting command, `purpose`, `since`,
+`id`) and `guarded` (`holder`,
+`purpose`, `since`, `id`, `minutes`, `overdue`). A lease has `overdue` and
+`overdue_minutes`. On the device these are small files in
 `~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and a few
 beside the record inside the lease directory.
 

@@ -163,8 +163,10 @@ Lease fixtures use no detached processes
 or PID signalling; these fixtures do not establish real logind locks or device sleep.
 Line tests cover order, places, timeouts, signals, silent and returning
 clients, a short outage, a lost reply, both kinds, guarded commands and
-their renewal. `fixtures/steamos_lease_before_line.sh` is the frozen device
-script of older clients; it runs against new state and the reverse.
+their renewal, and that waiting guards and timings cannot starve each other.
+`fixtures/steamos_lease_before_line.sh` and
+`fixtures/steamos_lease_without_guard_tickets.sh` are the frozen device
+scripts of older clients; they run against new state and the reverse.
 `STEAMOS_TEST_POLL_SECONDS` sets the pause between polls. These tests
 stub `systemctl`; `test_steamos` cases without the inhibitor fixture reach
 the host's user manager if there is one, so unset `XDG_RUNTIME_DIR` and

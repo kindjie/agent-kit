@@ -20,6 +20,9 @@ import steamos_line  # noqa: E402
 
 OLD_SCRIPT = (Path(__file__).parent / 'fixtures' /
               'steamos_lease_before_line.sh')
+# The first clients with a line. Their waiting guards had no ticket.
+FIRST_LINE_SCRIPT = OLD_SCRIPT.with_name(
+  'steamos_lease_without_guard_tickets.sh')
 STALE = 4 * 60
 
 
@@ -105,11 +108,11 @@ class SteamosLineTest(unittest.TestCase):
       capture_output=True, env=dict(self.env, HOME=str(self.home)),
       timeout=20)
 
-  def script(self, action, holder='agent-a', *extra):
+  def script(self, action, holder='agent-a', *extra, source=None):
     """Run one device action directly, as a late or lost call would."""
     proc = subprocess.run(
       ['sh', '-s', '--', action, holder, 'work', '3600', '30', '', 'false',
-       *extra], input=steamos_lease.LEASE_SCRIPT, text=True,
+       *extra], input=source or steamos_lease.LEASE_SCRIPT, text=True,
       capture_output=True, env=dict(self.env, HOME=str(self.home)),
       timeout=20)
     return proc.stdout.partition('\n')[0].partition('=')[2]
@@ -119,6 +122,14 @@ class SteamosLineTest(unittest.TestCase):
     directory.mkdir(exist_ok=True)
     (directory / name).write_text(text)
     return directory / name
+
+  def lease_record(self):
+    """The lease without what only passing time changes."""
+    lease = self.lease_json()
+    lease.pop('overdue_minutes')
+    for command in lease['guarded']:
+      command.pop('minutes')
+    return lease
 
   def wrap(self, name, body):
     """Put a tool first in PATH; body is sh, "$real" the true one."""
@@ -316,13 +327,13 @@ class SteamosLineTest(unittest.TestCase):
 
   def test_cancelled_retake_restores_the_lease_as_it_was(self):
     self.run_cli('lease', 'take', 'pictures', '--hours', '9')
-    before = self.lease_json()
+    before = self.lease_record()
     for _ in range(2):  # The second is a poll after a lost reply.
       self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
                                    'ticket=aa'), 'refreshed')
     self.assertEqual(self.lease_json()['kind'], 'timing')
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
-    self.assertEqual(self.lease_json(), before)
+    self.assertEqual(self.lease_record(), before)
 
   def fail_rename_to(self, name):
     self.wrap('mv', 'for last; do :; done\n'
@@ -343,7 +354,7 @@ class SteamosLineTest(unittest.TestCase):
           (self.root / 'aside').rename(guard)
         if lapsed:
           self.age_lease(3600 + 31 * 60)
-        before = self.lease_json()
+        before = self.lease_record()
         self.fail_rename_to('info')
         ticket = f'ticket=a{old[0]}{new[0]}{int(lapsed)}'
         for extra in ((), (ticket,)):
@@ -351,7 +362,7 @@ class SteamosLineTest(unittest.TestCase):
                                        *extra), 'failed')
         (self.root / 'bin' / 'mv').unlink()
         self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
-        self.assertEqual(self.lease_json(), before)
+        self.assertEqual(self.lease_record(), before)
         if not guard.exists():
           (self.root / 'aside').rename(guard)
 
@@ -379,10 +390,10 @@ class SteamosLineTest(unittest.TestCase):
     self.run_cli('lease', 'take', 'work')
     self.assertEqual(self.script('take', 'agent-a', 'ticket=aa'),
                      'refreshed')
-    before = self.lease_json()
+    before = self.lease_record()
     (self.home / '.agent-kit-steamos-lease' / 'before').unlink()
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'failed')
-    self.assertEqual(self.lease_json(), before)
+    self.assertEqual(self.lease_record(), before)
 
   def test_failed_copy_keeps_a_matching_one_for_old_clients(self):
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
@@ -427,9 +438,9 @@ class SteamosLineTest(unittest.TestCase):
         ticket = f'ticket=a{first[0]}'
         self.assertEqual(self.script('take', 'agent-a', ticket), first)
         self.old_client('renew', 'agent-a')
-        before = self.lease_json()
+        before = self.lease_record()
         self.assertEqual(self.script('leave', 'agent-a', ticket), 'left')
-        self.assertEqual(self.lease_json(), before)
+        self.assertEqual(self.lease_record(), before)
 
   def test_cancelled_downgrade_spares_a_running_build(self):
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
@@ -655,6 +666,300 @@ class SteamosLineTest(unittest.TestCase):
       with self.subTest(args=args):
         self.run_cli('lease', *args, code=2)
     self.assertFalse((self.root / 'hosts.log').exists())
+
+  # A waiting guard's place in the line
+
+  def wait_guard(self, ticket, **options):
+    return self.script('guard', f'builder-{ticket}', 'kind=guard',
+                       f'ticket={ticket}', **options)
+
+  def wait_timing(self, ticket, **options):
+    return self.script('take', f'timer-{ticket}', 'kind=timing',
+                       f'ticket={ticket}', **options)
+
+  def release_timing(self, ticket):
+    self.assertEqual(self.script('release', f'timer-{ticket}'), 'released')
+
+  def line_kinds(self):
+    return [t['kind'] for t in self.lease_json()['line']]
+
+  def test_waiting_guard_goes_before_a_later_timing(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.assertEqual(self.wait_timing('a2'), 'held')
+    self.assertEqual(self.line_kinds(), ['guard', 'timing'])
+    self.release_timing('a0')
+    self.assertEqual(self.wait_timing('a2'), 'line')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.assertEqual(self.line_kinds(), ['timing'])
+    self.assertEqual(self.wait_timing('a2'), 'guarded')
+    self.script('leave', 'builder-b1', 'ticket=b1')
+    self.assertEqual(self.wait_timing('a2'), 'took')
+
+  def test_waiting_guard_lets_earlier_timings_go_first(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_timing('a1'), 'held')
+    self.assertEqual(self.wait_guard('b2'), 'timing')
+    self.assertEqual(self.wait_timing('a3'), 'held')
+    self.release_timing('a0')
+    self.assertEqual(self.wait_guard('b2'), 'timing')
+    self.assertEqual(self.wait_timing('a1'), 'took')
+    self.release_timing('a1')
+    self.assertEqual(self.wait_timing('a3'), 'line')
+    self.assertEqual(self.wait_guard('b2'), 'clear')
+
+  def test_guards_cannot_starve_a_waiting_timing(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.assertEqual(self.wait_timing('a2'), 'held')
+    self.release_timing('a0')
+    # Neither before nor after the first one starts may another overtake.
+    self.assertEqual(self.wait_guard('b3'), 'timing')
+    self.assertEqual(self.script('guard', 'builder', 'ticket=b4'), 'timing')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.assertEqual(self.wait_guard('b3'), 'timing')
+    self.assertEqual(self.script('guard', 'builder', 'ticket=b4'), 'timing')
+    self.script('leave', 'builder-b1', 'ticket=b1')
+    self.assertEqual(self.wait_guard('b3'), 'timing')
+    self.assertEqual(self.wait_timing('a2'), 'took')
+
+  def test_neighbouring_guards_share_one_window(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    for ticket in ('b1', 'b2'):
+      self.assertEqual(self.wait_guard(ticket), 'timing')
+    self.assertEqual(self.wait_timing('a3'), 'held')
+    self.release_timing('a0')
+    for ticket in ('b2', 'b1'):
+      self.assertEqual(self.wait_guard(ticket), 'clear')
+    for ticket in ('b1', 'b2'):
+      self.assertEqual(self.wait_timing('a3'), 'guarded')
+      self.script('leave', f'builder-{ticket}', f'ticket={ticket}')
+    self.assertEqual(self.wait_timing('a3'), 'took')
+
+  def test_guard_keeps_its_place_but_reports_its_own_start(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    early = int(time.time()) - 600
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.records('line')[0].unlink()
+    self.assertEqual(self.script('guard', 'builder-b1', 'kind=guard',
+                                 'ticket=b1', f'order={early}'), 'timing')
+    self.assertEqual(self.lease_json()['line'][0]['since'], early)
+    self.release_timing('a0')
+    self.assertEqual(self.script('guard', 'builder-b1', 'kind=guard',
+                                 'ticket=b1', f'order={early}'), 'clear')
+    self.assertGreater(self.lease_json()['guarded'][0]['since'], early + 500)
+
+  def test_guard_that_does_not_wait_takes_no_place(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    self.run_cli('lease', 'guard', '--', 'true', holder='builder', code=1)
+    self.run_cli('lease', 'guard', '--wait', '1', '--', 'true',
+                 holder='builder', code=1)
+    self.assertEqual(self.records('line'), [])
+
+  def test_own_waiting_guard_is_not_a_place_for_a_take(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.script('guard', 'agent-a', 'kind=guard',
+                                 'ticket=b1'), 'timing')
+    self.assertEqual(self.wait_timing('a2'), 'held')
+    self.release_timing('a0')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing'), 'line')
+
+  def test_timing_cannot_use_a_shared_ticket_to_pass_a_guard(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.script('take', 'agent-b', 'ticket=b1'), 'held')
+    self.assertEqual(self.wait_guard('c2'), 'timing')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing',
+                                 'ticket=b3'), 'held')
+    self.release_timing('a0')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing'), 'line')
+    self.assertEqual(self.script('take', 'agent-b', 'kind=timing',
+                                 'ticket=b3'), 'line')
+    self.assertEqual(self.script('take', 'agent-b', 'ticket=b1'), 'took')
+    self.assertEqual(self.wait_guard('c2'), 'clear')
+
+  def test_waiting_guard_does_not_hold_up_a_shared_take(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.release_timing('a0')
+    self.run_cli('lease', 'take', 'pictures')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.run_cli('lease', 'release')
+    # Nor may it pass the takes that wait before it.
+    self.assertEqual(self.wait_timing('a2'), 'guarded')
+    self.run_cli('lease', 'take', 'pictures', code=1)
+
+  def test_interrupted_waiting_guard_leaves_no_ticket(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    for signum in (signal.SIGINT, signal.SIGTERM):
+      with self.subTest(signum=signum):
+        marker = self.root / 'ran'
+        proc = self.spawn('lease', 'guard', '--wait', '60', '--', 'touch',
+                          str(marker), holder='builder')
+        self.until(lambda: 'Place 1' in proc.output(), 'the place')
+        self.assertEqual(len(self.records('line')), 1)
+        os.killpg(proc.pid, signum)
+        self.ended(proc, 128 + signum)
+        self.assertEqual(self.records('line') + self.records('guards'), [])
+        self.assertFalse(marker.exists())
+
+  def test_repeated_start_removes_a_ticket_left_behind(self):
+    self.assertEqual(self.wait_timing('a0'), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    ticket, = self.records('line')
+    text = ticket.read_text()
+    self.release_timing('a0')
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    ticket.write_text(text)
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.assertEqual(self.records('line'), [])
+    self.assertEqual(len(self.records('guards')), 1)
+
+  def test_guards_started_together_report_their_own_start(self):
+    for number in range(4):
+      self.assertEqual(self.wait_guard(f'b{number}'), 'clear')
+    now = json.loads(self.run_cli('lease', 'show', '--json').stdout)
+    self.assertLessEqual(max(g['since'] for g in now['guarded']),
+                         int(time.time()))
+    ahead = int(time.time()) + 100
+    self.record('guards', f'{ahead}-ff', f'shared\t{ahead}\tx\tmake\n')
+    self.assertEqual(self.wait_guard('b9'), 'clear')
+    since = [g['since'] for g in self.lease_json()['guarded']
+             if g['holder'] == 'builder-b9']
+    self.assertLess(since[0], ahead)
+
+  def test_lost_start_reply_runs_the_command_once(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    ran = self.root / 'ran'
+    proc = self.spawn('lease', 'guard', '--wait', '60', '--', 'sh', '-c',
+                      'echo once >>"$0"', str(ran), holder='builder')
+    self.until(lambda: 'Place 1' in proc.output(), 'the place')
+    # Drop the connection of the call that records the start.
+    ssh = self.root / 'bin' / 'ssh'
+    os.link(ssh, ssh.with_name('ssh.real'))
+    dropping = ssh.with_name('ssh.new')
+    guards = self.home / '.agent-kit-steamos-guards'
+    dropping.write_text(
+      f'#!/bin/sh\n"{ssh}.real" "$@"; code=$?\n'
+      'case "$*" in *kind=guard*)\n'
+      f'  if ls "{guards}"/[0-9]* >/dev/null 2>&1 &&\n'
+      f'    mkdir "{self.root}/dropped" 2>/dev/null; then exit 255; fi;;\n'
+      'esac\nexit $code\n')
+    dropping.chmod(0o755)
+    os.replace(dropping, ssh)
+    self.run_cli('lease', 'release')
+    self.ended(proc, 0)
+    self.assertTrue((self.root / 'dropped').exists())
+    self.assertEqual(ran.read_text(), 'once\n')
+    self.assertEqual(self.records('line') + self.records('guards'), [])
+
+  def test_recreated_guard_record_keeps_its_start(self):
+    build, stop = self.guard()
+    record, = self.records('guards')
+    since = self.lease_json()['guarded'][0]['since']
+    time.sleep(1.1)
+    record.unlink()
+    self.until(lambda: self.records('guards'), 'the record again')
+    self.assertEqual(self.lease_json()['guarded'][0]['since'], since)
+    stop.touch()
+    self.ended(build, 7)
+
+  def test_upgrade_to_timing_lets_an_earlier_guard_start(self):
+    self.run_cli('lease', 'take', 'pictures')
+    self.record('line', '1-bb', 'guard\t1\tbuilder\tmake\n')
+    self.run_cli('lease', 'renew')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing'), 'line')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                 'ticket=aa'), 'line')
+    self.assertEqual(self.lease_json()['kind'], 'shared')
+    self.assertEqual(self.script('guard', 'builder', 'kind=guard',
+                                 'ticket=bb'), 'clear')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                 'ticket=aa'), 'guarded')
+
+  def test_waiting_guard_does_not_stop_a_renewal(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.age_lease(3600 + 60)
+    self.run_cli('lease', 'renew')
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+
+  def test_guard_prints_its_place_and_runs_before_a_later_timing(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    stop = self.root / 'stop'
+    build = self.spawn(
+      'lease', 'guard', '--wait', '60', '--', sys.executable, '-c',
+      'import pathlib, sys, time\n'
+      'print("command started", flush=True)\n'
+      'while not pathlib.Path(sys.argv[1]).exists(): time.sleep(.05)',
+      str(stop), holder='builder')
+    self.until(lambda: 'Place 1' in build.output(), 'the place')
+    timing = self.join('agent-b', '--kind', 'timing')
+    shown = self.run_cli('lease', 'show').stdout
+    self.assertRegex(shown, r'Place 1 in line: builder \(guard\)')
+    self.assertRegex(shown, r'Place 2 in line: agent-b \(timing\)')
+    self.run_cli('lease', 'release')
+    self.until(lambda: 'command started' in build.output(), 'the command')
+    self.assertIsNone(timing.poll())
+    stop.touch()
+    self.ended(build, 0)
+    self.ended(timing, 0)
+    self.assertEqual(self.records('line') + self.records('guards'), [])
+
+  def test_first_line_clients_respect_a_waiting_guard(self):
+    first = FIRST_LINE_SCRIPT.read_text()
+    self.assertEqual(self.wait_timing('a0', source=first), 'took')
+    self.assertEqual(self.wait_guard('b1'), 'timing')
+    self.assertEqual(self.wait_timing('a2', source=first), 'held')
+    self.assertEqual(self.script('show', '', source=first), 'shown')
+    self.release_timing('a0')
+    self.assertEqual(self.wait_timing('a2', source=first), 'line')
+    # Their guards can join the window of the first in line, not extend it.
+    self.assertEqual(self.script('guard', 'builder', 'ticket=b0',
+                                 source=first), 'clear')
+    self.script('leave', 'builder', 'ticket=b0', source=first)
+    self.assertEqual(self.wait_guard('b1'), 'clear')
+    self.assertEqual(self.wait_timing('a2', source=first), 'guarded')
+    # Their waiting guard has no ticket and behaves as it always did.
+    self.assertEqual(self.script('guard', 'builder', 'ticket=b3',
+                                 source=first), 'timing')
+    self.script('leave', 'builder-b1', 'ticket=b1', source=first)
+    self.assertEqual(self.wait_timing('a2', source=first), 'took')
+    # Known limit: they can still change a shared lease ahead of a guard.
+    self.release_timing('a2')
+    self.record('line', '1-c0', 'guard\t1\tbuilder\tmake\n')
+    self.assertEqual(self.script('take', 'agent-a'), 'took')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                 source=first), 'refreshed')
+
+  # Longer than was said
+
+  def test_lease_past_its_hours_is_marked(self):
+    self.run_cli('lease', 'take', 'bench', '--hours', '1')
+    self.assertIs(self.lease_json()['overdue'], False)
+    self.assertNotIn('OVERDUE', self.run_cli('lease', 'show').stdout)
+    self.age_lease(3600 + 12 * 60)
+    self.assertIs(self.lease_json()['overdue'], True)
+    for command in (('lease', 'show'), ('status',)):
+      self.assertRegex(self.run_cli(*command).stdout,
+                       r'OVERDUE: agent-a .* 12 minutes ago')
+    # Marked, not broken: the lease is still its holder's.
+    self.run_cli('lease', 'take', 'other', holder='agent-b', code=1)
+    self.run_cli('lease', 'renew')
+    self.assertIs(self.lease_json()['overdue'], False)
+    self.run_cli('lease', 'release')
+    self.assertNotIn('overdue', self.lease_json())
+
+  def test_guard_over_half_an_hour_is_marked(self):
+    now = int(time.time())
+    self.record('guards', '1-aa', f'shared\t{now - 45 * 60}\told\tmake\n')
+    self.record('guards', '2-bb', f'shared\t{now - 60}\tnew\trsync\n')
+    self.assertEqual(
+      [(g['holder'], g['overdue']) for g in self.lease_json()['guarded']],
+      [('old', True), ('new', False)])
+    shown = self.run_cli('lease', 'show').stdout
+    self.assertRegex(shown, r'make of old since \S+ OVERDUE: 45 minutes')
+    self.assertEqual(shown.count('OVERDUE'), 1)
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', code=1)
 
   # Clients of before the line
 
