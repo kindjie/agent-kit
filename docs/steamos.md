@@ -60,7 +60,8 @@ steamos lease take 'Demo1 frame times' --kind timing --wait 3600
 ```
 
 Run a build or a copy that needs no lease through the guard. It refuses, or
-waits, while someone holds a timing lease, and a timing waits for it:
+waits, while someone holds a timing lease, and a timing waits for it. With
+`--wait` it stands in the same line, before every timing that joins later:
 
 ```sh
 steamos lease guard --wait 3600 -- rsync -a demo/ deck@device:demo/

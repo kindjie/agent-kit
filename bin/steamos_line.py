@@ -227,14 +227,19 @@ def take(call, wait, name, api):
 def guard(call, command, wait, name, api):
   """Check for a timing lease; run COMMAND, on this host, without one.
 
+  A COMMAND that waits has a place in the line, before later timings.
   Returns the last reply and the command's exit status, if it ran.
   """
   ticket = uuid.uuid4().hex if command else None
+
+  def notice(reply, own):
+    place = f'Place {own["place"]} in the {name} line. ' if own else ''
+    return place + guard_text(name, reply)
+
   with held_signals() as signals:
     recorded = bool(ticket)
     try:
-      reply = poll(call, 'guard', ticket, wait, api, signals,
-                   lambda reply, own: guard_text(name, reply))
+      reply = poll(call, 'guard', ticket, wait, api, signals, notice)
       if reply['result'] != 'clear' or not command:
         return reply, None
       signals.check()
