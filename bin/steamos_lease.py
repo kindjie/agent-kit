@@ -542,6 +542,7 @@ esac
 '''
 
 
+GUARD_MINUTES = 30  # a guarded command that runs longer is marked
 HOLDER_OVERRIDE = None  # set from --holder; beats every other source
 
 
@@ -622,6 +623,14 @@ def lease_summary(values, *, include_allow_sleep=False):
   for key in ('start', 'expires'):
     if lease.get(key, '').isdigit():
       lease[key] = int(lease[key])
+  # By the device's clock. Marks only: nothing ends a lease or a command.
+  now = int(values['now']) if values.get('now', '').isdigit() else 0
+  if isinstance(lease.get('expires'), int):
+    lease['overdue'] = now > lease['expires']
+    lease['overdue_minutes'] = max(0, now - lease['expires']) // 60
+  for command in lease['guarded']:
+    command['minutes'] = max(0, now - command['since']) // 60
+    command['overdue'] = command['minutes'] >= GUARD_MINUTES
   if include_allow_sleep and 'lease_allow_sleep' in values:
     lease['allow_sleep'] = values['lease_allow_sleep'] == '1'
   return lease
@@ -639,6 +648,9 @@ def describe(name, lease):
             f'{lease.get("holder")} for "{lease.get("purpose")}" since '
             f'{iso(lease.get("start", 0))}, until '
             f'{iso(lease.get("expires", 0))}.')
+  if lease.get('overdue'):
+    text += (f'\nOVERDUE: {lease.get("holder")} said it would end '
+             f'{lease["overdue_minutes"]} minutes ago.')
   for path in lease['legacy']:
     text += (f'\nAn older project lock is present on the device: ~/{path}; '
              'remove it with that project\'s tool once it is not needed.')
@@ -654,6 +666,8 @@ def describe(name, lease):
   for command in lease['guarded']:
     text += (f'\nGuarded command: {command["purpose"]} of '
              f'{command["holder"]} since {iso(command["since"])}')
+    if command['overdue']:
+      text += f' OVERDUE: {command["minutes"]} minutes'
   return text
 
 

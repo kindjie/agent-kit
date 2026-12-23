@@ -186,10 +186,13 @@ steamos lease guard --wait 3600 -- \
   device may still run. Check for one before measuring.
 
 `lease show` and `status` print `kind=`, the line and the guarded commands.
+They mark a lease past its `--hours` and a guarded command that has run for
+30 minutes as `OVERDUE`. That only tells; it ends nothing.
 Their JSON has `kind` (only while a lease exists), `line` (`place`,
 `holder`, `kind`, which is `guard` for a waiting command, `purpose`, `since`,
 `id`) and `guarded` (`holder`,
-`purpose`, `since`). On the device these are small files in
+`purpose`, `since`, `minutes`, `overdue`). A lease has `overdue` and
+`overdue_minutes`. On the device these are small files in
 `~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and a few
 beside the record inside the lease directory.
 

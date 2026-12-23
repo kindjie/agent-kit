@@ -814,6 +814,36 @@ class SteamosLineTest(unittest.TestCase):
     self.script('leave', 'builder-b1', 'ticket=b1', source=first)
     self.assertEqual(self.wait_timing('a2', source=first), 'took')
 
+  # Longer than was said
+
+  def test_lease_past_its_hours_is_marked(self):
+    self.run_cli('lease', 'take', 'bench', '--hours', '1')
+    self.assertIs(self.lease_json()['overdue'], False)
+    self.assertNotIn('OVERDUE', self.run_cli('lease', 'show').stdout)
+    self.age_lease(3600 + 12 * 60)
+    self.assertIs(self.lease_json()['overdue'], True)
+    for command in (('lease', 'show'), ('status',)):
+      self.assertRegex(self.run_cli(*command).stdout,
+                       r'OVERDUE: agent-a .* 12 minutes ago')
+    # Marked, not broken: the lease is still its holder's.
+    self.run_cli('lease', 'take', 'other', holder='agent-b', code=1)
+    self.run_cli('lease', 'renew')
+    self.assertIs(self.lease_json()['overdue'], False)
+    self.run_cli('lease', 'release')
+    self.assertNotIn('overdue', self.lease_json())
+
+  def test_guard_over_half_an_hour_is_marked(self):
+    now = int(time.time())
+    self.record('guards', '1-aa', f'shared\t{now - 45 * 60}\told\tmake\n')
+    self.record('guards', '2-bb', f'shared\t{now - 60}\tnew\trsync\n')
+    self.assertEqual(
+      [(g['holder'], g['overdue']) for g in self.lease_json()['guarded']],
+      [('old', True), ('new', False)])
+    shown = self.run_cli('lease', 'show').stdout
+    self.assertRegex(shown, r'make of old since \S+ OVERDUE: 45 minutes')
+    self.assertEqual(shown.count('OVERDUE'), 1)
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', code=1)
+
   # Clients of before the line
 
   def test_old_client_works_on_new_state(self):
