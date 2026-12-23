@@ -120,11 +120,11 @@ class SteamosLineTest(unittest.TestCase):
     (directory / name).write_text(text)
     return directory / name
 
-  def wrap_find(self, body):
-    """Put a find first in PATH; body is sh, "$real" the true one."""
-    find = self.root / 'bin' / 'find'
-    find.write_text(f'#!/bin/sh\nreal={shutil.which("find")}\n{body}\n')
-    find.chmod(0o755)
+  def wrap(self, name, body):
+    """Put a tool first in PATH; body is sh, "$real" the true one."""
+    tool = self.root / 'bin' / name
+    tool.write_text(f'#!/bin/sh\nreal={shutil.which(name)}\n{body}\n')
+    tool.chmod(0o755)
 
   def ended(self, proc, code):
     proc.wait(timeout=30)
@@ -324,6 +324,39 @@ class SteamosLineTest(unittest.TestCase):
     self.assertEqual(self.script('leave', 'agent-a', 'ticket=aa'), 'left')
     self.assertEqual(self.lease_json(), before)
 
+  def test_half_written_retake_is_undone(self):
+    self.run_cli('lease', 'take', 'pictures')
+    before = self.lease_json()
+    for part in ('kind', 'info'):
+      with self.subTest(part=part):
+        self.wrap('mv', f'for last; do :; done\n'
+                  f'case $last in */{part}) exit 1 ;; esac\n'
+                  'exec "$real" "$@"')
+        self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                     f'ticket=a{part[0]}'), 'failed')
+        (self.root / 'bin' / 'mv').unlink()
+        self.assertEqual(self.script('leave', 'agent-a',
+                                     f'ticket=a{part[0]}'), 'left')
+        self.assertEqual(self.lease_json(), before)
+
+  def test_ssh_warnings_do_not_hide_a_started_command(self):
+    ssh = self.root / 'bin' / 'ssh'
+    log = self.root / 'calls'
+    for message, calls in (
+        ('Load key "id": Permission denied\nConnection reset by peer', 'more'),
+        ('Load key "id": bad\ndeck@unit: Permission denied (publickey).', 2)):
+      with self.subTest(message=message):
+        log.unlink(missing_ok=True)
+        ssh.write_text(f"#!/bin/sh\necho call >>'{log}'\n"
+                       f"echo '{message}' >&2\nexit 255\n")
+        self.run_cli('lease', 'take', 'work', '--wait', '60', code=3)
+        count = len(log.read_text().split())
+        # One call for each of the two addresses, then the cleanup, if any.
+        if calls == 'more':
+          self.assertGreater(count, 2)
+        else:
+          self.assertEqual(count, calls)
+
   def test_late_cleanup_spares_what_a_later_take_confirmed(self):
     for first in ('took', 'refreshed'):
       with self.subTest(first=first):
@@ -390,9 +423,9 @@ class SteamosLineTest(unittest.TestCase):
     old = time.time() - STALE
     os.utime(mutex, (old, old))
     # Another client recovers it just after this one judged its age.
-    self.wrap_find('"$real" "$@"; code=$?\n'
-                   'case $1 in *.mutex) rm -rf "$1"; mkdir "$1"\n'
-                   'echo winner >"$1/owner" ;; esac\nexit $code')
+    self.wrap('find', '"$real" "$@"; code=$?\n'
+              'case $1 in *.mutex) rm -rf "$1"; mkdir "$1"\n'
+              'echo winner >"$1/owner" ;; esac\nexit $code')
     self.run_cli('lease', 'take', 'work', code=1)
     self.assertEqual((mutex / 'owner').read_text(), 'winner\n')
 
@@ -422,8 +455,8 @@ class SteamosLineTest(unittest.TestCase):
 
   def test_unreadable_guards_refuse_a_timing_lease(self):
     self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
-    self.wrap_find('case $1 in *-guards) exit 1 ;; esac\n'
-                   'exec "$real" "$@"')
+    self.wrap('find', 'case $1 in *-guards) exit 1 ;; esac\n'
+              'exec "$real" "$@"')
     self.run_cli('lease', 'take', 'bench', '--kind', 'timing', code=1)
     self.assertEqual(self.lease_json()['state'], 'free')
 
