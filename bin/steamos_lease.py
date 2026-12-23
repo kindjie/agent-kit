@@ -9,10 +9,11 @@ import shutil
 import socket
 import subprocess
 import sys
-import time
 
+import steamos_line as waiting
 from agent_records_core import (AMBIGUOUS_SESSION, RecordsError, agent_env_id,
                                 session_providers)
+from steamos_line import iso
 
 # Only fixed shell fragments go here. Keep command locks distinct so they
 # cannot satisfy inhibitor_holds() for a lease whose lock has failed.
@@ -37,17 +38,36 @@ LEASE_INHIBITOR = INHIBIT_UNIT.format(
 # holds an owner token: a stale one (older than two minutes) is renamed
 # aside and removed only if it is still the one judged stale. Functions
 # return explicit statuses because `set -e` does not apply inside `if`.
+#
+# Beside the lease, the line directory holds one ticket per waiting take and
+# the guards directory one record per running guarded command. A file is named
+# ORDER-ID and holds "kind TAB order TAB holder TAB purpose". Its client
+# touches it; one left untouched for over three minutes does not count.
+# The kind is a file of its own in the lock, because clients of before the
+# line rewrite info on renewal; without that file a lease is shared.
 LEASE_SCRIPT = r'''
 set -eu
 action=$1 holder=$2 purpose=$3 seconds=$4 grace=$5 reason=$6 prevent_sleep=$7
 shift 7
-allow_sleep=0
-if [ "${1-}" = allow_sleep=1 ]; then allow_sleep=1; shift; fi
+allow_sleep=0 kind='' ticket='' order=''
+while :; do
+  case ${1-} in
+    allow_sleep=1) allow_sleep=1 ;;
+    kind=*) kind=${1#*=} ;;
+    ticket=*) ticket=${1#*=} ;;
+    order=*) order=${1#*=} ;;
+    *) break ;;
+  esac
+  shift
+done
 legacy_paths=$*
 lock=$HOME/.agent-kit-steamos-lease
 info=$lock/info
 mutex=$lock.mutex
 log=$HOME/.agent-kit-steamos-lease.log
+line=$HOME/.agent-kit-steamos-line
+guards=$HOME/.agent-kit-steamos-guards
+tab=$(printf '\t')
 now=$(date +%s)
 token=$$.$now
 fresh='' owned='' pending_unit='' inhibit_failed=''
@@ -126,6 +146,73 @@ state() {
     fi
   fi
 }
+lease_kind() {
+  if [ "$(cat "$lock/kind" 2>/dev/null)" = timing ]; then echo timing
+  else echo shared
+  fi
+}
+available() { case $(state) in free|reclaimable) ;; *) return 1 ;; esac; }
+# live DIRECTORY: names of the records that count, oldest first.
+live() {
+  find "$1" -type f ! -name '.*' ! -mmin +3 2>/dev/null | sed 's|.*/||' |
+    LC_ALL=C sort
+}
+show_records() {
+  for name in $(live "$2"); do
+    text=$(cat "$2/$name" 2>/dev/null) || continue
+    printf '%s=%s\t%s\n' "$1" "$name" "$text"
+  done
+}
+# The timing ticket whose turn it is: next in line for an available lease, or
+# its holder has the lease already. It waits only for guarded commands, so no
+# new one may start.
+timing_next() {
+  next=1
+  for name in $(live "$line"); do
+    IFS=$tab read -r a_kind a_order a_holder a_purpose \
+      2>/dev/null <"$line/$name" || continue
+    if [ "$a_kind" = timing ]; then
+      if [ "$a_holder" = "$(field holder)" ]; then return 0; fi
+      if [ -n "$next" ] && available; then return 0; fi
+    fi
+    next=''
+  done
+  return 1
+}
+timing_held() { ! available && [ "$(lease_kind)" = timing ]; }
+# touch_record DIRECTORY: renew this client's record, if it is still there.
+touch_record() {
+  for path in "$1"/*-"$ticket"; do
+    [ -f "$path" ] && touch -c "$path" 2>/dev/null && [ -f "$path" ] &&
+      return 0
+  done
+  return 1
+}
+# add_record DIRECTORY: needs the mutex. A returning client names its order
+# and so keeps its place.
+add_record() {
+  mkdir -p "$1" || return 1
+  find "$1" -type f -mmin +3 -exec rm -f {} + 2>/dev/null || true
+  if [ -z "$order" ]; then
+    order=$now
+    last=$(live "$1" | tail -n 1)
+    last=${last%%-*}
+    if [ -n "$last" ] && [ "$last" -ge "$order" ]; then
+      order=$((last + 1))
+    fi
+  fi
+  printf '%s\t%s\t%s\t%s\n' "${kind:-shared}" "$order" "$holder" \
+    "$purpose" >"$1/.new.$$" || return 1
+  mv -f "$1/.new.$$" "$1/$order-$ticket"
+}
+# out_of_turn: someone else's ticket is first in line.
+out_of_turn() {
+  first=$(live "$line" | head -n 1)
+  if [ -z "$first" ] || [ "${first#*-}" = "$ticket" ]; then return 1; fi
+  IFS=$tab read -r a_kind a_order a_holder a_purpose \
+    2>/dev/null <"$line/$first" || return 1
+  [ "$a_holder" != "$holder" ]
+}
 legacy=''
 for path in $legacy_paths; do
   if [ -e "$HOME/$path" ]; then legacy=$path; fi
@@ -146,6 +233,9 @@ emit() {
   printf 'state=%s\nnow=%s\n' "$(state)" "$now"
   # Reads without the mutex may race a removal; a vanished file is free.
   sed 's/^/lease_/' "$info" 2>/dev/null || true
+  if [ -d "$lock" ]; then echo "kind=$(lease_kind)"; fi
+  show_records line "$line"
+  show_records guard "$guards"
   if [ "$(field allow_sleep)" = 1 ]; then
     observe_allow_sleep
     echo "inhibit=$allow_sleep_inhibit"
@@ -189,6 +279,7 @@ finish() {
 mine() { [ -f "$info" ] && [ "$(field holder)" = "$holder" ]; }
 record() { printf '%s %s by=%s %s\n' "$now" "$1" "$holder" "$2" >>"$log"; }
 lock_mutex() {
+  if [ -n "$owned" ]; then return 0; fi
   if [ -n "$(find "$mutex" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
     stale=$(cat "$mutex/owner" 2>/dev/null || echo none)
     aside=$mutex.stale.$$
@@ -222,6 +313,10 @@ remove_lock() {
   rm -rf -- "$aside"
 }
 write() {
+  if [ -n "$kind" ]; then
+    printf '%s\n' "$kind" >"$lock/kind.new.$$" || return 1
+    mv -f "$lock/kind.new.$$" "$lock/kind" || return 1
+  fi
   new=$lock/info.new.$$
   printf 'holder=%s\npurpose=%s\nstart=%s\nexpires=%s\n' \
     "$holder" "$purpose" "$1" "$((now + seconds))" >"$new" || return 1
@@ -245,14 +340,36 @@ write() {
 take_new() {
   mkdir "$lock" 2>/dev/null || return 1
   fresh=1
+  if [ -n "$ticket" ]; then
+    printf '%s\n' "$ticket" >"$lock/ticket" || return 1
+  fi
   write "$now" || return 1
   fresh=''
 }
 case $action in
   take)
     if [ -n "$legacy" ]; then finish legacy 1; fi
+    if [ -n "$ticket" ]; then
+      # Waiting takes no mutex, so it makes nobody else's command busy.
+      if ! touch_record "$line"; then
+        lock_mutex || finish busy 1
+        add_record "$line" || finish failed 1
+      fi
+      if ! mine; then
+        if ! available; then finish held 1; fi
+        if out_of_turn; then finish line 1; fi
+      fi
+    fi
     lock_mutex || finish busy 1
     current=$(state)
+    if ! mine; then
+      if ! available; then finish held 1; fi
+      if out_of_turn; then finish line 1; fi
+    fi
+    if [ "$kind" = timing ] && [ -n "$(live "$guards")" ]; then
+      finish guarded 1
+    fi
+    if [ -n "$ticket" ]; then rm -f -- "$line"/*-"$ticket"; fi
     if [ "$current" = free ]; then
       take_new && finish took 0 || finish failed 1
     elif mine; then
@@ -288,6 +405,31 @@ case $action in
     fi
     finish notmine 1 ;;
   show) finish shown 0 ;;
+  guard)
+    # Without a ticket this only looks; with one it registers a command.
+    if timing_held || timing_next; then finish timing 1; fi
+    if [ -n "$ticket" ]; then
+      lock_mutex || finish busy 1
+      if timing_held || timing_next; then finish timing 1; fi
+      add_record "$guards" || finish failed 1
+    fi
+    finish clear 0 ;;
+  beat)
+    if ! touch_record "$guards"; then
+      lock_mutex || finish busy 1
+      add_record "$guards" || finish failed 1
+    fi
+    finish beating 0 ;;
+  leave)
+    # Undo whatever this ticket did, including a lease it won unnoticed.
+    rm -f -- "$line"/*-"$ticket" "$guards"/*-"$ticket"
+    if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
+      lock_mutex || finish busy 1
+      if [ "$(cat "$lock/ticket" 2>/dev/null)" = "$ticket" ]; then
+        remove_lock released 'its waiting take ended' || finish gone 1
+      fi
+    fi
+    finish left 0 ;;
 esac
 '''
 
@@ -339,8 +481,17 @@ def stable_host():
   return socket.gethostname().split('.')[0]
 
 
-def iso(epoch):
-  return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(int(epoch)))
+def device_records(lines):
+  """The device's line or guard records, oldest first."""
+  found = []
+  for text in lines:
+    fields = text.split('\t', 4)
+    if len(fields) == 5 and fields[2].isdigit():
+      found.append({
+        'place': len(found) + 1, 'holder': fields[3], 'kind': fields[1],
+        'purpose': fields[4], 'since': int(fields[2]),
+        'id': fields[0].partition('-')[2]})
+  return found
 
 
 def lease_summary(values, *, include_allow_sleep=False):
@@ -350,7 +501,13 @@ def lease_summary(values, *, include_allow_sleep=False):
                               'disabled': False, 'failed': False}.get(
                                 values.get('inhibit')),
            'legacy': values.get('legacy', []),
-           'legacy_info': values.get('legacy_info', [])}
+           'legacy_info': values.get('legacy_info', []),
+           'line': device_records(values.get('line', [])),
+           'guarded': [
+             {key: record[key] for key in ('holder', 'purpose', 'since')}
+             for record in device_records(values.get('guard', []))]}
+  if 'kind' in values:
+    lease['kind'] = values['kind']
   for key in ('holder', 'purpose', 'start', 'expires'):
     if 'lease_' + key in values:
       lease[key] = values['lease_' + key]
@@ -380,6 +537,15 @@ def describe(name, lease):
   for info in lease.get('legacy_info', []):
     text += f'\n  {info.strip()}'
   text += f'\ninhibit={lease["inhibit"]}'
+  if 'kind' in lease:
+    text += f'\nkind={lease["kind"]}'
+  for ticket in lease['line']:
+    text += (f'\nPlace {ticket["place"]} in line: {ticket["holder"]} '
+             f'({ticket["kind"]}) for "{ticket["purpose"]}" since '
+             f'{iso(ticket["since"])}')
+  for command in lease['guarded']:
+    text += (f'\nGuarded command: {command["purpose"]} of '
+             f'{command["holder"]} since {iso(command["since"])}')
   return text
 
 
@@ -399,15 +565,52 @@ def lease_command(options, api):
       raise api.Failure(
         api.REFUSED, f'{who} may not break a lease; configured breakers: '
         f'{", ".join(breakers)}')
-  proc = api.ssh(entry, LEASE_SCRIPT, [
-    options.action, who, purpose, int(hours * 3600), grace, reason,
-    str(policy.get('prevent_sleep', True)).lower(),
-    *(['allow_sleep=1'] if getattr(options, 'allow_sleep', False) else []),
-    *legacy])
-  if proc.returncode not in (0, 1):
-    raise api.Failure(api.UNREACHABLE,
-                      f'device script failed: {proc.stderr.strip()}')
-  values = api.parse(proc.stdout)
+  wait = getattr(options, 'wait', None)
+  if wait is not None:
+    api.number(wait, '--wait', 0, waiting.WAIT_LIMIT)
+  command = None
+  if options.action == 'guard' and options.argv:
+    command = api.command_argv(options, 'lease guard')
+    if options.json:
+      raise api.Failure(api.USAGE, 'a guarded command runs without --json')
+    # The device shows this to everyone; arguments may be private.
+    purpose = api.one_line('command name', os.path.basename(command[0]))
+  if wait is not None or command:
+    if '\t' in who:
+      raise api.Failure(api.USAGE, 'the holder must not contain a tab')
+    purpose = purpose.replace('\t', ' ')
+  kind = getattr(options, 'kind', None)
+
+  def run(action, ticket=None, order=None, timeout=None):
+    proc = api.ssh(entry, LEASE_SCRIPT, [
+      action, who, purpose, int(hours * 3600), grace, reason,
+      str(policy.get('prevent_sleep', True)).lower(),
+      *(['allow_sleep=1'] if getattr(options, 'allow_sleep', False) else []),
+      *(f'{key}={value}' for key, value in (
+        ('kind', kind), ('ticket', ticket), ('order', order)) if value),
+      *legacy], timeout=timeout, detached=ticket is not None)
+    if proc.returncode not in (0, 1):
+      raise api.Failure(api.UNREACHABLE,
+                        f'device script failed: {proc.stderr.strip()}')
+    return proc, api.parse(proc.stdout)
+
+  last = None
+
+  def call(action, **ticket):
+    nonlocal last
+    reply = run(action, **ticket)
+    if action not in ('beat', 'leave'):
+      last = reply
+    return dict(lease_summary(reply[1]),
+                result=reply[1].get('result', 'unknown'))
+
+  if options.action == 'guard':
+    code = waiting.guard(call, command, wait, name, api)[1]
+    if code is not None:
+      return code
+  elif wait is not None:
+    waiting.take(call, wait, name, api)
+  proc, values = last or run(options.action)
   lease = lease_summary(values, include_allow_sleep=options.action == 'show')
   if proc.returncode and (getattr(options, 'allow_sleep', False) or
                          values.get('lease_allow_sleep') == '1') and \
@@ -432,6 +635,12 @@ def lease_command(options, api):
       'busy': f'Another agent is reclaiming or breaking the {name} lease.',
       'notmine': f'The {name} lease is not yours.',
       'held': f'The {name} lease is held.',
+      'line': f'Others are waiting for the {name}; join the line with '
+              '--wait SECONDS.',
+      'guarded': f'The {name} is too busy for a timing lease, '
+                 f'{waiting.busy_text(lease)}.',
+      'timing': waiting.guard_text(name, lease),
+      'clear': f'Nobody holds a timing lease on the {name}.',
       'expired': f'Your {name} lease has expired; renew it to keep it.',
       'gone': f'The {name} lease changed while this ran; check it again.',
       'failed': f'Could not write the {name} lease record on the device.',

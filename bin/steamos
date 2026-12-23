@@ -209,11 +209,13 @@ def ssh_options(entry):
   return options
 
 
-def ssh(entry, script, args, timeout=None, remote=None, stdin=None):
+def ssh(entry, script, args, timeout=None, remote=None, stdin=None,
+        detached=False):
   """Run with address fallback; return the selected steamos_address.
 
   This internal result attribute identifies the address used by this call,
   not a guarantee that a later connection to it will succeed.
+  A detached ssh does not receive the terminal's Ctrl-C.
   """
   options = ssh_options(entry)
   if remote is None:
@@ -227,7 +229,7 @@ def ssh(entry, script, args, timeout=None, remote=None, stdin=None):
         ['ssh', *options, f'{entry["user"]}@{address}', remote],
         input=stdin if stdin is not None else PREAMBLE + script,
         capture_output=True, text=True,
-        timeout=remaining)
+        timeout=remaining, start_new_session=detached)
     except subprocess.TimeoutExpired:
       errors.append(f'{address}: ssh timed out')
       continue
@@ -252,8 +254,8 @@ def parse(text):
       continue
     if key == 'legacy':
       legacy.append(value)
-    elif key == 'legacy_info':
-      values.setdefault('legacy_info', []).append(value)
+    elif key in ('legacy_info', 'line', 'guard'):
+      values.setdefault(key, []).append(value)
     else:
       values[key] = value
   values['legacy'] = legacy
@@ -2027,6 +2029,8 @@ def main(argv=None):
                        ('renew', 'extend a lease you hold'),
                        ('show', 'who holds the lease'),
                        ('check', 'succeed only if the lease is yours'),
+                       ('guard', 'check, or run COMMAND, while nobody holds '
+                        'a timing lease'),
                        ('release', 'give up a lease you hold'),
                        ('break', 'remove a lease you do not hold')):
     sub = actions.add_parser(action, help=text)
@@ -2036,6 +2040,15 @@ def main(argv=None):
                        help=argparse.SUPPRESS)
     if action in ('take', 'renew'):
       sub.add_argument('--hours', type=float)
+    if action == 'take':
+      sub.add_argument('--kind', choices=('timing', 'shared'),
+                       help='timing excludes guarded builds (default: shared)')
+    if action in ('take', 'guard'):
+      sub.add_argument('--wait', type=float, metavar='SECONDS',
+                       help='wait up to SECONDS for a turn')
+    if action == 'guard':
+      sub.add_argument('argv', nargs=argparse.REMAINDER, metavar='COMMAND',
+                       help='-- and a local command to run')
     if action == 'break':
       sub.add_argument('--reason')
     common_options(sub)

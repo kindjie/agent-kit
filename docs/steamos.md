@@ -52,6 +52,23 @@ steamos lease show
 steamos lease release
 ```
 
+When someone else has it, wait in line instead of asking again. A
+measurement takes the lease as `timing`, which keeps guarded builds away:
+
+```sh
+steamos lease take 'Demo1 frame times' --kind timing --wait 3600
+```
+
+Run a build or a copy that needs no lease through the guard. It refuses, or
+waits, while someone holds a timing lease, and a timing waits for it:
+
+```sh
+steamos lease guard --wait 3600 -- rsync -a demo/ deck@device:demo/
+```
+
+See [waiting in line](../bin/steamos.md#wait-in-line) and
+[timing and builds](../bin/steamos.md#timing-and-builds).
+
 The holder defaults to your agent ID. A subagent shares its parent's session,
 so it starts each shell call with `export AGENT_ID=ID;`, or passes
 `--holder ID` to every command (not only `lease`), to avoid acting as the
@@ -73,10 +90,11 @@ project locks and owner-directed breaks.
 `steamos build` runs the repository's build command with your environment.
 Use it only on projects you trust.
 
-If the project allows unleased device builds, check `steamos lease show`
-first. When the device is free, use [`steamos inhibit -- COMMAND`](
-../bin/steamos.md#keep-one-device-command-awake) to keep it awake during
-the remote build. This does not reserve the device.
+If the project allows unleased device builds, run
+`steamos lease guard -- steamos inhibit -- COMMAND`. The guard keeps the
+build out of timing leases, and [`inhibit`](
+../bin/steamos.md#keep-one-device-command-awake) keeps the device awake
+during the remote build. This does not reserve the device.
 
 Put `steamos.json` at the project root. It names the title, bundle,
 inventory and executable, plus optional arguments, runtime and retention.
