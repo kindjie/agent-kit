@@ -827,6 +827,41 @@ class SteamosLineTest(unittest.TestCase):
              if g['holder'] == 'builder-b9']
     self.assertLess(since[0], ahead)
 
+  def test_lost_start_reply_runs_the_command_once(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing')
+    ran = self.root / 'ran'
+    proc = self.spawn('lease', 'guard', '--wait', '60', '--', 'sh', '-c',
+                      'echo once >>"$0"', str(ran), holder='builder')
+    self.until(lambda: 'Place 1' in proc.output(), 'the place')
+    # Drop the connection of the call that records the start.
+    ssh = self.root / 'bin' / 'ssh'
+    os.link(ssh, ssh.with_name('ssh.real'))
+    dropping = ssh.with_name('ssh.new')
+    guards = self.home / '.agent-kit-steamos-guards'
+    dropping.write_text(
+      f'#!/bin/sh\n"{ssh}.real" "$@"; code=$?\n'
+      f'if ls "{guards}"/[0-9]* >/dev/null 2>&1 &&\n'
+      f'  mkdir "{self.root}/dropped" 2>/dev/null; then exit 255; fi\n'
+      'exit $code\n')
+    dropping.chmod(0o755)
+    os.replace(dropping, ssh)
+    self.run_cli('lease', 'release')
+    self.ended(proc, 0)
+    self.assertTrue((self.root / 'dropped').exists())
+    self.assertEqual(ran.read_text(), 'once\n')
+    self.assertEqual(self.records('line') + self.records('guards'), [])
+
+  def test_recreated_guard_record_keeps_its_start(self):
+    build, stop = self.guard()
+    record, = self.records('guards')
+    since = self.lease_json()['guarded'][0]['since']
+    time.sleep(1.1)
+    record.unlink()
+    self.until(lambda: self.records('guards'), 'the record again')
+    self.assertEqual(self.lease_json()['guarded'][0]['since'], since)
+    stop.touch()
+    self.ended(build, 7)
+
   def test_upgrade_to_timing_lets_an_earlier_guard_start(self):
     self.run_cli('lease', 'take', 'pictures')
     self.record('line', '1-bb', 'guard\t1\tbuilder\tmake\n')
@@ -888,6 +923,12 @@ class SteamosLineTest(unittest.TestCase):
                                  source=first), 'timing')
     self.script('leave', 'builder-b1', 'ticket=b1', source=first)
     self.assertEqual(self.wait_timing('a2', source=first), 'took')
+    # Known limit: they can still change a shared lease ahead of a guard.
+    self.release_timing('a2')
+    self.record('line', '1-c0', 'guard\t1\tbuilder\tmake\n')
+    self.assertEqual(self.script('take', 'agent-a'), 'took')
+    self.assertEqual(self.script('take', 'agent-a', 'kind=timing',
+                                 source=first), 'refreshed')
 
   # Longer than was said
 

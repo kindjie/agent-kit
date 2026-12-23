@@ -132,7 +132,7 @@ wait with exit 3. If the connection is lost for good just as the lease is
 granted, the lease stays until it expires, as with any `take`, so check
 `lease show` after exit 3.
 
-While anyone waits, `take` without `--wait` is refused, even on a free
+While another take waits, one without `--wait` is refused, even on a free
 device, so that nobody jumps the line. A holder's own `take` and `renew`
 work as always. Clients older than the line do not see it and can still
 take a free lease ahead of it.
@@ -149,7 +149,8 @@ start then anyway.
 
 In clients of before this, a waiting guard has no place. It can start
 together with the guard that is first in line, but later timings still pass
-it.
+it. Their holder of a shared lease can still change it to timing before a
+waiting guard.
 
 ### Timing and builds
 
@@ -198,7 +199,7 @@ They mark a lease past its `--hours` and a guarded command that has run for
 Their JSON has `kind` (only while a lease exists), `line` (`place`,
 `holder`, `kind`, which is `guard` for a waiting command, `purpose`, `since`,
 `id`) and `guarded` (`holder`,
-`purpose`, `since`, `minutes`, `overdue`). A lease has `overdue` and
+`purpose`, `since`, `id`, `minutes`, `overdue`). A lease has `overdue` and
 `overdue_minutes`. On the device these are small files in
 `~/.agent-kit-steamos-line` and `~/.agent-kit-steamos-guards`, and a few
 beside the record inside the lease directory.

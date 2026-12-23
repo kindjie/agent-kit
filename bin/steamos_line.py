@@ -243,7 +243,9 @@ def guard(call, command, wait, name, api):
       if reply['result'] != 'clear' or not command:
         return reply, None
       signals.check()
-      return reply, run(call, command, ticket, signals)
+      since = next((g['since'] for g in reply['guarded']
+                    if g['id'] == ticket), None)
+      return reply, run(call, command, ticket, signals, since)
     except api.Failure as failure:
       recorded = recorded and failure.started
       raise
@@ -254,11 +256,11 @@ def guard(call, command, wait, name, api):
         leave(call, ticket, api)
 
 
-def beat(call, ticket):
-  """Renew the guard record; the problem, if that fails."""
+def beat(call, ticket, since):
+  """Renew the guard record, with its start; the problem, if that fails."""
   for _ in range(5):
     try:
-      reply = call('beat', ticket=ticket, timeout=CALL_TIMEOUT)
+      reply = call('beat', ticket=ticket, order=since, timeout=CALL_TIMEOUT)
     except Exception as error:  # The command goes on whatever happens here.
       return error
     result = reply['result']
@@ -270,7 +272,7 @@ def beat(call, ticket):
   return result
 
 
-def run(call, command, ticket, signals):
+def run(call, command, ticket, signals, since=None):
   try:
     child = signals.child = subprocess.Popen(command)
     for signum in list(signals.caught):  # Those that came while it started.
@@ -285,7 +287,7 @@ def run(call, command, ticket, signals):
       return code if code >= 0 else 128 - code
     except subprocess.TimeoutExpired:
       pass
-    problem = beat(call, ticket)
+    problem = beat(call, ticket, since)
     if problem and not warned:
       say('the guard no longer protects this command from a timing lease: '
           f'{problem}')

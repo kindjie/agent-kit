@@ -618,7 +618,7 @@ def lease_summary(values, *, include_allow_sleep=False):
            'legacy_info': values.get('legacy_info', []),
            'line': device_records(values.get('line', [])),
            'guarded': [
-             {key: record[key] for key in ('holder', 'purpose', 'since')}
+             {key: record[key] for key in ('holder', 'purpose', 'since', 'id')}
              for record in device_records(values.get('guard', []))]}
   if 'kind' in values:
     lease['kind'] = values['kind']
