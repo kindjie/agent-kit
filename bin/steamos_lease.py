@@ -356,6 +356,12 @@ restore_lease() {
   else start_inhibitor || true
   fi
 }
+# Shared goes before the record and timing after it, so that a write cut off
+# half way never makes a timing lease.
+put_kind() {
+  printf '%s\n' "$kind" >"$lock/kind.new.$$" &&
+    mv -f "$lock/kind.new.$$" "$lock/kind"
+}
 write() {
   # The record names the ticket whose cleanup may undo it. Any later write,
   # also by a client of before the line, drops that mark.
@@ -365,6 +371,7 @@ write() {
     else mark=retake
     fi
   fi
+  if [ "$kind" = shared ]; then put_kind || return 1; fi
   new=$lock/info.new.$$
   printf 'holder=%s\npurpose=%s\nstart=%s\nexpires=%s\n' \
     "$holder" "$purpose" "$1" "$((now + seconds))" >"$new" || return 1
@@ -376,11 +383,7 @@ write() {
     printf 'allow_sleep=1\n' >>"$new" || return 1
   fi
   mv -f "$new" "$info" || return 1
-  # After the mark, so that a cleanup can undo it from here on.
-  if [ -n "$kind" ]; then
-    printf '%s\n' "$kind" >"$lock/kind.new.$$" || return 1
-    mv -f "$lock/kind.new.$$" "$lock/kind" || return 1
-  fi
+  if [ "$kind" = timing ]; then put_kind || return 1; fi
   if [ "$(field allow_sleep)" = 1 ]; then
     stop_inhibitor || true
     return 0

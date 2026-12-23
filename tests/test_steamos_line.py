@@ -339,6 +339,15 @@ class SteamosLineTest(unittest.TestCase):
                                      f'ticket=a{part[0]}'), 'left')
         self.assertEqual(self.lease_json(), before)
 
+  def test_failed_downgrade_does_not_revive_timing(self):
+    self.run_cli('lease', 'take', 'bench', '--kind', 'timing', '--hours', '1')
+    self.age_lease(3600 + 31 * 60)
+    self.record('guards', '1-aa', 'shared\t1\tbuilder\tmake\n')
+    self.wrap('mv', 'for last; do :; done\n'
+              'case $last in */kind) exit 1 ;; esac\nexec "$real" "$@"')
+    self.run_cli('lease', 'take', 'pictures', '--kind', 'shared', code=1)
+    self.assertEqual(self.lease_json()['state'], 'reclaimable')
+
   def test_ssh_warnings_do_not_hide_a_started_command(self):
     ssh = self.root / 'bin' / 'ssh'
     log = self.root / 'calls'
