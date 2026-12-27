@@ -691,6 +691,20 @@ including for `sync`. Set it per directory with, for example,
 `"push": {"changelog": true}` to publish changelog records and keep tasks
 local.
 
+With task pushing enabled, `agent-task new` checks the live upstream tip
+and fetches missing objects before allocating. It uses the higher of the
+local and upstream counters, counting archived tasks too. Another machine
+can still win the push. The publisher then retries with a fresh number
+under the usual retry limit. On exit 0, stdout gives the **published ID**,
+even if a different local writer delivered the create.
+
+With task pushing disabled, `new` prints a local ID on success and warns
+on stderr that it can change. If the network is down, `new` warns and
+still tries to commit locally and publish. Exit 3 means the commit exists
+but delivery is incomplete or uncertain. Keep it and run
+`agent-task --agent helper sync` when connectivity returns. Do not repeat
+`new`. Treat local IDs as provisional until publication.
+
 Publication happens after the records locks are released, so readers and
 other writers do not wait for the network. A local commit is therefore
 readable before it is delivered. Writers waiting for the publication turn
@@ -720,6 +734,14 @@ for the next command, because nothing could prove that a saved one is right.
 Task and changelog records, `.next-id` and `.agent-records` must be regular
 files, not links. A file name that is not UTF-8 is refused, even in a
 directory that the marker allows.
+
+If a published task has a one-sided `related` link, task sync warns and
+continues when both tasks' `related` fields match the fetched tip. This
+lets unrelated work through without silently editing either task. Run
+the suggested `agent-task --agent helper link T-0001 --related T-0002`
+with the actual IDs and appropriate permissions to restore the reverse
+link. Local inconsistencies still block sync. Lint reports the fault
+until repaired.
 
 When both stores are pushed, a task closure or a changelog change is also
 checked against the other store's remote just before its push. The local
@@ -864,13 +886,37 @@ push setting. Use ordinary `sync` for a single configured repository.
 
 ### Resolve conflicting allocations
 
-**Duplicate task IDs** can arise even when both machines wrote the same
-`.next-id` value and Git reports no conflict. Coordinate one repair.
-Identify the unpublished task by its file and history. Assign it an unused
-ID, rename the file and update its `id:`. Correct only references that mean
-that task, including `related:`, `depends-on:` and changelog `tasks:`.
-Raise `.next-id` above all live and archived IDs. Run `agent-task lint` and
-`agent-changelog lint` and review the repair before publishing it.
+Start with `agent-task --agent helper sync`. A stale push uses the same
+replay. When both sides allocated the same ID after their common base,
+the upstream task keeps its number. Replay assigns the unpublished,
+journalled create an unused ID above both stores' live and archived IDs.
+It updates the filename, `id` header, generated task commit subjects and
+counter. It replaces a standalone old ID in the creator's own log messages
+on that task. Other writers' messages, other documents, paths and branch
+names stay as written. Review any references in prose yourself.
+
+Each installed change prints a mapping such as `T-0001 -> T-0003` on
+stderr. Follow the mappings in order if another push wins again. A writer
+whose queued change went to a different task number also reports the
+delivered target on stderr. Batch stdout echoes the input targets.
+Sync publishes only with pushing enabled. On exit 3,
+verify delivery and retry sync. On exit 5 for an unsafe allocation, pause
+writers on this checkout and coordinate one repair.
+
+1. Keep both histories. In the tasks checkout inspect
+   `git log --stat @{upstream}..HEAD` and `git log --stat HEAD..@{upstream}`.
+   Identify the unpublished create and its journal. If a journal appears
+   on both sides, check for an earlier delivery before replaying anything.
+   Resolve any pending or uncommitted changelog edits first.
+2. Save the local tip before editing unpublished history. If a link is
+   ambiguous, verify its target with the writer. Assign the local task an
+   unused number and replay the unpublished commits on the upstream tip,
+   keeping each journal and author. Rename the file, change its `id` and
+   correct only references to that task, including `related`, `depends-on`
+   and changelog `tasks`. Keep the counter above live and archived IDs.
+3. Review the replay against the saved changes and run `agent-task lint`
+   and `agent-changelog lint` where configured. Run `agent-task --agent
+   helper sync`, adding `--both` for linked repairs with both upstreams.
 
 Never use a records entry itself as permission to remove a worktree or file.
 

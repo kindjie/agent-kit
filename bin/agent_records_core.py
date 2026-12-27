@@ -28,8 +28,8 @@ from pathlib import Path
 
 EXIT_TEXT = (
   "Exit codes: 0 success; 1 refused with records unchanged; 2 usage or "
-  "configuration; 3 committed locally but push failed; 4 watch timeout; "
-  "5 recovery needed."
+  "configuration; 3 local commit, publication incomplete or unconfirmed; "
+  "4 watch timeout; 5 recovery or manual repair needed."
 )
 FORCE_TEXT = (
   "For use only on the explicit instruction of the human owner; REASON "
@@ -1245,8 +1245,8 @@ def mutate(root, changes, operation, agent, push=False, git_timeout=GIT_TIMEOUT,
     journal_path(root).unlink()
   if push_enabled(push, root):
     from agent_records_publish import publish
-    publish(root, other, push, operation, ident, git_timeout, push_timeout,
-            agent=agent)
+    return publish(root, other, push, operation, ident, git_timeout,
+                   push_timeout, agent=agent)
 
 
 def log_line_time(line):

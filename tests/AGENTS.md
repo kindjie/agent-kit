@@ -870,7 +870,13 @@ remotes. Cover a stale push, concurrent log appends, duplicate allocations,
 partial delivery, joint sync of a transfer to a new task and recovery
 without repeating the original write. Check that the installer accepts
 drift alone and still reports setup failures.
-Publication tests also cover one-sided header changes, owner heartbeats,
+Run `tests.test_agent_records_publish.AllocationTest` and
+`tests.test_agent_records_contention.CatchUpTest` for two-clone allocation
+races, the number printed after a shared push, offline and batch replay,
+preservation of other writers' text and refusal of ambiguous links.
+Publication tests distinguish asymmetric links already upstream from
+local edits that break the reverse link. They also cover one-sided
+header changes, owner heartbeats,
 concurrent expiry renewals, equal timestamps and repeated messages.
 Check that clock skew and requeue preserve upstream order for a third
 clone. Distinguish the sync advice after two rejected pushes from a replay

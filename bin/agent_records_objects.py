@@ -130,7 +130,7 @@ class Store:
     return git(self.root, "hash-object", "-w", "--stdin",
                data=data)[1].strip()
 
-  def rewrite(self, original, parent, entries, timeout):
+  def rewrite(self, original, parent, entries, timeout, subject=None):
     """Commit entries on parent with the original's author and message.
 
     Like `git commit -C`, this signs if configured and refuses to make an
@@ -147,6 +147,8 @@ class Store:
                        in entries.items()).encode())
       tree = git(self.root, "write-tree", env=env)[1].strip()
     header, _, message = self.read(original).partition(b"\n\n")
+    if subject is not None:
+      message = subject + message[message.index(b"\n"):]
     author = re.search(rb"^author (.*) <(.*)> (\d+ [+-]\d+)$", header, re.M)
     if not author:
       raise RecordsError("cannot read the author of " + original, 5)
