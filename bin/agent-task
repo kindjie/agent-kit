@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 from agent_records_cli import Parser, parse
 from agent_records_core import (
-  push_policy,
+  push_enabled, push_policy,
   EXIT_TEXT, FORCE_TEXT, PENDING_WAIT, RecordsError, config, directory,
   doctor, init_repo,
   refuse_pinned_init,
@@ -541,6 +541,14 @@ def main():
     roots_to_write.append(changes)
   if args.command == "recover" and changes:
     roots_to_write.append(changes)
+  if args.command == "new":
+    # Never hold records locks over the network or move a tracking ref
+    # behind the current publisher's back.
+    args.remote_counter = 0
+    if push_enabled(push_policy(cfg, root, changes), root):
+      from agent_records_publish import allocation_floor
+      validate_root(root, "tasks")
+      args.remote_counter = allocation_floor(root)
   pending = {}
   with record_locks(root, changes, roots_to_write, args.wait, agent,
                     args.command, args.unlocked,

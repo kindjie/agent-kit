@@ -500,7 +500,7 @@ def new_task(root, args, agent, push, changes=None):
     counter = int((root / ".next-id").read_text().strip())
   except (OSError, ValueError):
     raise RecordsError("invalid .next-id", 2)
-  number = max(counter, highest + 1)
+  number = max(counter, highest + 1, args.remote_counter)
   ident = "T-" + str(number).zfill(4)
   for prerequisite in args.depends_on or []:
     prerequisite_id(prerequisite)
@@ -559,9 +559,12 @@ def new_task(root, args, agent, push, changes=None):
   edits = {relative: put_task(fields, ORDER, body),
            ".next-id": (str(number + 1) + "\n").encode()}
   validate_task_post(root, edits, set(edits))
-  mutate(root, edits,
-         "Create " + ident, agent, push, other=changes)
-  print(ident)
+  published = mutate(root, edits, "Create " + ident, agent, push,
+                     other=changes)
+  if not published:
+    print("Push disabled. " + ident + " is local and may change on sync.",
+          file=sys.stderr)
+  print(published or ident)
 
 
 def associations(root, ident, overrides=None):
@@ -1479,7 +1482,7 @@ def validate_task_post(root, edits, touched, paths=None, *, check_layout=True):
 
 
 def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
-               *, check_layout=True):
+               *, check_layout=True, published=None):
   overrides = overrides or {}
   errors = lint_layout(root, "tasks") if check_layout else []
   highest = 0
@@ -1508,6 +1511,18 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
   def read_current(path):
     relative = path.relative_to(root).as_posix()
     return read_task(path, overrides.get(relative))
+
+  def published_links(path, fields):
+    # Compare both ends. A local removal of the reverse link creates
+    # the same error on a completely unchanged source document.
+    if published is None:
+      return False
+    matches = [name for name in (path.name, "archive/" + path.name)
+               if name in published.entries]
+    if len(matches) != 1:
+      return False
+    prior = read_task(path, published.get(matches[0]))[0]
+    return prior.get("related", "") == fields.get("related", "")
 
   check = sorted(paths.values() if touched is None else
                  (paths[key] for key in touched if key in paths))
@@ -1612,7 +1627,19 @@ def lint_tasks(root, changes=None, overrides=None, touched=None, paths=None,
             raise RecordsError("missing related task", 1)
           other, _, _ = read_current(by_id[related])
           if fields["id"] not in comma(other.get("related", "")):
-            errors.append(str(path) + ": asymmetric related")
+            if (published_links(path, fields) and
+                published_links(by_id[related], other)):
+              source, target = fields, other
+              if source["status"] in CLOSED:
+                source, target = target, source
+              advice = ("Both tasks are closed. Coordinate a link repair."
+                        if source["status"] in CLOSED else
+                        f"Run agent-task --agent ID link {source['id']} "
+                        f"--related {target['id']}")
+              print("Warning: asymmetric related already upstream. " + advice,
+                    file=sys.stderr)
+            else:
+              errors.append(str(path) + ": asymmetric related")
         except RecordsError:
           errors.append(str(path) + ": missing related task")
     except (RecordsError, KeyError, UnicodeDecodeError) as exc:

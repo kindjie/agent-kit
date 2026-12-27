@@ -13,6 +13,7 @@ import heapq
 import itertools
 import os
 import re
+import sys
 import time
 import uuid
 from contextlib import closing
@@ -35,7 +36,9 @@ INSTALL = "Sync records"
 # The server can also find that the branch moved while it took the push.
 STALE = re.compile(
   r"\[rejected\] \((?:fetch first|non-fast-forward)\)|\[remote rejected\] "
-  r"\(cannot lock ref .* is at [0-9a-f]+ but expected [0-9a-f]+\)")
+  r"\((?:cannot lock ref .* is at [0-9a-f]+ but expected [0-9a-f]+|"
+  r"incorrect old value provided)\)")
+JOURNAL_ID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 EXPIRY = re.compile(r"^expires: (.*)$", re.MULTILINE)
 
 
@@ -110,6 +113,56 @@ def remote_tip(root, timeout):
         "--no-recurse-submodules", "--refmap=", target.remote, target.ref,
         timeout=timeout)
   return tip
+
+
+def allocation_floor(root):
+  """Read the live counter without taking a publication turn."""
+  try:
+    tip = remote_tip(root, PUSH_TIMEOUT)
+  except RecordsError as exc:
+    print(f"Cannot fetch the task counter ({exc}). Allocating locally. "
+          "The number may change on sync.", file=sys.stderr)
+    return 0
+  with closing(Store(root)) as store:
+    return next_number(store.tree(tip))
+
+
+def next_number(tree):
+  try:
+    counter = int(tree.get(".next-id", b""))
+  except ValueError:
+    raise RecordsError("invalid .next-id", 5)
+  highest = max((int(task_id(p)[2:]) for p in tree.entries if task_id(p)),
+                default=0)
+  if counter <= highest:
+    raise RecordsError(".next-id must exceed every task ID", 5)
+  return counter
+
+
+def published_tasks(store, journal, original, tip, operation):
+  """Report final task IDs even when another publisher delivered the write."""
+  creating = operation.startswith("Create ")
+  if original == tip:
+    return operation.removeprefix("Create ") if creating else None
+  commit = git(store.root, "rev-list", "-1", "--basic-regexp",
+               "--grep=^Records-Journal: " + journal + "$", tip)[1].strip()
+  if not commit:
+    raise RecordsError("cannot confirm published task numbers", 3)
+
+  def ids(revision):
+    return {task_id(p) for p in store.delta(revision)} - {None}
+
+  if creating:
+    ident, = ids(commit)
+    return ident
+  if commit != original:
+    targets = ids(commit)
+    if targets != ids(original):
+      batch = operation.startswith("Batch ")
+      label = "Batch" if batch else operation
+      note = ". Batch output lists the original input IDs." if batch else ""
+      print(label + " delivered to " + ", ".join(sorted(targets)) + note,
+            file=sys.stderr)
 
 
 def oid(root, ref="HEAD"):
@@ -216,6 +269,7 @@ def overlap(root, kind, base, head, tip):
   local = changed(root, base + ".." + head)
   remote = changed(root, base + ".." + tip)
   shared = local & remote
+  collisions = set()
   moves = {}
   # Git can merge two allocations with identical .next-id edits silently.
   # Check identities across the live and archived namespaces first.
@@ -232,17 +286,15 @@ def overlap(root, kind, base, head, tip):
                               "while the other changed it. Coordinate a "
                               "repair that keeps both.")
         moves[known[0]] = path
-      elif len(paths) != 1 or not known:
-        raise ReplayRefusal("duplicate task ID or conflicting move " + ident +
-                            ". See docs/records.md to renumber a local "
-                            "allocation.")
+      elif not known:
+        collisions.add(ident)
   for path in local:
     if not allowed_path(path, kind) or path in REPO_FILES:
       raise ReplayRefusal("cannot replay non-record path: " + path)
   for path in shared:
-    if not task_id(path):
+    if not task_id(path) and path != ".next-id":
       raise ReplayRefusal("both sides changed " + path)
-  return shared, moves
+  return shared, moves, collisions
 
 
 def task_log(store, rev, path):
@@ -355,9 +407,8 @@ def requeued_log(store, path, base, tip, request):
   commit = request.commit
   text = message(root, commit).rstrip()
   subject = f"Log {task} by {request.agent}"
-  journal = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
   if (not task or path.startswith("archive/") or not re.fullmatch(
-      re.escape(subject) + r"\n\nRecords-Journal: " + journal, text) or
+      re.escape(subject) + r"\n\nRecords-Journal: " + JOURNAL_ID, text) or
       git(root, "diff-tree", "-r", "--summary", base, commit)[1]):
     raise RecordsError("requeue requires your own journalled task log", 5)
   prefix, before = task_log(store, base, path)
@@ -370,15 +421,94 @@ def requeued_log(store, path, base, tip, request):
   return (remote_prefix + "".join(remote) + local[-1]).encode()
 
 
+def allocation_refusal(reason):
+  return ReplayRefusal(
+    reason + '. Pause writers and follow "Resolve conflicting allocations" '
+    'in docs/records.md before running agent-task --agent ID sync.')
+
+
+def check_references(tree, kind, ids):
+  """A link to the losing task would silently point at the winner."""
+  for path in naming(tree, kind, ids):
+    fields = parse_document(tree.get(path))[0]
+    for key in ("tasks",) if kind == "changelog" else ("related", "depends-on"):
+      for ident in comma(fields.get(key, "")):
+        if ident in ids:
+          raise allocation_refusal(f"{path} names {ident} in {key}")
+
+
+def allocations(store, base, head, tip, collisions):
+  """Reserve distinct numbers above both trees, including archived tasks."""
+  if not collisions:
+    return {}
+  local, remote = store.tree(head), store.tree(tip)
+  first = max(next_number(local), next_number(remote))
+  for ident in collisions:
+    for tree, count in ((store.tree(base), 0), (local, 1), (remote, 1)):
+      if sum(task_id(path) == ident for path in tree.entries) != count:
+        raise allocation_refusal("ambiguous task history for " + ident)
+  check_references(local, "tasks", collisions)
+  return {old: f"T-{first + offset:04d}"
+          for offset, old in enumerate(sorted(collisions))}
+
+
+def renumber_task(store, commit, path, new, creator):
+  """Only the creator's own log text on this task can name it as itself."""
+  old = task_id(path)
+  prefix, lines = task_log(store, commit, path)
+  if not prefix.startswith("id: " + old + "\n"):
+    raise allocation_refusal("unexpected id in " + path)
+  prefix = prefix.replace("id: " + old, "id: " + new, 1)
+  token = re.compile(r"(?<!\S)" + old + r"(?=[.,:;!?]?(?:\s|$))")
+  for index, line in enumerate(lines):
+    match = LOG_LINE_RE.fullmatch(line)
+    if match and match["actor"] == creator:
+      label, sep, text = line.partition(" -- ")
+      lines[index] = label + sep + token.sub(new, text)
+  return store.add((prefix + "".join(lines)).encode())
+
+
+def create_actor(store, commit, delta):
+  """Recognize only the tool's single, journalled task allocation."""
+  refusal = allocation_refusal("unrecognized allocation in " + commit)
+  paths = set(delta) - {".next-id"}
+  if len(paths) != 1:
+    raise refusal
+  path, = paths
+  ident = task_id(path)
+  match = re.fullmatch(
+    rf"Create {ident} by (\S+)\n\nRecords-Journal: {JOURNAL_ID}",
+    message(store.root, commit).rstrip())
+  if (not ident or not match or path.startswith("archive/") or
+      not delta[path] or path in store.tree(commit + "^").entries):
+    raise refusal
+  # A previous replay can make a later create's counter edit redundant.
+  number = int(ident[2:])
+  if ".next-id" in delta:
+    if (not delta[".next-id"] or delta[".next-id"][0] != "100644" or
+        store.read(delta[".next-id"][1]) != f"{number + 1}\n".encode()):
+      raise refusal
+  elif next_number(store.tree(commit + "^")) <= number:
+    raise refusal
+  fields = parse_document(store.read(delta[path][1]))[0]
+  if not fields.get("created", "").endswith(" by " + match[1]):
+    raise refusal
+  return ident, match[1]
+
+
 def replay(store, kind, base, head, tip, timeout, requeue=None, since=None,
-           onto=None):
+           onto=None, renumbered=None):
   """Restore disjoint edits verbatim, never silently drop a local commit.
 
   Return the new commit. With since, onto already holds the local commits
   up to that one.
   """
   root = store.root
-  shared, moves = overlap(root, kind, base, head, tip)
+  shared, moves, collisions = overlap(root, kind, base, head, tip)
+  numbers = allocations(store, base, head, tip, collisions)
+  creators = {}
+  counter = next_number(store.tree(onto or tip)) if (
+    ".next-id" in shared or numbers) else None
   shared |= set(moves)
   parent = onto or tip
   entries = dict(store.tree(parent).entries)
@@ -391,8 +521,33 @@ def replay(store, kind, base, head, tip, timeout, requeue=None, since=None,
       if len(delta) != 1:
         raise RecordsError("requeue requires a single task path", 5)
       shared = set(delta)
+    subject = None
+    if counter is not None and (
+        ".next-id" in delta or
+        (numbers.keys() - creators.keys()).intersection(map(task_id, delta))):
+      old, actor = create_actor(store, commit, delta)
+      if old in creators:
+        raise allocation_refusal("repeated allocation of " + old)
+      creators[old] = actor
+      counter = max(counter, int(numbers.get(old, old)[2:]) + 1)
+      entries[".next-id"] = "100644", store.add(f"{counter}\n".encode())
+      delta.pop(".next-id", None)
     for path, entry in sorted(delta.items()):
-      if path in shared:
+      old = task_id(path)
+      if old in numbers:
+        new = numbers[old]
+        target = path.replace(old, new, 1)
+        if entry:
+          if entry[0] != "100644":
+            raise allocation_refusal("unexpected file mode for " + path)
+          entries[target] = entry[0], renumber_task(
+            store, commit, path, new, creators[old])
+        else:
+          entries.pop(target, None)
+        title = message(root, commit).split("\n", 1)[0]
+        if re.fullmatch(rf"[A-Za-z]+ {old} by \S+", title):
+          subject = title.replace(old, new, 1).encode()
+      elif path in shared:
         target = moves.get(path, path)
         mode = entries.get(target, ("100644",))[0]
         if mode == "120000":
@@ -404,11 +559,14 @@ def replay(store, kind, base, head, tip, timeout, requeue=None, since=None,
         entries[path] = entry
       else:
         entries.pop(path, None)
-    parent = store.rewrite(commit, parent, entries, timeout)
+    parent = store.rewrite(commit, parent, entries, timeout, subject)
+  if renumbered is not None:
+    renumbered.update(numbers)
   return parent
 
 
-def candidate(store, kind, head, tip, timeout, requeue=None):
+def candidate(store, kind, head, tip, timeout, requeue=None,
+              renumbered=None):
   """Build a proposed commit without moving the records ref or index."""
   root = store.root
   if requeue and (kind != "tasks" or head != requeue.commit or
@@ -427,16 +585,22 @@ def candidate(store, kind, head, tip, timeout, requeue=None):
     return head
   if base == head:
     return tip
-  return replay(store, kind, base, head, tip, timeout, requeue)
+  return replay(store, kind, base, head, tip, timeout, requeue,
+                renumbered=renumbered)
 
 
-def catch_up(store, kind, since, onto, head, tip, timeout):
+def catch_up(store, kind, since, onto, head, tip, timeout, renumbered):
   """Add local commits made after `onto` was built from `since`."""
   linear(store.root, head + "..." + tip)
   base = git(store.root, "merge-base", head, tip)[1].strip()
   if base == tip:
     return head
-  return replay(store, kind, base, head, tip, timeout, since=since, onto=onto)
+  # A queued create may have taken a proposed replacement number.
+  if kind == "tasks" and renumbered:
+    renumbered.clear()
+    return replay(store, kind, base, head, tip, timeout, renumbered=renumbered)
+  return replay(store, kind, base, head, tip, timeout, since=since, onto=onto,
+                renumbered=renumbered)
 
 
 def links(raw):
@@ -459,7 +623,7 @@ def naming(tree, kind, tasks):
     if named.search(raw)}
 
 
-def check(stores, new, old=None):
+def check(stores, new, old=None, published=None):
   """Validate the records at the commits `new`.
 
   Given the commits `old` that passed, check only what differs and what
@@ -502,7 +666,7 @@ def check(stores, new, old=None):
     if ".next-id" not in trees["tasks"].entries:
       errors.append("invalid .next-id")
     errors.extend(lint_tasks(
-      tasks, overrides=trees["tasks"], check_layout=False,
+      tasks, overrides=trees["tasks"], check_layout=False, published=published,
       touched=None if full else touched["tasks"],
       paths=task_paths_in(tasks, trees["tasks"])))
   if "changelog" in new and (full or touched["changelog"]):
@@ -668,9 +832,14 @@ class Publisher:
       self.views.get("tasks"), self.views.get("changelog"), writes,
       LOCK_BUDGET.get(), self.agent, self.operation, repair=True)
 
-  def verify(self, commits):
+  def published_tree(self, tip):
+    if tip and self.operation == "sync" and not self.requeue:
+      return self.stores["tasks"].tree(tip)
+
+  def verify(self, commits, sides=()):
     """Check everything once, then only what differs from the last pass."""
-    check(self.stores, commits, self.passed)
+    tip = next((s.tip for s in sides if s.kind == "tasks"), None)
+    check(self.stores, commits, self.passed, self.published_tree(tip))
     self.passed = commits
 
   def heads(self):
@@ -701,13 +870,14 @@ class Publisher:
       for side in sides:
         clean(side.root)
         side.same_upstream()
+    renumbered = {}
     for side in sides:
       side.head = heads[side.kind]
       side.proposed = candidate(
         self.stores[side.kind], side.kind, side.head, side.tip,
-        self.git_timeout, self.requeue)
+        self.git_timeout, self.requeue, renumbered)
     new = heads | {side.kind: side.proposed for side in sides}
-    self.verify(new)
+    self.verify(new, sides)
     # Check every side before moving any.
     with self.locked([side.root for side in sides]):
       latest = self.heads()
@@ -722,11 +892,21 @@ class Publisher:
           since, side.head = side.head, head
           side.proposed = catch_up(
             self.stores[side.kind], side.kind, since, side.proposed, head,
-            side.tip, self.git_timeout)
+            side.tip, self.git_timeout, renumbered)
       latest |= {side.kind: side.proposed for side in sides}
       if latest != new:
-        self.verify(latest)
+        self.verify(latest, sides)
+      if renumbered and "changelog" in latest:
+        try:
+          clean(self.views["changelog"])
+        except RecordsError as exc:
+          raise allocation_refusal(
+            "settle changelog first: " + str(exc)) from exc
+        check_references(self.stores["changelog"].tree(latest["changelog"]),
+                         "changelog", renumbered)
       install(sides, self.stores, self.agent)
+      for old, new_id in renumbered.items():
+        print(f"Renumbered unpublished task {old} -> {new_id}", file=sys.stderr)
 
   def check_remotes(self, side):
     """Hold a push that would leave the two published stores inconsistent.
@@ -749,8 +929,9 @@ class Publisher:
       return
     other = remote_tip(root, self.git_timeout)
     try:
+      task_tip = tip if side.kind == "tasks" else other
       check(self.stores, {side.kind: side.proposed, kind: other},
-            {side.kind: tip})
+            {side.kind: tip}, self.published_tree(task_tip))
     except RecordsError as exc:
       side.delivery = "not delivered"
       raise RecordsError("held, because the published stores would "
@@ -802,6 +983,8 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
     # Under the caller's locks HEAD is still this operation's own commit.
     for side in sides:
       side.head = side.proposed = oid(side.root)
+    task_side = next((s for s in active if s.kind == "tasks"), None)
+    original = task_side.head if task_side and operation else None
     release_locks()
     linked = len(views) == 2 and all(push_enabled(push, path)
                                      for path in views.values())
@@ -816,6 +999,9 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
         for side in active:
           side.target = upstream(side.root)
         if all(side.delivered(ident) for side in active):
+          if original:
+            return published_tasks(publisher.stores["tasks"], ident, original,
+                                   task_side.target.tracking, operation)
           return
       with publisher.locked():
         for side in sides:
@@ -841,6 +1027,9 @@ def publish(root, other, push, operation, ident, git_timeout=GIT_TIMEOUT,
       for side in active:
         if side.enabled:
           publisher.deliver(side, side is active[-1])
+      if original:
+        return published_tasks(publisher.stores["tasks"], ident, original,
+                               task_side.proposed, operation)
   except Exception as exc:
     # Never let a malformed candidate or an unexpected post-commit error
     # reach the CLI as exit 1 ("records unchanged"). Keep the cause.

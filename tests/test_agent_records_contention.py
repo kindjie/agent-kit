@@ -388,6 +388,28 @@ class ReplayCursorTest(ContentionFixture):
 
 
 class CatchUpTest(ContentionFixture):
+  def test_waiting_create_reports_number_delivered_by_another_writer(self):
+    self.policy(False)
+    self.task("new", "--title", "Peer", root=self.peer)
+    self.policy({"tasks": True})
+    self.hold()
+    first = self.held_log()
+    create = self.start("--agent", "agent-b", "new", "--title", "Waiting")
+    path = self.tasks / "T-0002-waiting.md"
+    self.until(path.exists, "waiting task never allocated")
+    queued = self.start("--agent", "agent-c", "log", "T-0002", "queued")
+    self.until(lambda: "queued" in path.read_text(), "log never queued")
+    self.git(self.peer, "push", "-q")
+    self.release()
+    self.finish(first)
+    out, err = create.communicate(timeout=HANG)
+    self.assertEqual(create.returncode, 0, err)
+    self.assertEqual(out.strip(), "T-0003")
+    self.assertIn("Log T-0002 delivered to T-0003", self.finish(queued))
+    self.assertEqual(self.pushes(), 2)
+    self.assertIn("id: T-0003", self.git(self.remote, "show",
+                                         "HEAD:T-0003-waiting.md"))
+
   def test_commits_made_while_preparing_a_replay_join_its_push(self):
     self.append_peer(self.peer, "- 2001-01-01 00:00:00 +0000 agent-b -- far\n")
     # Hold the publisher after its fetch, while it writes the replay.

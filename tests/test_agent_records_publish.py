@@ -79,7 +79,249 @@ class PublishFixture(RecordsFixture):
 
 
 
+class AllocationTest(PublishFixture):
+  def test_offline_and_push_disabled_keep_local_commit_and_warn(self):
+    remote, _ = self.pair(self.tasks)
+    before = self.git(remote, "rev-parse", "HEAD")
+    notice = self.failure("new", "--title", "Local", code=0)
+    self.assertIn("Push disabled", notice)
+    self.assertIn("T-0001", notice)
+    self.git(self.tasks, "remote", "set-url", "mirror", self.base / "absent")
+    self.policy()
+    error = self.failure("new", "--title", "Offline")
+    self.assertIn("Allocating locally", error)
+    self.assertIn("T-0002", error)
+    self.assertIn("sync", error)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), before)
+    self.git(self.tasks, "remote", "set-url", "mirror", remote)
+    self.task("sync")
+    self.assertEqual(self.git(remote, "show", "HEAD:.next-id"), "3")
+
+  def test_batch_reports_replayed_targets(self):
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "Local")
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    script = self.base / "operations"
+    script.write_text("log T-0001 message\n")
+    self.policy()
+    self.assertIn("Batch delivered to T-0002",
+                  self.failure("batch", script, code=0))
+
+  def test_two_lost_races_keep_one_create_with_its_final_number(self):
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "First", root=peer)
+    self.task("new", "--title", "Second", root=peer)
+    self.policy()
+    self.env.update(PEER=str(peer))
+    self.intercept("""
+if [ "$7" = push ]; then
+  case "$(grep -c '^push$' "$TRACE")" in
+    1)
+      "$REAL_GIT" -C "$PEER" push -q origin HEAD^:refs/heads/team || exit 1
+      for spec; do :; done
+      reason="incorrect old value provided"
+      printf '!\\t%s\\t[remote rejected] (%s)\\n' "$spec" "$reason"
+      exit 1 ;;
+    2) "$REAL_GIT" -C "$PEER" push -q || exit 1 ;;
+  esac
+fi
+""")
+    self.assertEqual(self.task("new", "--title", "Local"), "T-0003")
+    self.assertEqual(self.trace.read_text().splitlines().count("push"), 3)
+    self.assertEqual(self.git(remote, "show", "HEAD:.next-id"), "4")
+    self.assertEqual(self.git(remote, "log", "--format=%s").count("Create "), 3)
+
+  def test_second_peer_collision_after_redundant_counter_edit(self):
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "First")
+    self.task("new", "--title", "Second")
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    self.task("new", "--title", "Another", root=peer)
+    self.env.update(PEER=str(peer))
+    self.policy()
+    self.intercept("""
+if [ "$7" = push ] && mkdir "$TRACE.once" 2>/dev/null; then
+  "$REAL_GIT" -C "$PEER" push -q || exit 1
+fi
+""")
+    notice = self.failure("sync", code=0)
+    self.assertIn("T-0001 -> T-0003", notice)
+    self.assertIn("T-0002 -> T-0004", notice)
+    self.assertEqual(self.git(remote, "show", "HEAD:.next-id"), "5")
+    self.task("lint")
+
+  def test_dirty_changelog_cannot_retarget_a_local_link(self):
+    self.task("new", "--title", "Existing")
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "Local")
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    path = self.changes / self.entry("T-0001")
+    path.write_text(path.read_text().replace("tasks: T-0001", "tasks: T-0002"))
+    self.policy({"tasks": True})
+    self.assertIn("changelog", self.failure("sync", code=5))
+    self.assertTrue((self.tasks / "T-0002-local.md").exists())
+
+  def test_sync_keeps_batch_and_archive_and_skips_pending_numbers(self):
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "Local")
+    self.task("new", "--title", "Later")
+    script = self.base / "operations"
+    script.write_text("claim T-0001\nlog T-0002 other\n"
+                      "close T-0001 cancelled --reason finished\n")
+    self.task("batch", script)
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    self.assertIn("T-0001 -> T-0003", self.failure("sync", code=0))
+    self.assertIn("id: T-0003", self.git(remote, "show",
+                                         "HEAD:archive/T-0003-local.md"))
+    self.assertIn("other", self.git(remote, "show", "HEAD:T-0002-later.md"))
+    self.assertEqual(self.git(remote, "show", "HEAD:.next-id"), "4")
+    self.task("lint")
+
+  def test_sync_refuses_changelog_link_or_unrecognized_create(self):
+    remote, peer = self.pair(self.tasks)
+    old = self.task("new", "--title", "Local")
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    tip = self.git(remote, "rev-parse", "HEAD")
+    self.entry(old)
+    self.policy({"tasks": True})
+    self.assertIn("in tasks", self.failure("sync", code=5))
+    self.git(self.tasks, "commit", "--amend", "-qm", "Hand allocation")
+    self.assertIn("unrecognized allocation", self.failure("sync", code=5))
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
+
+  def test_peer_wins_after_fetch_and_new_returns_only_published_number(self):
+    remote, peer = self.pair(self.tasks)
+    self.task("new", "--title", "Example", root=peer, actor="agent-b")
+    self.git(self.tasks, "config", "grep.patternType", "fixed")
+    self.policy()
+    self.env.update(PEER=str(peer))
+    self.intercept("""
+if [ "$7" = push ] && mkdir "$TRACE.once" 2>/dev/null; then
+  "$REAL_GIT" -C "$PEER" push -q || exit 1
+fi
+""")
+    self.assertEqual(self.task("new", "--title", "Example"), "T-0002")
+    calls = self.trace.read_text().splitlines()
+    self.assertLess(calls.index("ls-remote"), calls.index("commit"))
+    self.assertEqual(calls.count("push"), 2)
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"),
+                     self.git(self.tasks, "rev-parse", "HEAD"))
+    self.assertEqual(self.git(remote, "log", "-2", "--format=%s").splitlines(),
+                     ["Create T-0002 by agent-a", "Create T-0001 by agent-b"])
+    self.assertEqual(self.git(remote, "show", "HEAD:.next-id"), "3")
+    self.task("lint")
+
+  def test_fetch_accounts_for_archived_task_before_commit(self):
+    remote, peer = self.pair(self.tasks)
+    task = self.task("new", "--title", "Peer", root=peer)
+    self.task("claim", task, root=peer)
+    self.task("close", task, "cancelled", "--reason", "done", root=peer)
+    self.git(peer, "push", "-q")
+    self.policy()
+    self.intercept()
+    self.assertEqual(self.task("new", "--title", "Local"), "T-0002")
+    calls = self.trace.read_text().splitlines()
+    self.assertLess(calls.index("fetch"), calls.index("commit"))
+    self.assertTrue((self.tasks / "archive/T-0001-peer.md").exists())
+    self.assertIn("id: T-0002", self.git(remote, "show",
+                                         "HEAD:T-0002-local.md"))
+
+  def test_sync_replays_private_create_and_followups_once(self):
+    existing = self.task("new", "--title", "Existing")
+    remote, peer = self.pair(self.tasks)
+    old = self.task("new", "--title", "Local")
+    self.task("log", old, "working on T-0002 and T-00020. "
+              "See files/T-0002/log and work/T-0002-fix")
+    self.task("log", old, "quoted T-0002", actor="agent-c")
+    self.task("log", existing, "see T-0002", actor="agent-c")
+    before = self.git(self.tasks, "log", "-4", "--format=%b")
+    self.task("new", "--title", "Peer", root=peer, actor="agent-b")
+    self.git(peer, "push", "-q")
+    self.policy()
+    notice = self.failure("sync", code=0)
+    self.assertIn("T-0002 -> T-0003", notice)
+    self.assertEqual(self.git(remote, "log", "-4", "--format=%b"), before)
+    local = self.git(remote, "show", "HEAD:T-0003-local.md")
+    self.assertIn("id: T-0003", local)
+    self.assertIn("working on T-0003 and T-00020", local)
+    self.assertIn("files/T-0002/log and work/T-0002-fix", local)
+    self.assertIn("agent-c -- quoted T-0002", local)
+    self.assertIn("see T-0002", self.git(remote, "show",
+                                        "HEAD:T-0001-existing.md"))
+    self.assertEqual(self.git(remote, "show", "HEAD:T-0002-peer.md"),
+                     (peer / "T-0002-peer.md").read_text().strip())
+    self.assertIn("Log T-0003 by agent-c",
+                  self.git(remote, "log", "-4", "--format=%s"))
+    self.task("sync")
+    self.task("lint")
+    self.assertFalse(self.git(self.tasks, "status", "--porcelain"))
+
+  def test_refuse_ambiguous_links_without_moving_either_tip(self):
+    remote, peer = self.pair(self.tasks)
+    old = self.task("new", "--title", "Local")
+    self.task("new", "--title", "Dependent", "--depends-on", old)
+    self.task("new", "--title", "Peer", root=peer)
+    self.git(peer, "push", "-q")
+    tips = [self.git(path, "rev-parse", "HEAD")
+            for path in (remote, self.tasks)]
+    self.policy()
+    error = self.failure("sync", code=5)
+    self.assertIn("depends-on", error)
+    self.assertIn("Resolve conflicting allocations", error)
+    self.assertEqual(tips, [self.git(path, "rev-parse", "HEAD")
+                            for path in (remote, self.tasks)])
+
+
 class PublishTest(PublishFixture):
+  def test_published_asymmetry_survives_closure_and_linked_push_check(self):
+    first = self.task("new", "--title", "First")
+    second = self.task("new", "--title", "Second", "--claim")
+    remote, peer = self.pair(self.tasks)
+    self.pair(self.changes)
+    path = peer / "T-0001-first.md"
+    path.write_text(path.read_text().replace("related: ", "related: " + second))
+    self.git(peer, "commit", "-qam", "One-sided link")
+    self.git(peer, "push", "-q")
+    self.task("log", first, "queued")
+    self.task("close", second, "cancelled", "--reason", "finished")
+    self.policy()
+    self.assertIn("asymmetric related", self.failure("sync", code=0))
+    self.assertIn("queued", self.git(remote, "show", "HEAD:T-0001-first.md"))
+    self.task("link", first, "--related", second)
+    self.task("lint")
+
+  def test_sync_warns_only_for_already_published_asymmetric_link(self):
+    first = self.task("new", "--title", "First")
+    second = self.task("new", "--title", "Second")
+    third = self.task("new", "--title", "Third")
+    remote, peer = self.pair(self.tasks)
+    path = peer / "T-0001-first.md"
+    path.write_text(path.read_text().replace("related: ", "related: " + second))
+    self.git(peer, "commit", "-qam", "One-sided link")
+    self.git(peer, "push", "-q")
+    self.task("log", third, "queued")
+    self.policy()
+    warning = self.failure("sync", code=0)
+    self.assertIn("asymmetric related", warning)
+    self.assertIn("link T-0001 --related T-0002", warning)
+    self.assertIn("queued", self.git(remote, "show", "HEAD:T-0003-third.md"))
+    self.assertEqual((self.tasks / path.name).read_bytes(), path.read_bytes())
+    self.task("lint", code=1)
+    self.task("link", first, "--related", second)
+    self.task("lint")
+    saved = self.git(remote, "rev-parse", "HEAD")
+    local = self.tasks / "T-0002-second.md"
+    local.write_text(local.read_text().replace("related: " + first, "related: "))
+    self.git(self.tasks, "commit", "-qam", "Break reverse link locally")
+    self.assertIn("asymmetric related", self.failure("sync", code=5))
+    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), saved)
+
   def test_stale_write_replays_mixed_writers_and_preserves_fetch_head(self):
     task = self.task("new", "--title", "Example")
     other = self.task("new", "--title", "Other")
@@ -413,24 +655,6 @@ fi
     self.task("requeue", head, "--onto", tip, code=5)
     self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
     self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
-
-  def test_same_id_with_same_counter_in_archive_is_not_published(self):
-    remote, peer = self.pair(self.tasks)
-    task = self.task("new", "--title", "Peer", root=peer)
-    self.task("claim", task, root=peer)
-    self.task("close", task, "cancelled", "--reason", "done", root=peer)
-    self.git(peer, "push", "-q")
-    tip = self.git(remote, "rev-parse", "HEAD")
-    self.policy()
-    failure = self.failure("new", "--title", "Local")
-    head = self.git(self.tasks, "rev-parse", "HEAD")
-    for text in (task, head, "not delivered", "renumber", "docs/records.md"):
-      self.assertIn(text, failure)
-    self.assertIn("renumber", self.failure("sync", code=5))
-    self.assertEqual(self.git(self.tasks, "rev-parse", "HEAD"), head)
-    self.assertEqual(self.git(remote, "rev-parse", "HEAD"), tip)
-    self.assertFalse((self.tasks / "archive/T-0001-peer.md").exists())
-    self.assertTrue((self.tasks / "T-0001-local.md").exists())
 
   def test_dirty_tree_prevents_replay_and_keeps_local_commit(self):
     task = self.task("new", "--title", "Example")
